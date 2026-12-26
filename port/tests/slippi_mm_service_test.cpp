@@ -543,6 +543,38 @@ void test_session_resumes_after_a_drop() {
   CHECK(resume_text == "{\"type\":\"resume\",\"ticketId\":\"t1\",\"token\":\"secret\"}");
 }
 
+void test_room_only_resumes_its_ticket() {
+  for (int scenario = 0; scenario < 3; ++scenario) {
+    FakeService service;
+    Request request = sample_request();
+    request.mode = 2;
+    request.room = true;
+    request.connect_code = {'P', '#', '2'};
+    std::string first, second;
+    std::thread server([&] {
+      {
+        Conn c;
+        if (!service.accept_one(&c, 5000) || !c.read_text(&first, 5000)) return;
+        if (!scenario) return;  // loss before an acknowledgment must end this search
+        c.send_text(R"({"type":"joined","ticketId":"t1","token":"secret"})");
+      }
+      Conn c;
+      if (!service.accept_one(&c, 8000) || !c.read_text(&second, 5000)) return;
+      c.send_text(scenario == 1 ? R"({"type":"joined","ticketId":"t1","token":"new"})" :
+                                  R"({"type":"joined","ticketId":"t2","token":"other"})");
+      c.send_text(kMatch);
+    });
+    Session session(request, service.url());
+    CHECK(wait_for([&] { return session.state() == State::Matched || session.state() == State::Failed; }, 12000));
+    server.join();
+    CHECK(first == join_json(build_join(request)));
+    CHECK(second == (scenario ? resume_json("t1", "secret") : ""));
+    CHECK(session.state() == (scenario == 1 ? State::Matched : State::Failed));
+    Conn unexpected;
+    CHECK(!service.accept_one(&unexpected, 100));
+  }
+}
+
 void test_session_pings_when_quiet() {
   FakeService service;
   std::string ping_text;
@@ -630,6 +662,7 @@ int main(int argc, char** argv) {
   test_session_error_with_latest_version();
   test_session_cancel_and_destroy();
   test_session_resumes_after_a_drop();
+  test_room_only_resumes_its_ticket();
   test_session_lost_before_a_ticket();
   test_session_pings_when_quiet();
   test_session_join_timeout();

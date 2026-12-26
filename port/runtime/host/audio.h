@@ -1,6 +1,7 @@
 // Host audio output: 32 kHz stereo AI DMA blocks, through WASAPI with a WinMM fallback.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -8,8 +9,19 @@
 
 namespace host {
 void audio_set_volume(int volume);
-// The YouGame page's volume control, 0..100: a master over the game's own volume (what plays is
-// volume x page / 100), so it never changes the volume the player set and saves. Any thread.
+namespace audio_detail {
+inline std::atomic<int> music_volume_override{-1};
+}
+// The running game can follow the settings file without editing the settings window's slider.
+// A negative value leaves the configured slider level in effect.
+inline void audio_set_music_volume_override(int volume) {
+  audio_detail::music_volume_override.store(volume, std::memory_order_relaxed);
+}
+inline int audio_music_volume(int configured_volume) {
+  const int volume = audio_detail::music_volume_override.load(std::memory_order_relaxed);
+  return volume < 0 ? configured_volume : volume;
+}
+// Transient 0..100 volume multiplier, independent of the saved player volume.
 void audio_set_page_volume(int volume);
 // Replay viewer controls: while muted the game's sound is not queued at all (the volume setting
 // and the settings menu's own sounds are untouched). Any thread.
@@ -54,9 +66,6 @@ uint64_t audio_dropped_blocks();
 uint64_t audio_underruns(uint64_t* silent_ms);   // output gaps (ring empty), and the total time they held the last sample
 void audio_rate_range(double* low, double* high);  // resampling ratio extremes used to track the sound card's clock
 uint32_t audio_buffered_ms();                      // how much audio is queued for the device right now
-// Settings menu feedback: 1 = move between items, 2 = select / open, 3 = back / close.
-// Mixed into the output on the audio thread; safe to call from any thread, never blocks.
-void audio_ui_sound(int kind);
 // Latency trace (MELEE_AUDIO_TRACE=<file>): a named moment with its QPC time, e.g. "input" when the
 // game's pad read first shows a new press. audio_tracing() is false unless the variable is set.
 void audio_trace_event(const char* name);

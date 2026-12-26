@@ -6,4 +6,9 @@ sourceport/game/tmce/** whitespace=-blank-at-eol,-blank-at-eof
 port/linux/*.sh text eol=lf
 tools/*.sh text eol=lf
 port/tests/*.sh text eol=lf
+# The New Stages game fixtures compare these traces byte for byte.
+port/tests/fixtures/new_stage_baseline/*.json text eol=lf
 release/build-102/*.patch -text whitespace=-blank-at-eol,-blank-at-eof
+# Local patches over vendored upstream sources: keep their LF bytes so they apply to upstream.
+port/third_party/*/melee-unlocked.patch -text whitespace=-blank-at-eol,-blank-at-eof
+tools/tmce/*.patch -text whitespace=-blank-at-eol,-blank-at-eof

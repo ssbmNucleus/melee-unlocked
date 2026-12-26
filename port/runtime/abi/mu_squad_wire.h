@@ -3,7 +3,8 @@
  */
 #ifndef MU_SQUAD_WIRE_H
 #define MU_SQUAD_WIRE_H
-#if MU_SQUAD
+#include "mu_commands.h"   /* MU_SQUAD_COMMAND */
+#include "mu_squad_opcodes.gen.h"
 #include <stddef.h>
 #include <string.h>
 
@@ -14,7 +15,6 @@
  * either bit the inviter's game says the friend's game can't play it; a later build that drops
  * both bits is a refusal (that game can't load Squad Strike). 0x20, 0x40 are taken. */
 #define MU_SQUAD_FRIEND_CAP 0x80
-#define MU_SQUAD_COMMAND 0xEC /* private game/host ABI, never a YouGame bridge key */
 /* Friend rooms: {op, action}, 1 byte back.
  * QUERY: does this friend room play Squad Strike? MU_SQUAD_ROOM_PLAIN, MU_SQUAD_ROOM_SQUAD (our
  *   pick for this room, or the friend's pick), or MU_SQUAD_ROOM_WAITING (the friend's build has
@@ -25,7 +25,7 @@
  *   (1 = told).
  * INTENT: 1 while the "Play a friend" picker is still opening or open; 0 once it closed without
  *   a room, or any other room was joined. */
-#define MU_SQUAD_OP_FRIEND 11
+#define MU_SQUAD_OP_FRIEND MUW_SQUAD_OP_FRIEND
 #define MU_SQUAD_FRIEND_QUERY 0
 #define MU_SQUAD_FRIEND_INVITE 1
 #define MU_SQUAD_FRIEND_REFUSE 2
@@ -35,28 +35,15 @@
 #define MU_SQUAD_ROOM_WAITING 2
 /* Next match's replay policy, sent before Game Start: {op, squad_live (0 or 1)}.
  * Host-local only; never sent to a peer or appended to the replay stream. */
-#define MU_SQUAD_OP_REPLAY_MATCH 8
+#define MU_SQUAD_OP_REPLAY_MATCH MUW_SQUAD_OP_REPLAY_MATCH
 /* Agent test lineup query, sent with no other bytes each time the online squad CSS opens. The
  * answer is 2 * MU_SQUAD_LINEUP bytes {kind, color} in fight order, or nothing. Host-local only:
  * answered before Slippi dispatch, never sent to a peer. Only agent-test hook builds answer. */
-#define MU_SQUAD_OP_AGENT_LINEUP 6
+#define MU_SQUAD_OP_AGENT_LINEUP MUW_SQUAD_OP_AGENT_LINEUP
 // Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026)
 /* Harness observations only; private host ABI, never passed to Slippi dispatch. */
-#define MU_SQUAD_OP_DIGEST_FRAME 9
-#define MU_SQUAD_OP_DIGEST_END 10
-/* Friends' synced select (a console session): costumes and hats are charged at their fighter's
- * fixed size there too, so while squads are in play the host opens the standard copy for a skin
- * over it, as in an online squad match. {op, OFF or ARM}, 1 byte back: OFF 1; ARM 0 the host has
- * no facts yet (send them, then ARM again), 1 armed, 2 the disc's own copy of a costume is over its
- * size, 3 a mod's (Friends squads are then refused). {op, FACT, use, kind (4), bytes (4), name NUL}:
- * one costume or hat fact, laid out as op 3's from its second byte. Host-local, never sent to a
- * peer. */
-/* Frozen Friends setup mode, one byte back; independent of the select's last choice. */
-#define MU_SQUAD_OP_LOBBY_MODE 13
-#define MU_SQUAD_OP_CONSOLE 12
-#define MU_SQUAD_CONSOLE_OFF 0
-#define MU_SQUAD_CONSOLE_ARM 1
-#define MU_SQUAD_CONSOLE_FACT 3
+#define MU_SQUAD_OP_DIGEST_FRAME MUW_SQUAD_OP_DIGEST_FRAME
+#define MU_SQUAD_OP_DIGEST_END MUW_SQUAD_OP_DIGEST_END
 /* Version 3: every side is exactly MU_SQUAD_LINEUP = 4 fighters (version 2 was exactly 3, version 1
  * allowed 1 to 4). Another version's 0xE3 is refused (mu_squad_decode), and the squad budget identity
  * names the lineup size too (slippi_online.cpp, op 2), so a 3-fighter build never shares a pool. */
@@ -65,7 +52,7 @@
 #define MU_SQUAD_WIRE_MAX (4 + 4 * MU_SQUAD_LINEUP) /* excludes the 0xE3 message id */
 /* Online admission floors (also the synced Friends select's, mu_squad.c squad_fixed_budget).
  * AllM is the doubled main heap every native host boots with (mu_squad_main_heap: both measured
- * 40 MiB MEM1 layouts, source_host.cpp, main_source.cpp and linux host_services.h, grow
+ * 40 MiB MEM1 layouts, source_host_internal.h, main_source.cpp and linux host_services.h, grow
  * lbheap.c's 0x64B400 to 0xC96800). The original 0x64B400 held about four fighters' files: on the
  * vanilla disc it trimmed 99.9% of random 4v4 squads and 60-98% of common competitive ones,
  * depending on the stage (each fighter's main file, effect file and costume constant, plus the
@@ -85,8 +72,7 @@
  * still charged by gmSquad_Budget; no host arena or pack-loaded bit is hashed.
  * Costumes and Kirby's colour hats are charged and hashed at fixed per-fighter
  * constants (gmSquad_CostumeBytes), never their local lengths, so skins never
- * change the identity or the trim; in the match a local file over its constant
- * loads the disc's own copy (squad_costume_rule.h). */
+ * change the identity or the trim. */
 #define MU_SQUAD_ONLINE_ALLM 0xC96800u
 #define MU_SQUAD_ONLINE_ALLA 0x1100000u
 
@@ -108,7 +94,7 @@ static inline unsigned mu_squad_colors(unsigned kind)
     return kind < 26 ? colors[kind] : 0;
 }
 /* A colour that fighter has, else its last: the Friends lobby's costume clamp (mu_friends4_css.inc
- * mu_f4_color, yougame_lobby_setup.h costume_for) over Squad Strike's per-fighter colour counts.
+ * the native character select) over Squad Strike's per-fighter colour counts.
  * Character select runs every door colour through it before it becomes a pick, so a costume past
  * the fighter's own (an m-ex 7th) plays as its last colour and the lineup stays valid on the wire. */
 static inline unsigned char mu_squad_color(unsigned kind, unsigned color)
@@ -202,5 +188,93 @@ static inline int mu_squad_combine(unsigned a_port, const MuSquadSide* a,
     *out = value;
     return 1;
 }
-#endif
+
+/* ---- Squad Strike in Direct (version 4) ----
+ * The online options bar's "Squad Strike" row (Direct only). Each side picks 1 to 4 retail fighters
+ * on its own select as offline (shim/mu_squad_css.c) and the match keeps its own stocks: the squad
+ * fights in order, one fighter a stock, the last keeps every stock left (shim/mu_squad.c).
+ * The match setup: what the host answers the game's MU_SQUAD_OP_MATCH_SETUP with, what the setup hash
+ * covers (slippi_online.cpp) and what a replay keeps ("muSquad"). Exactly: u8 version 4, u8 stocks
+ * (1-99), then for P1 and P2 {u8 count 1-4, count * {u8 kind < 26, u8 color < its colors}}.
+ * Each slot is independent. The game tints identical costumes across sides.
+ * Versions 1-3 above belong to the earlier search design. */
+#define MU_SQUAD_MATCH_VERSION 4
+#define MU_SQUAD_MATCH_MAX (2 + 2 * (1 + 2 * MU_SQUAD_LINEUP))
+/* {op}: the agreed setup of the match being set up, or nothing (a normal match). Host-local only. */
+#define MU_SQUAD_OP_MATCH_SETUP MUW_SQUAD_OP_MATCH_SETUP
+/* {op, count 0-4, count * {kind, color}}: this player's lineup on the online select, in fighting order,
+ * whenever it changes (0: none). The host sends it to the peer with the choice (NP_MSG_MU_SQUAD). */
+#define MU_SQUAD_OP_DIRECT_LINEUP MUW_SQUAD_OP_DIRECT_LINEUP
+
+static inline int mu_squad_lineup_valid(const MuSquadSide* side)
+{
+    unsigned i;
+    if (!side || side->count < 1 || side->count > MU_SQUAD_LINEUP) return 0;
+    for (i = 0; i < side->count; ++i)
+        if (side->members[i].color >= mu_squad_colors(side->members[i].kind)) return 0;
+    return 1;
+}
+/* A peer without repeat support gets the first pick of each fighter, in order.
+ * The caller has already checked the count and fighter IDs. */
+static inline unsigned char mu_squad_lineup_for_peer(unsigned char count, unsigned char pairs[2 * MU_SQUAD_LINEUP],
+                                                     int supports_repeats)
+{
+    unsigned long seen = 0;
+    unsigned char kept = 0, i;
+    if (supports_repeats) return count;
+    for (i = 0; i < count; ++i) {
+        const unsigned long kind = 1ul << pairs[2 * i];
+        if (seen & kind) continue;
+        seen |= kind;
+        pairs[2 * kept] = pairs[2 * i];
+        pairs[2 * kept + 1] = pairs[2 * i + 1];
+        ++kept;
+    }
+    memset(pairs + 2 * kept, 0, 2u * (count - kept));
+    return kept;
+}
+static inline size_t mu_squad_match_encode(const MuSquadSetup* setup, unsigned char* out, size_t capacity)
+{
+    size_t at = 0;
+    unsigned p, i;
+    if (!setup || !out || setup->stocks < 1 || setup->stocks > 99 || !mu_squad_lineup_valid(&setup->sides[0]) ||
+        !mu_squad_lineup_valid(&setup->sides[1]) ||
+        capacity < 4u + 2u * (setup->sides[0].count + setup->sides[1].count)) return 0;
+    out[at++] = MU_SQUAD_MATCH_VERSION;
+    out[at++] = setup->stocks;
+    for (p = 0; p < 2; ++p) {
+        out[at++] = setup->sides[p].count;
+        for (i = 0; i < setup->sides[p].count; ++i) {
+            out[at++] = setup->sides[p].members[i].kind;
+            out[at++] = setup->sides[p].members[i].color;
+        }
+    }
+    return at;
+}
+/* Older Direct recordings can have a colour shared across sides. Preserve their original setup
+ * for playback, where the game already gives identical costumes different tints. */
+static inline int mu_squad_match_decode(const unsigned char* bytes, size_t size, MuSquadSetup* out)
+{
+    MuSquadSetup value;
+    size_t at = 2;
+    unsigned p, i, count;
+    if (!bytes || !out || size < 6 || size > MU_SQUAD_MATCH_MAX || bytes[0] != MU_SQUAD_MATCH_VERSION ||
+        bytes[1] < 1 || bytes[1] > 99) return 0;
+    memset(&value, 0, sizeof value);
+    value.stocks = bytes[1];
+    for (p = 0; p < 2; ++p) {
+        if (at >= size) return 0;
+        count = bytes[at++];
+        if (count < 1 || count > MU_SQUAD_LINEUP || size - at < 2 * count) return 0;
+        value.sides[p].count = (unsigned char) count;
+        for (i = 0; i < count; ++i) {
+            value.sides[p].members[i].kind = bytes[at++];
+            value.sides[p].members[i].color = bytes[at++];
+        }
+        if (!mu_squad_lineup_valid(&value.sides[p])) return 0;
+    }
+    if (at != size) return 0;
+    *out = value;
+    return 1;
+}
 #endif

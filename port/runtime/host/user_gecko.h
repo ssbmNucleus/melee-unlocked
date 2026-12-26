@@ -3,22 +3,9 @@
 // first read). Each code is switched in the PC settings panel.
 //
 // WHAT CAN WORK HERE
-// Codes that write (types 00, 02, 04 and 06) work: they are applied every frame, as the Gecko
-// handler does. The game's code is translated to PC code ahead of time, so an instruction written
-// into RAM would never be executed; on the Static Recomp a write into the game's code therefore
-// also switches the function it lands in to its bytes in RAM (ppc::redirect_function_at, the way a
-// mod's changed functions run), and switching the code off puts the original bytes back. The Source
-// Port runs no PowerPC and has no console memory: there a code works only when every byte it writes
-// or reads lands inside one game variable that the native game keeps with the console's layout (a
-// number, an array of numbers, a string, or a member of a struct; user_gecko_targets.h, generated
-// by tools/gecko_targets.py). The game library stores those bytes in its own variable, in host byte
-// order (set_native_writer), and hands them back the same way (set_native_reader). On the Source
-// Port a code may use every Gecko type whose whole effect is such reads and writes: 00, 02, 04, 06,
-// the serial write 08, the same through the pointer (10 to 18), a base address or pointer set to a
-// number (42, 4A) or stored (44, 4C), the if types 20 to 2E with their endifs (E2, an address
-// ending in 1) and the terminator E0, and the Gecko registers (80 to 88). Each line is turned into
-// a step with its address worked out when the code is read (Code::plan), so nothing a code computes
-// at run time can become an address. A write into a game function's code also runs there when it
+// The game library accepts reads and writes within variables that share the console's layout.
+// It supports direct, serial, and statically resolved pointer writes, conditions, and Gecko
+// registers. The compiler resolves each address when loading the code (Code::plan). A write into a game function's code also runs there when it
 // only makes that function give a fixed answer (set_native_functions below). The addresses follow the console handler's own arithmetic
 // (port/slippi_sys/codehandler.bin): a line counts from the pointer in full, but only from the top
 // seven bits of the base address, so a base address inside game memory counts as 80000000; 32-bit
@@ -30,9 +17,7 @@
 // user_gecko.cpp). Any other code is listed with the reason, naming the function
 // or variable it touches, and cannot be switched on: one that writes or injects PowerPC (C0, C2,
 // C6), follows a pointer read from game memory (40, 48), loops or jumps (60 to 68), or compares
-// registers (A0 to AE). Static Recomp instead runs the shipped console handler in reserved guest
-// memory, including assembly injections, pointers, loops, searches and register operations.
-// Changed functions execute their RAM instructions. Source never links this runner.
+// registers (A0 to AE).
 // The codes Slippi ships, and the port's own (widescreen, PAL stock icons, screen
 // shake), are translated in and do not come from this file; a code made only of their patches is
 // shown as built in (native_equivalent).
@@ -68,13 +53,8 @@ struct Code {
   bool supported = false;
   std::string reason;               // why not, when unsupported
   bool enabled = false;
-  // The player's switch as saved, whether or not this engine can run the code: a code switched on for
-  // the Static Recomp stays on in the settings file when the Source Port saves it (it is only
-  // `enabled`, running, where it is supported).
+  // Keep the saved switch for codes loaded from a shared Gecko file, including unsupported ones.
   bool wanted = false;
-  bool patches_code = false;        // writes into the game's code: its functions run from RAM while on
-  bool patch_live = false;          // those writes are in RAM now
-  std::vector<std::pair<uint32_t, uint8_t>> original;   // the code bytes they replaced
   std::vector<Op> plan;             // the Source Port only: what apply() runs each frame
   std::vector<uint8_t> plan_bytes;  // the bytes of the plan's writes, in console order
   bool reads = false;               // the plan reads game variables (ifs, register loads)
@@ -101,10 +81,6 @@ void set_native_functions(const NativeFunction* table, uint32_t count, DolRead d
 // enabled codes' changes again.
 void suspend_function_patches();
 
-// Whether a write into the game's code can take effect: yes on the Static Recomp (the function runs
-// from RAM), no on the Source Port. Call before load(); the default is no.
-void set_code_patches_allowed(bool allowed);
-
 // The Source Port only: the game library's mu_user_gecko_write (shim/mu_gecko.c), which stores
 // `length` big-endian bytes for console address `console_addr` in the native variable there.
 // Returns 1 when stored, 0 when it has no such variable, -1 while a network match is running (the
@@ -117,18 +93,9 @@ void set_native_writer(NativeWrite write);
 // is then switched off with that reason the first time it would run.
 using NativeRead = int32_t (*)(uint32_t console_addr, uint8_t* big_endian_bytes, uint32_t length);
 void set_native_reader(NativeRead read);
-// Only the Static main installs these callbacks. Source never links the runner.
-using StaticRunner = void (*)(const std::vector<Code>&);
-using StaticReserve = uint32_t (*)();
-using StaticStart = void (*)(uint32_t, uint32_t);
-void set_static_runtime(StaticRunner run, StaticReserve reserve, StaticStart start);
-uint32_t static_memory_required();
-void static_memory_start(uint32_t address, uint32_t bytes);
-
 // Reads the file (missing is fine: no codes). `enabled_names` are the codes saved as on in the
 // settings file; until the panel has saved a choice (`chosen`), the file's [Gecko_Enabled] is used.
 // Set once at startup, before settings or CLI files; also covers live edits.
-void set_sources_allowed(bool allowed);
 void load(const std::string& path, const std::vector<std::string>& enabled_names, bool chosen);
 const std::string& path();
 std::vector<Code>& codes();
@@ -157,9 +124,8 @@ std::string add(const std::string& name, const std::string& body);
 void remove(const std::string& name);
 // Writes every current code back to GeckoCodes.ini, in Dolphin's format, so the file on disk always
 // matches what the panel shows (and stays readable by Dolphin or another tool). True on success.
-bool save();
-// Called once per game frame, as the game reads the pads (HLE(PADRead) on the Static Recomp, the
-// host's pad_read on the Source Port), to apply the enabled codes' writes.
+bool save(std::string* error = nullptr);
+// Apply enabled codes once per game frame when the host reads pads.
 void apply();
 
 // ---- Codes in a network match (gecko_online.h, gecko_session.h). Source Port only.

@@ -12,13 +12,9 @@ static int previous_doors[4][4];
 static int previous_valid;
 static int previous_squad = -1;
 
-#if MU_SQUAD
 /* shim/mu_squad_css.c: fighters picked on the online Squad Strike CSS (0-4), -1 elsewhere. */
 int gmSquad_CssPickCount(void);
 #define css_squad_count() gmSquad_CssPickCount()
-#else
-#define css_squad_count() (-1)
-#endif
 
 void mu_css_state_reset(void)
 {

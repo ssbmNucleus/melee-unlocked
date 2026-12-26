@@ -45,6 +45,22 @@ int main() {
   uint8_t b[22];
   Event e;
 
+  // Captured from the original game encoder, including signed values, clamping and sentinels.
+  const uint8_t golden[][22] = {
+      {0xff, 0xfe, 0x1d, 0xc0, 0x02, 0x02, 0x01, 0x81, 0x12, 0xab, 0x02, 0xff, 0xc1, 0xff, 0x12, 0x34, 0x01, 0x02, 0x16, 0x01, 0xfe, 0xff},
+      {0x00, 0x00, 0x00, 0x2a, 0x03, 0x01, 0xff, 0x7f, 0x00, 0x41, 0x01, 0x07, 0xfd, 0x0c, 0x01, 0x02, 0x00, 0x00, 0x01, 0xff, 0xff, 0x00}
+  };
+  CHECK(parse(golden[0], sizeof golden[0], e));
+  CHECK(e.frame == -123456 && e.kind == Kind::Shield && e.actor == 2 && e.target == 1 && e.advantage == -127);
+  CHECK(e.move == 0x12ab && e.lcancel == 2 && e.to_land == -1 && e.tilt == -63 && e.hitlag == 255);
+  CHECK(e.actor_percent == 4660 && e.target_percent == 258 && e.actor_character == 22 && e.target_character == 1);
+  CHECK(e.late == 254 && e.free_at == -1);
+  CHECK(parse(golden[1], sizeof golden[1], e));
+  CHECK(e.frame == 42 && e.kind == Kind::Landing && e.actor == 1 && e.target == -1 && e.advantage == 127);
+  CHECK(e.move == 65 && e.lcancel == 1 && e.to_land == 7 && e.tilt == -3 && e.hitlag == 12);
+  CHECK(e.actor_percent == 258 && e.target_percent == 0 && e.actor_character == 1 && e.target_character == -1);
+  CHECK(e.late == -1 && e.free_at == 0);
+
   // A Falco dair on shield, L-cancelled, 4 frames before landing, -3: hit lower for up to 0.
   event_bytes(b, 812, 2, 0, 1, -3, 69, 1, 4, 0, 10);
   CHECK(parse(b, 22, e));

@@ -1,7 +1,6 @@
 # Native Linux Source Port. No Windows PE loader or compatibility runtime.
 cmake_minimum_required(VERSION 3.25)
 # Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026)
-include("${PROJECT_SOURCE_DIR}/port/cmake/squad.cmake")
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
@@ -18,10 +17,12 @@ if(NOT MELEE_LINUX_GAME_LIBRARY)
 endif()
 
 file(STRINGS "${PROJECT_SOURCE_DIR}/VERSION" MELEE_LINUX_VERSION LIMIT_COUNT 1)
-add_executable(melee_linux main.cpp host_services.cpp input_script.cpp gc_adapter.cpp "${PROJECT_SOURCE_DIR}/port/runtime/hle/ax_ucode.cpp")
-mu_squad_target(melee_linux)
+add_executable(melee_linux main.cpp host_services.cpp input_script.cpp gc_adapter.cpp
+  "${PROJECT_SOURCE_DIR}/port/runtime/hle/ax_ucode.cpp" "${PROJECT_SOURCE_DIR}/port/runtime/host/user_data.cpp")
+target_compile_definitions(melee_linux PUBLIC MU_SQUAD=1)
+mu_game_abi_sources("${PROJECT_SOURCE_DIR}" host_services.cpp)
 target_compile_features(melee_linux PRIVATE cxx_std_17)
-target_compile_definitions(melee_linux PRIVATE MELEE_PORT_VERSION="${MELEE_LINUX_VERSION}" MELEE_LINUX_USB MELEE_NO_SLIPPI
+target_compile_definitions(melee_linux PRIVATE MELEE_PORT_VERSION="${MELEE_LINUX_VERSION}" MELEE_LINUX_USB
   MELEE_LINUX_CPU_BASELINE="${MELEE_CPU_BASELINE}")
 target_compile_options(melee_linux PRIVATE -Wall -Wextra -fno-strict-aliasing -ffp-contract=on)
 target_include_directories(melee_linux PRIVATE . ../runtime/abi ../runtime/hle ../runtime/host ../runtime/ppc ../runtime/gx "${PROJECT_SOURCE_DIR}/native")
@@ -46,7 +47,7 @@ if(MELEE_LINUX_GRAPHICS)
     VERBATIM)
   target_sources(melee_linux PRIVATE renderer_gl.cpp gx_host_compat.cpp
     renderer_presenter.cpp "${LINUX_HOST_FOBJ}"
-    ../runtime/gx/gx_core.cpp ../runtime/gx/gx_shader.cpp ../runtime/gx/gx_texture.cpp
+    ../runtime/gx/gx_core.cpp ../runtime/gx/frame_record.cpp ../runtime/gx/gx_shader.cpp ../runtime/gx/gx_texture.cpp
     ../runtime/gx/native_draw_audit.cpp ../runtime/gx/native_pose_bridge.cpp
     ../runtime/gx/authored_pose.cpp ../runtime/gx/subframe.cpp ../runtime/gx/rtx_semantics.cpp)
   target_link_libraries(melee_linux PRIVATE SDL2::SDL2 OpenGL::GL GLEW::GLEW)
@@ -60,8 +61,8 @@ if(MELEE_LINUX_GRAPHICS)
   endif()
 endif()
 # The whole Source Port (melee_source): every Windows feature on the shared host code.
-set(MELEE_PORT_GEN "" CACHE PATH "The guest translation's generated headers (hle_decls.h, guest_symbols.h)")
-if(MELEE_LINUX_GRAPHICS AND MELEE_PORT_GEN)
+option(MELEE_LINUX_FULL "Also configure melee_source (needs CURL, OpenSSL, FFmpeg and libdxcompiler.so)" ON)
+if(MELEE_LINUX_GRAPHICS AND MELEE_LINUX_FULL)
   add_subdirectory(full)
 endif()
 add_custom_command(TARGET melee_linux POST_BUILD
@@ -83,6 +84,13 @@ endif()
 add_test(NAME linux_host_version COMMAND melee_linux --version)
 add_test(NAME linux_host_memory COMMAND melee_linux --memory-self-test)
 add_test(NAME linux_host_services COMMAND melee_linux --host-self-test "${CMAKE_CURRENT_BINARY_DIR}/service-check")
+set(LINUX_AGENT_TEST_ARGS)
+if(MELEE_LINUX_GRAPHICS AND MELEE_XVFB_RUN)
+  set(LINUX_AGENT_TEST_ARGS "${MELEE_XVFB_RUN}")
+endif()
+add_test(NAME linux_agent_outputs COMMAND "${Python3_EXECUTABLE}" -B
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/agent_outputs_test.py" $<TARGET_FILE:melee_linux> ${LINUX_AGENT_TEST_ARGS})
+set_tests_properties(linux_agent_outputs PROPERTIES TIMEOUT 90)
 add_executable(linux_gc_adapter_test tests/gc_adapter_test.cpp)
 target_compile_features(linux_gc_adapter_test PRIVATE cxx_std_17)
 target_include_directories(linux_gc_adapter_test PRIVATE ../runtime/abi)
@@ -93,6 +101,8 @@ target_compile_features(linux_input_script_test PRIVATE cxx_std_17)
 target_include_directories(linux_input_script_test PRIVATE . ../runtime/abi)
 add_test(NAME linux_input_scripts COMMAND linux_input_script_test
   "${PROJECT_SOURCE_DIR}/port/scripts/native_vs.txt" "${CMAKE_CURRENT_BINARY_DIR}/input-script-check")
+# Labelled like the top level's tests (port/tests/test_labels.cmake): these are all quick.
+mu_label_tests_at_end()
 install(TARGETS melee_linux RUNTIME DESTINATION .)
 if(TARGET melee_game)
   install(TARGETS melee_game LIBRARY DESTINATION .)

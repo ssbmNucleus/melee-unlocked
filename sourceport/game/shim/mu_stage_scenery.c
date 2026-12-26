@@ -1,4 +1,4 @@
-/* The stage's own map objects, tagged for the renderer's looks (gx_core.h lightweight_background):
+/* The stage's own map objects, tagged for Arcade's grid backdrop (gx_core.h arcade_backdrop_draw):
  * which map gobj of the loaded stage a draw comes from, and whether that gobj is scenery (trees, the
  * backdrop, props off the play plane) rather than a floor, wall or platform. The renderer cannot tell
  * them apart by depth on stages whose scenery stands on the play plane (Dream Land's Whispy, Fountain

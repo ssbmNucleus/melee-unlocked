@@ -16,7 +16,7 @@ import re
 import subprocess
 from pathlib import Path
 
-NM = [r'C:\Users\user\toolchains\winlibs-gcc-15.3\mingw64\bin\nm.exe', r'C:\msys64\usr\bin\nm.exe', 'nm']
+NM = [r'C:\msys64\usr\bin\nm.exe', 'nm']
 
 
 def load_map(path):

@@ -4,10 +4,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "test_env.h"
 #include "renderer_gl.h"
-#include "../runtime/hle/yougame_parity.h"
-#ifdef YOUGAME_AGENT_TEST_HOOK
-#include "../runtime/hle/yougame_agent_present.h"
-#endif
 #ifdef MELEE_LINUX
 #include "../runtime/host/window.h"
 #endif
@@ -15,18 +11,15 @@
 #include "renderer_presenter.h"
 #endif
 #include "gx_shader.h"
+#include "pipeline_policy.h"
 #include "gx_texture.h"
 #include "pipeline_cache_store.h"
 #include "progress_frame.h"
 #include <limits>
 #ifdef GX_PC_SETTINGS   // the full game (port/linux/full): texture packs and F2 captures
-#include "texture_pack.h"
-#include "video_background.h"
-#include "user_shader.h"
+#include "texture_replacements.h"
+#include "border_art.h"
 #endif
-#include "video_background_learning.h"   // scene_slot: which scene is the character select (every build)
-#include "crt_shader.h"
-#include "gx_retro.h"
 #ifdef __APPLE__
 #include "shader_translation.h"
 #define GL_SILENCE_DEPRECATION
@@ -41,6 +34,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstdarg>
 #include <cstring>
 #include <fstream>
@@ -265,7 +259,12 @@ class Renderer final : public gx::Backend {
     if (glewInit() != GLEW_OK || !GLEW_VERSION_4_5) throw std::runtime_error("OpenGL 4.5 is required");
 #endif
     glGetError(); // GLEW can probe an invalid legacy enum in a core context.
+#ifdef __APPLE__
+    initial_vsync_ = vsync;
+    update_swap_interval();
+#else
     SDL_GL_SetSwapInterval(vsync ? 1 : 0);
+#endif
     std::fprintf(stderr, "Linux GX: OpenGL %s, %s\n", glGetString(GL_VERSION), glGetString(GL_RENDERER));
     glGenVertexArrays(1, &vao_); glBindVertexArray(vao_);
     glGenBuffers(1, &vertices_); glGenBuffers(1, &indices_); glGenBuffers(2, uniform_);
@@ -338,9 +337,6 @@ void main() {
     return {"opengl", recipes_.size(), programs_loaded_.load(), programs_linked_.load()};
   }
   ~Renderer() override {
-#ifdef YOUGAME_AGENT_TEST_HOOK
-    yougame::agent_present::recorder().stop(); // Drain evidence before the host's exit path.
-#endif
 #ifdef __APPLE__
     translations_.stop(); // Finish the active helper before any captured renderer state is destroyed.
     report_skips(true);
@@ -393,10 +389,6 @@ void main() {
   void set_hooks(Hooks hooks) { hooks_ = std::move(hooks); }
   const gx::RenderOptions* presentation_options() const override { return hooks_.options; }
   void submit_frame(const gx::Frame& frame, const gx::DrawMatrices* overrides) override {
-#ifdef MELEE_LINUX_X11_EMBED
-    int drawable_w = 0, drawable_h = 0;
-    if (hooks_.drawable_size && !hooks_.drawable_size(&drawable_w, &drawable_h)) return;
-#endif
     source_retrace_ = frame.source_retrace; // Includes shader work before drawing and after the swap.
 #ifdef __APPLE__
     Clock::time_point probe_start;
@@ -405,19 +397,13 @@ void main() {
     drain_programs();
 #endif
     if (hooks_.frame_begin) { hooks_.frame_begin(frame); invalidate_state(); }
-    widenable_scene_ = gx::frame_has_widenable_scene(frame);   // as the D3D backends: 16:9 reaches the screen
-    const int lightweight = hooks_.options ? hooks_.options->lightweight : 0;
-    gx::set_lightweight_level(lightweight);
-    if (hooks_.options) gx::publish_look(*hooks_.options);
-    effects_filter_ = gx::effects_filter(frame, gx::lightweight_effects_level(hooks_.options ? hooks_.options->effects_level : 0, lightweight));   // "Visual effects"
-    lightweight_filter_ = gx::lightweight_filter(frame, lightweight);   // "Lightweight"
+    if (hooks_.options) gx::publish_arcade_look(hooks_.options->arcade_look);
+    match_scene_filter_ = gx::match_scene_filter(frame);
 #ifdef GX_PC_SETTINGS
     if (hooks_.options) {
       // Texture packs switched on or off, or a skin picked on the character select: every cached
       // texture was built with or without its replacement (as the Windows renderers).
-      gx::video_bg::set_enabled(hooks_.options->video_backgrounds);
-      gx::video_bg::begin_frame(frame.scene_major, frame.scene_minor);
-      if (gx::texpack::configure(hooks_.options->custom_textures, hooks_.options->dump_textures) || gx::texpack::take_cosmetics_changed()) {
+      if (gx::texture_replacements::configure(hooks_.options->custom_textures) || gx::texture_replacements::take_cosmetics_changed()) {
         invalidate_state();
         for (auto& t : textures_) destroy(t.second);
         textures_.clear();
@@ -450,44 +436,19 @@ void main() {
     }
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indices_);
     glBindBufferBase(GL_UNIFORM_BUFFER, 0, uniform_[0]); glBindBufferBase(GL_UNIFORM_BUFFER, 1, uniform_[1]);
-    gx::set_main_projection(gx::frame_scene_draw(frame));
-    gx::set_css_scene(gx::video_bg::learning::scene_slot(frame.scene_major, frame.scene_minor) == 0);   // the character select, as Direct3D decides it
 #ifdef GX_PC_SETTINGS
-    // Menu video backgrounds: the character select's video goes in after Melee's untextured
-    // animated backdrop, the stage select's right after the learned backdrop draw (as on Windows).
-    const gx::EfbCopy* screen = nullptr;
-    for (const auto& copy : frame.copies) if (copy.to_xfb) screen = &copy;
-    int fullscreen_slot = -1;
-    const std::shared_ptr<const gx::video_bg::Frame> fullscreen = gx::video_bg::fullscreen_frame(&fullscreen_slot);
-    const bool css_fullscreen = fullscreen && fullscreen_slot == 0 && screen;
-    unsigned leading_untextured = 0;
-    bool background_drawn = false;
+    const auto css = gx::border_art::css_layer(frame, hooks_.options && hooks_.options->video_backgrounds);
 #endif
     for (const auto& command : frame.commands) {
       if (command.kind == gx::FrameCommand::Draw) {
         const auto& dc = frame.draws.at(command.index);
 #ifdef GX_PC_SETTINGS
-        if (css_fullscreen && !background_drawn) {
-          bool textured = false;
-          for (const auto& texture : dc.textures) textured |= texture.used;
-          if (!textured) ++leading_untextured;
-          else if (gx::video_bg::learning::should_insert_fullscreen_layer(fullscreen_slot, leading_untextured, textured)) {
-            draw_video_layer(fullscreen, fullscreen_slot, *screen);
-            background_drawn = true;
-          }
-        }
-        draw_video_slot_ = -1;
+        if (&dc == css.before) draw_video_layer(css.image, *css.screen);
 #endif
         draw(frame, dc, overrides ? overrides + command.index : nullptr, vertex_offsets_[command.index]);
-#ifdef GX_PC_SETTINGS
-        if (fullscreen && screen && fullscreen_slot == 1 && draw_video_slot_ == 1 && !background_drawn) {
-          draw_video_layer(fullscreen, fullscreen_slot, *screen);
-          background_drawn = true;
-        }
-#endif
       } else {
         const auto& c = frame.copies.at(command.index);
-        if (c.to_xfb) { if (!skip_) { capture_sequence_ = frame.sequence; present(c, frame); } }
+        if (c.to_xfb) { if (!skip_) present(c, frame); }
         else copy(c);
         if (c.clear) clear(c);
       }
@@ -510,20 +471,34 @@ void main() {
   }
   // --capture-frame / --capture-sim-frame / --capture-every / --capture-burst, and F2 (the next N
   // frames into capture/), as the Windows renderers write them.
-  void captures(uint64_t sequence) {
+  void captures(const gx::Frame& frame) {
     const gx::RenderOptions* o = hooks_.options;
     const uint32_t n = presented_;
     try {
       if (o && !o->capture_path.empty()) {
-        if (o->capture_sim_frame && !capture_frame_ && sequence >= o->capture_sim_frame) capture_frame_ = n;
+        static const uint32_t at_match = [] {
+          const char* value = host::test_env::getenv("MELEE_TEST_CAPTURE_MATCH_FRAME");
+          return value ? uint32_t(std::strtoul(value, nullptr, 10)) : 0u;
+        }();
+        if (!capture_frame_) {
+          if (o->capture_sim_frame && frame.sequence >= o->capture_sim_frame) {
+            capture_frame_ = n;
+          } else if (!o->capture_sim_frame && at_match && gx::frame_in_match(frame) &&
+                     frame.source_match_frame >= at_match) {
+            capture_frame_ = n;
+            host::log("capture: match frame %u at simulation frame %llu", frame.source_match_frame,
+                      (unsigned long long)frame.sequence);
+          }
+        }
         const uint32_t at = capture_frame_ ? capture_frame_ : o->capture_frame;
         const bool burst = o->capture_burst && at && n >= at && n < at + o->capture_burst;
-        if (n == at && !burst) capture_window(o->capture_path);
+        if (n == at && !burst) capture_window(o->capture_path, frame.sequence);
         else if (burst || (o->capture_every && n % o->capture_every == 0)) {
           const std::string& base = o->capture_path;
           char suffix[48];
           std::snprintf(suffix, sizeof suffix, "_%05u.ppm", n);
-          capture_window(base.substr(0, base.size() > 4 && base.compare(base.size() - 4, 4, ".ppm") == 0 ? base.size() - 4 : base.size()) + suffix);
+          capture_window(base.substr(0, base.size() > 4 && base.compare(base.size() - 4, 4, ".ppm") == 0 ? base.size() - 4 : base.size()) + suffix,
+                         frame.sequence);
         }
       }
 #ifdef GX_PC_SETTINGS
@@ -532,7 +507,7 @@ void main() {
         std::filesystem::create_directories("capture");
         char name[64];
         std::snprintf(name, sizeof name, "capture/blink_%05u.ppm", n);
-        capture_window(name);
+        capture_window(name, frame.sequence);
         if (want == 1) std::fprintf(stderr, "capture: wrote the requested frames into capture/\n");
       }
 #endif
@@ -541,15 +516,16 @@ void main() {
     }
   }
   // The window as it is about to be shown (picture, border art, the settings and practice menus).
-  void capture_window(const std::filesystem::path& path) {
+  void capture_window(const std::filesystem::path& path, uint64_t sequence) {
     int w = 0, h = 0; SDL_GL_GetDrawableSize(window_, &w, &h);
     if (w <= 0 || h <= 0) return;
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
     std::vector<uint8_t> pixels(static_cast<size_t>(w) * h * 3);
     glPixelStorei(GL_PACK_ALIGNMENT, 1); glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
-    std::ofstream f(path, std::ios::binary); f << "P6\n" << w << " " << h << "\n255\n";
-    for (int y = h - 1; y >= 0; --y) f.write(reinterpret_cast<char*>(pixels.data()) + size_t(y) * w * 3, size_t(w) * 3);
+    std::ofstream f(path, std::ios::binary); gx::write_ppm(f, uint32_t(w), uint32_t(h), pixels.data(), uint32_t(w * 3), 3, true, true);
+    f.close();
     if (!f) throw std::runtime_error("Cannot write frame capture: " + path.string());
+    host::log("captured %s (sim frame %llu)", path.string().c_str(), (unsigned long long)sequence);
   }
   void capture(const std::filesystem::path& path) {
     resolve_msaa();
@@ -702,7 +678,7 @@ void main() {
     shader_log("opengl: shader seed added %zu shaders and %zu program recipes", copied, added);
   }
   // Every recorded program is built again at start. macOS keeps no program binaries, so a big cache (or the shipped
-  // seed) would hold the first frame for seconds: there the start builds what fits in MELEE_PREWARM_BOOT_MS (500),
+  // seed) would hold the first frame for seconds: there the start builds what fits in MELEE_PREWARM_BOOT_MS (4000),
   // the player's own programs first, and the rest are built between frames, MELEE_PREWARM_FRAME_MS (4) per frame.
   // Missing translations are queued; ready GLSL shares the per-frame compile budget. Elsewhere all recipes are visited at start.
   void prewarm(bool prewarm_only) {
@@ -715,7 +691,7 @@ void main() {
       saved_recipes_ = recipes_.size();
     }
     pending_ = recipes_; pending_next_ = 0;
-    const double boot_ms = prewarm_only ? std::numeric_limits<double>::max() : env_ms("MELEE_PREWARM_BOOT_MS", 500);
+    const double boot_ms = prewarm_only ? std::numeric_limits<double>::max() : env_ms("MELEE_PREWARM_BOOT_MS", 4000);
     const size_t count = pending_.size();
     const double ms = prewarm_some(boot_ms);
     shader_log("opengl: prewarmed %zu programs from %zu recipes before guest startup in %.1f ms%s%s",
@@ -882,7 +858,11 @@ void main() {
   }
   bool compile_allowed() const {
     // GL calls cannot be interrupted. Never start another compile/link once the budget is spent.
-    return sync_shaders_ || boot_prewarm_ || compile_spent_ms_ < compile_budget_ms_;
+    gx::ShaderMissFacts miss;
+    miss.backend = gx::PipelineBackend::OpenGL;
+    miss.force_inline = sync_shaders_ || boot_prewarm_;
+    miss.inline_budget_left = compile_spent_ms_ < compile_budget_ms_;
+    return gx::shader_not_ready(miss).action == gx::ShaderMissAction::CompileNow;
   }
   struct ProgramBuild {
     ProgramRecipe recipe;
@@ -1024,7 +1004,11 @@ void main() {
       {
         std::lock_guard<std::mutex> lock(translate_mutex_);
         failed_before = translate_failed_.count(key) != 0;
-        if (!prewarming_ && !failed_before) {
+        gx::ShaderMissFacts miss;
+        miss.backend = gx::PipelineBackend::OpenGL;
+        miss.async_workers = true;
+        miss.force_inline = prewarming_ || failed_before;
+        if (gx::shader_not_ready(miss).action == gx::ShaderMissAction::Skip) {
           if (translate_pending_.insert(key).second) {
             translate_jobs_.push_back({key, stage, std::move(source), prefix, output});
             translate_cv_.notify_one();
@@ -1145,38 +1129,24 @@ void main() {
     if (auto c = copies_.find(t.addr & 0x3FFFFFFFu); c != copies_.end()) { c->second.used = sequence_; return c->second.id; }
     if (!t.data || !t.width || !t.height) return 0;
 #ifdef GX_PC_SETTINGS
-    if (gx::video_bg::wants_texture_names()) {
-      int slot = -1;
-      const auto video = gx::video_bg::lookup(gx::texpack::base_name(t, *t.data), t.width, t.height, &slot);
-      if (video && slot >= 0 && slot < 2 && !video->bgra.empty())
-        if (const GLuint id = video_texture(video, slot)) { draw_video_slot_ = slot; return id; }
-    }
 #endif
     const uint64_t desc[] = {t.data->hash, t.width, t.height, t.format, t.tlut_format, t.mip_levels};
-    const uint64_t key = gx::look_key(gx::hash_bytes(desc, sizeof desc), look_surface_);
+    const uint64_t key = gx::hash_bytes(desc, sizeof desc);
     if (auto i = textures_.find(key); i != textures_.end()) { i->second.used = sequence_; return i->second.id; }
     if (probe_.on) ++probe_.uploads;
     invalidate_state(); // Allocation binds on the currently active texture unit.
-    if (auto small = gx::look_replacement(t, look_surface_)) {   // the look's treated copy, one level (gx_retro.h)
-      Texture entry; entry.width = small->width; entry.height = small->height; entry.used = sequence_; entry.levels = 1;
-      glGenTextures(1, &entry.id); glBindTexture(GL_TEXTURE_2D, entry.id);
-      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, small->width, small->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, small->pixels.data());
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
-      entry.bytes = small->pixels.size();
-      const GLuint id = entry.id; textures_.emplace(key, entry); return id;
-    }
     Texture entry; entry.width = t.width; entry.height = t.height; entry.used = sequence_;
     entry.levels = gx::texture_mip_count(t.width, t.height, t.mip_levels);
     // Custom texture pack or a skin's companion textures: Dolphin's name for this texture, then its
     // PNG if a source has one (once per unique texture, never per draw), as on Windows.
     std::string pack_name;
 #ifdef GX_PC_SETTINGS
-    if (gx::texpack::enabled() || gx::texpack::dumping() || gx::texpack::cosmetics_enabled()) {
-      pack_name = gx::texpack::base_name(t, *t.data);
-      if (gx::texpack::has(pack_name)) {
+    if (gx::texture_replacements::enabled() || gx::texture_replacements::cosmetics_enabled()) {
+      pack_name = gx::texture_replacements::base_name(t, *t.data);
+      if (gx::texture_replacements::has(pack_name)) {
         constexpr uint64_t budget = 512ull << 20;
-        std::shared_ptr<const gx::texpack::Replacement> r = gx::texpack::load(pack_name, replacement_bytes_ < budget ? budget - replacement_bytes_ : 0);
-        gx::texpack::note_lookup(r != nullptr);
+        std::shared_ptr<const gx::texture_replacements::Replacement> r = gx::texture_replacements::load(pack_name, replacement_bytes_ < budget ? budget - replacement_bytes_ : 0);
+        gx::texture_replacements::note_lookup(r != nullptr);
         if (r) {
           glGenTextures(1, &entry.id); glBindTexture(GL_TEXTURE_2D, entry.id);
           entry.width = r->width; entry.height = r->height; entry.levels = std::max(1u, r->levels);
@@ -1200,9 +1170,6 @@ void main() {
       const uint32_t bytes = gx::texture_level_bytes(w, h, t.format);
       if (bytes > remaining) { destroy(entry); throw std::runtime_error("GX texture mip exceeded snapshot bytes"); }
       gx::decode_texture(data, w, h, t.format, t.data->palette.data(), t.tlut_format, decoded_);
-#ifdef GX_PC_SETTINGS
-      if (gx::texpack::dumping() && !pack_name.empty()) gx::texpack::dump_level(pack_name, level, decoded_.data(), w, h);
-#endif
       glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, decoded_.data());
       entry.bytes += static_cast<uint64_t>(w) * h * 4; data += bytes; remaining -= bytes;
       w = std::max(1u, w / 2); h = std::max(1u, h / 2);
@@ -1234,8 +1201,7 @@ void main() {
     samplers_.emplace(key, s); return s;
   }
   void draw(const gx::Frame& frame, const gx::DrawCall& dc, const gx::DrawMatrices* matrices, size_t vertex_override) {
-    if (gx::skip_for_effects(effects_filter_, dc)) return;
-    if (gx::skip_for_lightweight(lightweight_filter_, frame, dc)) return;   // "Lightweight" 2+: scenery behind the play plane
+    if (gx::skip_for_arcade_backdrop(match_scene_filter_, frame, dc)) return;
     GLuint p = program(dc);
     if (!p) {
 #ifdef __APPLE__
@@ -1280,10 +1246,13 @@ void main() {
     if (emitted_.depth_mask.changed(depth_write)) glDepthMask(depth_write);
     const GLenum depth_func = compare[gx::bits(zmode, 1, 3)];
     if (emitted_.depth_func.changed(depth_func)) glDepthFunc(depth_func);
-    capability(emitted_.cull, GL_CULL_FACE, cull != 0);
-    if (cull) {
+    const gx::CullSelect culled = gx::cull_select(gx::PipelineBackend::OpenGL, cull);
+    capability(emitted_.cull, GL_CULL_FACE, culled != gx::CullSelect::Off);
+    if (culled != gx::CullSelect::Off) {
       const GLenum front = clockwise_front_ ? GL_CW : GL_CCW;
-      const GLenum face = cull == 2 ? GL_FRONT : cull == 3 ? GL_FRONT_AND_BACK : GL_BACK;
+      const GLenum face = culled == gx::CullSelect::CullFront ? GL_FRONT
+                        : culled == gx::CullSelect::CullBoth ? GL_FRONT_AND_BACK
+                        : GL_BACK;
       if (emitted_.front_face.changed(front)) glFrontFace(front);
       if (emitted_.cull_face.changed(face)) glCullFace(face);
     }
@@ -1300,16 +1269,13 @@ void main() {
     glBindBuffer(GL_UNIFORM_BUFFER, uniform_[0]); glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof vc, &vc);
     glBindBuffer(GL_UNIFORM_BUFFER, uniform_[1]); glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof pc, &pc);
 #endif
-    const bool flat = gx::lightweight_flat(lightweight_filter_, dc);   // "Lightweight" 3+: one white texel instead
-    look_surface_ = gx::look_surface(lightweight_filter_, dc);
-    const bool unfiltered = gx::look_unfiltered(lightweight_filter_, dc);
     for (int unit = 0; unit < 8; ++unit) {
       const GLenum active = GL_TEXTURE0 + unit;
       if (emitted_.active_texture.changed(active)) glActiveTexture(active);
       // Keep allocation after the active-unit change, as in the original command stream.
-      const GLuint tex = !dc.textures[unit].used ? 0 : flat ? white_texture() : texture(dc.textures[unit]);
+      const GLuint tex = !dc.textures[unit].used ? 0 : texture(dc.textures[unit]);
       if (emitted_.textures[unit].changed(tex)) glBindTexture(GL_TEXTURE_2D, tex);
-      const GLuint samp = sampler(unfiltered ? gx::unfiltered_mode0(dc.textures[unit].mode0) : dc.textures[unit].mode0, dc.textures[unit].mode1);
+      const GLuint samp = sampler(dc.textures[unit].mode0, dc.textures[unit].mode1);
       if (emitted_.samplers[unit].changed(samp)) glBindSampler(unit, samp);
     }
     index_scratch_.clear(); gx::DrawTopology topology = gx::DrawTopology::Unsupported;
@@ -1327,10 +1293,7 @@ void main() {
     }
     if (probe_.on) ++probe_.draws;
     GlProbeScope cost(probe_.slot(probe_.draw));
-    const bool wire = gx::look_wire(lightweight_filter_, dc);   // "Lightweight" 5 or a Wire look
-    if (wire) { capability(emitted_.cull, GL_CULL_FACE, false); glPolygonMode(GL_FRONT_AND_BACK, GL_LINE); }
     glDrawElements(topology == gx::DrawTopology::Lines ? GL_LINES : GL_TRIANGLES, index_scratch_.size(), GL_UNSIGNED_INT, nullptr);
-    if (wire) glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
   }
   // MSAA (Anti-aliasing 2x/4x/8x MSAA): draws go to multisampled renderbuffers, blitted into the EFB
   // textures (colour and depth) before every copy, present and capture.
@@ -1367,21 +1330,12 @@ void main() {
     glBlitFramebuffer(0, 0, width_, height_, 0, 0, width_, height_, GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST);
     glBindFramebuffer(GL_FRAMEBUFFER, efb_);
   }
-  GLuint white_texture() {
-    if (white_) return white_;
-    invalidate_state(); // Allocation changes the current unit's texture binding.
-    const uint32_t white = 0xFFFFFFFFu;
-    glGenTextures(1, &white_); glBindTexture(GL_TEXTURE_2D, white_);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &white);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
-    return white_;
-  }
   void clear(const gx::EfbCopy& c) {
     invalidate_state();
     glBindFramebuffer(GL_FRAMEBUFFER, draw_fbo()); glEnable(GL_SCISSOR_TEST);
     glScissor(c.src_x * scale_, height_ - (c.src_y + c.src_h) * scale_, c.src_w * scale_, c.src_h * scale_);
     glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE); glDepthMask(GL_TRUE);
-    const uint32_t clear_colour = gx::look_clear_colour(lightweight_filter_.in_match, c.clear_color);   // the look's background
+    const uint32_t clear_colour = gx::arcade_clear_colour(match_scene_filter_.in_match, c.clear_color);
     glClearColor(((clear_colour >> 16) & 255) / 255.0f, ((clear_colour >> 8) & 255) / 255.0f, (clear_colour & 255) / 255.0f, (clear_colour >> 24) / 255.0f);
     glClearDepth(1 - c.clear_z / 16777215.0); glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
   }
@@ -1417,11 +1371,6 @@ void main() {
     resolve_msaa();
     invalidate_state();
     int w = 0, h = 0;
-#ifdef MELEE_LINUX_X11_EMBED
-    if (hooks_.drawable_size) {
-      if (!hooks_.drawable_size(&w, &h)) return;
-    } else
-#endif
     SDL_GL_GetDrawableSize(window_, &w, &h);
     if (w <= 0 || h <= 0) return;
 #ifdef __APPLE__
@@ -1468,10 +1417,10 @@ void main() {
     }
 #endif
 #ifdef GX_PC_SETTINGS
-    if (test_fill < 0 && hooks_.options) border_art(w, h);
+    if (test_fill < 0 && hooks_.options) draw_border_art(w, h);
 #endif
     if (test_fill < 0) {
-      const double aspect = hooks_.options ? gx::presented_aspect(*hooks_.options, w, h, widenable_scene_) : 73.0 / 60.0;
+      const double aspect = hooks_.options ? gx::presented_aspect(*hooks_.options, frame.widescreen_aspect) : gx::kNativeAspect;
       int pw = w, ph = std::lround(w / aspect);
       if (ph > h) { ph = h; pw = std::lround(h * aspect); }
       picture(c, w, h, pw, ph);
@@ -1482,44 +1431,11 @@ void main() {
       invalidate_state(); // UI owns arbitrary GL state.
       glBindVertexArray(vao_);
     }
-    if (test_fill < 0) { ++presented_; captures(capture_sequence_); --presented_; }   // the finished window, menus included
+    if (test_fill < 0) { ++presented_; captures(frame); --presented_; }   // the finished window, menus included
     test_shot(w, h);
-#ifdef YOUGAME_AGENT_TEST_HOOK
-    auto& evidence = yougame::agent_present::recorder();
-    yougame::agent_present::Image strip;
-    int window_w = 0, window_h = 0;
-    if (evidence.enabled()) SDL_GetWindowSize(window_, &window_w, &window_h);
-    if (evidence.wants_frame(uint64_t(presented_) + 1)) {
-      // Read the actual window back buffer, including letterbox and UI, before swapping.
-      // As in f7bef74/19ae8c7; restore pack state because before_swap can leave a PBO bound.
-      GLint read_fbo = 0, pack_buffer = 0, alignment = 0, row_length = 0, skip_rows = 0, skip_pixels = 0;
-      glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo);
-      glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack_buffer);
-      glGetIntegerv(GL_PACK_ALIGNMENT, &alignment); glGetIntegerv(GL_PACK_ROW_LENGTH, &row_length);
-      glGetIntegerv(GL_PACK_SKIP_ROWS, &skip_rows); glGetIntegerv(GL_PACK_SKIP_PIXELS, &skip_pixels);
-      glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-      GLint read_buffer = 0; glGetIntegerv(GL_READ_BUFFER, &read_buffer);
-      glReadBuffer(GL_BACK); glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-      glPixelStorei(GL_PACK_ALIGNMENT, 1); glPixelStorei(GL_PACK_ROW_LENGTH, 0);
-      glPixelStorei(GL_PACK_SKIP_ROWS, 0); glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
-      std::vector<uint8_t> pixels(size_t(w) * h * 3);
-      glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
-      glReadBuffer(read_buffer); glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
-      glBindBuffer(GL_PIXEL_PACK_BUFFER, pack_buffer);
-      glPixelStorei(GL_PACK_ALIGNMENT, alignment); glPixelStorei(GL_PACK_ROW_LENGTH, row_length);
-      glPixelStorei(GL_PACK_SKIP_ROWS, skip_rows); glPixelStorei(GL_PACK_SKIP_PIXELS, skip_pixels);
-      strip = yougame::agent_present::downscale(pixels.data(), w, h);
-    }
-    const auto record_present = [&] {
-      evidence.after_swap(presented_, frame.source_retrace, frame.scene_major, frame.scene_minor,
-                          w, h, window_w, window_h, std::move(strip));
-    };
-#endif
 #ifdef __APPLE__
+    update_swap_interval();
     { GlProbeScope cost(probe_.slot(probe_.swap)); SDL_GL_SwapWindow(window_); } ++presented_;
-#ifdef YOUGAME_AGENT_TEST_HOOK
-    record_present();
-#endif
     // Notify both the regular-window and embedded-panel first-frame policies.
     if (hooks_.after_swap) hooks_.after_swap(presented_);
     if (!pending_.empty()) {
@@ -1530,9 +1446,6 @@ void main() {
     glBindFramebuffer(GL_FRAMEBUFFER, draw_fbo());
 #else
     SDL_GL_SwapWindow(window_); ++presented_;
-#ifdef YOUGAME_AGENT_TEST_HOOK
-    record_present();
-#endif
     if (hooks_.after_swap) hooks_.after_swap(presented_);
     glBindFramebuffer(GL_FRAMEBUFFER, draw_fbo());
 #endif
@@ -1540,40 +1453,15 @@ void main() {
     if (error != GL_NO_ERROR) throw std::runtime_error("OpenGL GX frame failed with error " + std::to_string(error));
     // Ready = the game drew its first real frame, visible or not: the page hides the embed under its loading cover
     // until ready, so waiting for visibility deadlocked until the page's 20 s safety (10-25).
-    yougame::parity::signals.presented(test_fill < 0);
     invalidate_state();
   }
-  // The picture on the window: the EFB's frame region averaged over each output pixel when it is
-  // larger (supersampling), sharpened, with brightness, contrast and vibrance, or drawn through the
-  // CRT tube model. The same maths as the Windows present pass (gx_d3d11.cpp, crt_shader.h).
+  // Average the EFB over each output pixel when the source is larger.
   void picture(const gx::EfbCopy& c, int w, int h, int pw, int ph) {
-    const gx::RenderOptions* o = hooks_.options;
     if (!picture_program_) picture_program_ = build_picture_program();
-    const gx::CrtLook look = gx::crt_look(o ? o->crt_filter : 0, o ? o->crt_curve : 1.0f);
-    const float lines = std::max(float(c.src_h) * c.y_scale, 1.0f);
-    // A shader preset (Video settings) takes the place of the built-in CRT model, as on Windows: the
-    // plain picture goes into a console-sized texture and the preset draws that into the window.
-    bool shader_on = false;
-#ifdef GX_PC_SETTINGS
-    shader_on = o && gx::user_shader::gl_prepare(o->shader_preset, [](const char* name) { return (const void*)SDL_GL_GetProcAddress(name); });
-    glBindVertexArray(vao_);
-#endif
-    const bool crt_on = o && o->crt_filter && !shader_on;
-    float vh = float(ph), vw = float(pw);
-    gx::CrtFit fit{vh, 0.0f, lines};
-    // Only the built-in CRT model lays its lines on whole pixels (crt_fit: more, finer lines, no border).
-    if (crt_on) fit = gx::crt_fit(vh, lines);
+    const float vh = float(ph), vw = float(pw);
     const float vx = std::floor((w - vw) * 0.5f), vy = std::floor((h - vh) * 0.5f);
-    const uint32_t sw = std::max(c.src_w, 1u), sh = uint32_t(std::max(std::lround(lines), 1L));
-    if (shader_on) {
-      shader_target(shader_source_, sw, sh);
-      shader_target(shader_output_, uint32_t(w), uint32_t(h));
-      glBindFramebuffer(GL_FRAMEBUFFER, shader_source_.fbo);
-      glViewport(0, 0, GLsizei(sw), GLsizei(sh));
-    } else {
-      glBindFramebuffer(GL_FRAMEBUFFER, 0);
-      glViewport(GLint(vx), GLint(vy), GLsizei(std::max(vw, 1.0f)), GLsizei(std::max(vh, 1.0f)));
-    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(GLint(vx), GLint(vy), GLsizei(std::max(vw, 1.0f)), GLsizei(std::max(vh, 1.0f)));
     glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glDisable(GL_STENCIL_TEST);
     glUseProgram(picture_program_);
     glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, color_); glBindSampler(0, 0);
@@ -1581,47 +1469,13 @@ void main() {
     glUniform1i(u("src"), 0);
     glUniform4f(u("rect"), c.src_w / float(gx::EFB_WIDTH), c.src_h / float(gx::EFB_HEIGHT), c.src_x / float(gx::EFB_WIDTH),
                 1 - (c.src_y + c.src_h) / float(gx::EFB_HEIGHT));
-    glUniform4f(u("sharp"), 1.0f / width_, 1.0f / height_, o && !shader_on ? std::clamp(o->sharpness, 0.0f, 1.0f) : 0.0f, 0.0f);
-    const float out_w = shader_on ? float(sw) : vw, out_h = shader_on ? float(sh) : vh;
-    const float bx = float(std::clamp(int(std::lround(double(c.src_w) * scale_ / std::max(out_w, 1.0f))), 1, 4));
-    const float by = float(std::clamp(int(std::lround(double(c.src_h) * scale_ / std::max(out_h, 1.0f))), 1, 4));
-    glUniform4f(u("box"), bx, by, 0, 0);
-    glUniform4f(u("col"), o ? o->brightness : 1.0f, o ? o->contrast : 1.0f, o ? o->vibrance : 1.0f, 0.0f);
-    glUniform4f(u("crt"), look.scan, look.mask, look.curve, fit.lines);
-    glUniform4f(u("crt2"), float(c.src_w), vh / fit.lines, look.halation, fit.shift);
-    glUniform1i(u("crt_on"), crt_on ? 1 : 0);
+    glUniform2f(u("texel_size"), 1.0f / width_, 1.0f / height_);
+    const float bx = float(std::clamp(int(std::lround(double(c.src_w) * scale_ / std::max(vw, 1.0f))), 1, 4));
+    const float by = float(std::clamp(int(std::lround(double(c.src_h) * scale_ / std::max(vh, 1.0f))), 1, 4));
+    glUniform2f(u("taps"), bx, by);
     glDrawArrays(GL_TRIANGLES, 0, 3);
-#ifdef GX_PC_SETTINGS
-    if (shader_on) {
-      // The preset into the window-sized texture, then that onto the window.
-      glBindFramebuffer(GL_FRAMEBUFFER, shader_output_.fbo);
-      glViewport(0, 0, w, h); glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
-      const gx::user_shader::Target where{vx, vy, uint32_t(std::max(vw, 1.0f)), uint32_t(std::max(vh, 1.0f))};
-      const bool drawn = gx::user_shader::gl_draw(shader_source_.id, sw, sh, shader_output_.id, uint32_t(w), uint32_t(h), where, presented_);
-      glBindVertexArray(vao_); glUseProgram(0); glDisable(GL_SCISSOR_TEST);
-      if (drawn) {
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, shader_output_.fbo);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-        glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-      }
-      glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    }
-#endif
     glViewport(0, 0, w, h);
   }
-  // A colour texture with its framebuffer, resized when needed (the shader preset's source and output).
-  void shader_target(Texture& t, uint32_t w, uint32_t h) {
-    if (t.id && t.width == w && t.height == h) return;
-    if (!t.id) { glGenTextures(1, &t.id); glGenFramebuffers(1, &t.fbo); }
-    glBindTexture(GL_TEXTURE_2D, t.id);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(w), GLsizei(h), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
-    glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.id, 0);
-    t.width = w; t.height = h;
-  }
-  Texture shader_source_, shader_output_;
   GLuint build_picture_program() {
     GLuint v = compile_gl(GL_VERTEX_SHADER, R"(#version 450 core
 out vec2 p;
@@ -1630,105 +1484,20 @@ void main() { vec2 q = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Positio
     GLuint f = compile_gl(GL_FRAGMENT_SHADER, R"(#version 450 core
 in vec2 p; layout(location = 0) out vec4 color;
 uniform sampler2D src;
-uniform vec4 rect, sharp, box, col, crt, crt2;
-uniform int crt_on;
-// t: a point of the picture, 0..1 from its top left (as the Windows shaders count).
-vec2 picture_uv(vec2 t) { return rect.zw + vec2(t.x, 1.0 - t.y) * rect.xy; }
+uniform vec4 rect;
+uniform vec2 texel_size, taps;
 vec4 downsample(vec2 uv) {
-  int nx = int(box.x), ny = int(box.y);
+  int nx = int(taps.x), ny = int(taps.y);
   if (nx <= 1 && ny <= 1) return texture(src, uv);
-  vec2 foot = sharp.xy * vec2(nx, ny);
+  vec2 foot = texel_size * vec2(nx, ny);
   vec4 acc = vec4(0.0);
   for (int y = 0; y < ny; ++y)
     for (int x = 0; x < nx; ++x) acc += texture(src, uv + (vec2(x, y) + 0.5) / vec2(nx, ny) * foot - 0.5 * foot);
   return acc / float(nx * ny);
 }
-vec3 crt_linear(vec3 c) { return pow(clamp(c, 0.0, 1.0), vec3(2.4)); }
-vec3 crt_at(vec2 t) {
-  vec2 half_texel = 0.5 * sharp.xy / rect.xy;
-  return crt_linear(texture(src, picture_uv(clamp(t, half_texel, 1.0 - half_texel))).rgb);
-}
-vec3 crt_scanline(vec2 t, float line_y, vec2 cell) {
-  const float ox[4] = float[](-0.9, -0.3, 0.3, 0.9);
-  const float wx[4] = float[](0.262, 0.862, 0.862, 0.262);
-  vec3 acc = vec3(0.0);
-  for (int k = 0; k < 4; ++k) {
-    float x = t.x + ox[k] * cell.x;
-    acc += wx[k] * (crt_at(vec2(x, line_y - 0.25 * cell.y)) + crt_at(vec2(x, line_y + 0.25 * cell.y)));
-  }
-  return acc / (2.0 * 2.248);
-}
-vec3 crt_beam(vec3 c, float d, float depth, float pixel) {
-  vec3 level = sqrt(clamp(c, 0.0, 1.0));
-  vec3 sigma = mix(vec3(mix(0.62, 0.24, depth)), vec3(mix(0.62, 0.43, depth)), level);
-  sigma = sqrt(sigma * sigma + pixel * pixel / 12.0);
-  return c * exp(-0.5 * d * d / (sigma * sigma)) / (sigma * 2.5066);
-}
-vec3 crt_mask(vec2 pos, float depth, float per_line) {
-  if (depth <= 0.0) return vec3(1.0);
-  vec3 m;
-  if (per_line >= 2.8) {
-    int x = int(pos.x) % 3;
-    m = x == 0 ? vec3(1, 0, 0) : (x == 1 ? vec3(0, 1, 0) : vec3(0, 0, 1));
-    return mix(vec3(1.0), m, depth) / (1.0 - depth * 2.0 / 3.0);
-  }
-  m = (int(pos.x) & 1) != 0 ? vec3(0, 1, 0) : vec3(1, 0, 1);
-  return mix(vec3(1.0), m, depth) / (1.0 - depth * 0.5);
-}
-vec3 crt_pixel(vec2 pos, vec2 t) {
-  vec2 one_pixel = fwidth(t);
-  float face = 1.0;
-  if (crt.z > 0.0) {
-    vec2 q = t * 2.0 - 1.0;
-    q *= 1.0 + crt.z * vec2(q.y * q.y, q.x * q.x);
-    q /= 1.0 + crt.z * 0.5;
-    vec2 px = 4.0 * one_pixel;
-    vec2 e = smoothstep(0.0, 1.0, (1.0 - abs(q)) / max(px, vec2(1e-5)));
-    vec2 corner = max(abs(q) - (1.0 - 0.045), 0.0) / 0.045;
-    face = e.x * e.y * clamp((1.0 - length(corner)) / max(max(px.x, px.y) / 0.045, 1e-5), 0.0, 1.0);
-    face *= 1.0 - 0.35 * crt.z * dot(q, q) * 0.5;
-    t = q * 0.5 + 0.5;
-  }
-  if (face <= 0.0) return vec3(0.0);
-  float lines = max(crt.w, 1.0), per_line = max(crt2.y, 0.01);
-  vec2 cell = 1.0 / vec2(max(crt2.x, 1.0), lines);
-  float depth = crt.x * clamp(per_line - 1.0, 0.0, 1.0);
-  float y = t.y * lines - 0.5 + crt2.w;
-  float upper = floor(y), d = y - upper;
-  vec3 a = crt_scanline(t, (upper + 0.5) * cell.y, cell);
-  vec3 b = crt_scanline(t, (upper + 1.5) * cell.y, cell);
-  float pixel = 1.0 / per_line;
-  vec3 c = crt_beam(a, d, depth, pixel) + crt_beam(b, 1.0 - d, depth, pixel);
-  if (crt2.z > 0.0) {
-    vec2 h = 1.6 * cell;
-    vec3 halo = 0.25 * (crt_at(t + vec2(-h.x, -h.y)) + crt_at(t + vec2(h.x, -h.y)) + crt_at(t + vec2(-h.x, h.y)) + crt_at(t + h));
-    c = mix(c, max(c, halo), crt2.z);
-  }
-  c *= crt_mask(pos, crt.y, per_line);
-  return pow(clamp(c * face, 0.0, 1.0), vec3(1.0 / 2.2));
-}
 void main() {
   vec2 uv = rect.zw + p * rect.xy;
-  vec3 rgb;
-  if (crt_on != 0) {
-    rgb = crt_pixel(gl_FragCoord.xy, vec2(p.x, 1.0 - p.y));
-  } else {
-    vec4 c = downsample(uv);
-    rgb = c.rgb;
-    if (sharp.z > 0.0) {
-      // Contrast-adaptive sharpening over neighbours one output pixel away.
-      vec2 st = sharp.xy * max(box.xy, vec2(1.0));
-      vec3 n = texture(src, uv + vec2(0, st.y)).rgb, s = texture(src, uv - vec2(0, st.y)).rgb;
-      vec3 w = texture(src, uv - vec2(st.x, 0)).rgb, e = texture(src, uv + vec2(st.x, 0)).rgb;
-      vec3 mn = min(min(min(n, s), min(w, e)), rgb), mx = max(max(max(n, s), max(w, e)), rgb);
-      vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
-      vec3 wgt = amp * (-1.0 / mix(8.0, 5.0, clamp(sharp.z, 0.0, 1.0)));
-      rgb = clamp((rgb + (n + s + w + e) * wgt) / (1.0 + 4.0 * wgt), 0.0, 1.0);
-    }
-  }
-  rgb = (rgb * col.x - 0.5) * col.y + 0.5;
-  float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
-  color = vec4(clamp(mix(vec3(luma), rgb, col.z), 0.0, 1.0), 1.0);
+  color = vec4(downsample(uv).rgb, 1.0);
 }
 )");
     const GLuint program = link_gl(v, f); glDeleteShader(v); glDeleteShader(f);
@@ -1737,10 +1506,10 @@ void main() {
 #ifdef GX_PC_SETTINGS
   // A video frame in its slot's texture (re-uploaded only when the decoder has a new one). The rows
   // arrive as the Windows decoder hands them on, so they sample the same way.
-  GLuint video_texture(const std::shared_ptr<const gx::video_bg::Frame>& f, int slot) {
-    if (!f || slot < 0 || slot >= gx::video_bg::kVideoSlots || f->bgra.empty()) return 0;
+  GLuint upload_video(const std::shared_ptr<const gx::border_art::Frame>& f, bool css) {
+    if (!f || f->bgra.empty()) return 0;
     invalidate_state(); // Video uploads also bind on the current texture unit.
-    VideoTexture& v = video_[slot];
+    BorderTexture& v = video_[css];
     if (!v.id || v.width != f->width || v.height != f->height) {
       if (!v.id) glGenTextures(1, &v.id);
       glBindTexture(GL_TEXTURE_2D, v.id);
@@ -1769,8 +1538,8 @@ void main() {
     glUniform4f(glGetUniformLocation(copy_program_, "source_rect"), rect[0], rect[1], rect[2], rect[3]);
     glDrawArrays(GL_TRIANGLES, 0, 3);
   }
-  void draw_video_layer(const std::shared_ptr<const gx::video_bg::Frame>& f, int slot, const gx::EfbCopy& screen) {
-    const GLuint id = video_texture(f, slot);
+  void draw_video_layer(const std::shared_ptr<const gx::border_art::Frame>& f, const gx::EfbCopy& screen) {
+    const GLuint id = upload_video(f, true);
     if (!id) return;
     glBindVertexArray(vao_);
     glBindFramebuffer(GL_FRAMEBUFFER, draw_fbo());
@@ -1782,18 +1551,14 @@ void main() {
     copy_quad(id, rect);
     glBindVertexArray(vao_);
     invalidate_state(); // The next game draw must restore the state changed by the video pass.
-    if (!video_layer_logged_[slot & 1]) {
-      video_layer_logged_[slot & 1] = true;
-      std::fprintf(stderr, "video backgrounds: %s full-screen layer drawn (OpenGL)\n", slot ? "SSS" : "CSS");
-    }
   }
   // Border art (Video settings) fills the window behind the picture, cropped to the window's shape.
-  void border_art(int w, int h) {
-    gx::video_bg::set_border(hooks_.options->border_art);
+  void draw_border_art(int w, int h) {
+    gx::border_art::set_border(hooks_.options->border_art);
     bool reversed = false;
-    const auto art = gx::video_bg::border_frame(&reversed);
+    const auto art = gx::border_art::border_frame(&reversed);
     if (!art) return;
-    const GLuint id = video_texture(art, gx::video_bg::kBorderSlot);
+    const GLuint id = upload_video(art, false);
     if (!id) return;
     const float window = float(w) / std::max(float(h), 1.0f), shape = float(art->width) / std::max(float(art->height), 1.0f);
     const float sx = shape > window ? window / shape : 1.0f, sy = shape > window ? 1.0f : shape / window;
@@ -1803,11 +1568,9 @@ void main() {
     glViewport(0, 0, w, h);
     copy_quad(id, rect);
   }
-  struct VideoTexture { GLuint id = 0; uint32_t width = 0, height = 0; uint64_t serial = 0; };
-  VideoTexture video_[gx::video_bg::kVideoSlots];
-  bool video_layer_logged_[2] = {false, false};
+  struct BorderTexture { GLuint id = 0; uint32_t width = 0, height = 0; uint64_t serial = 0; };
+  BorderTexture video_[2];
 #endif
-  int draw_video_slot_ = -1;   // the video slot the last draw sampled (the stage select's layer follows it)
   // A cached texture dropped: its texture pack bytes go back to the replacement budget (as on Windows).
   void release(Texture& t) {
     replacement_bytes_ -= std::min(replacement_bytes_, t.replacement_bytes);
@@ -1839,6 +1602,15 @@ void main() {
   }
   SDL_Window* window_; SDL_GLContext context_ = nullptr; std::filesystem::path cache_;
   Hooks hooks_;
+#ifdef __APPLE__
+  bool initial_vsync_ = false;
+  void update_swap_interval() {
+    // Cocoa cannot signal a display-link tick for a hidden drawable.
+    const bool vsync = hooks_.options ? hooks_.options->vsync : initial_vsync_;
+    const int interval = vsync && !(SDL_GetWindowFlags(window_) & SDL_WINDOW_HIDDEN) ? 1 : 0;
+    if (SDL_GL_GetSwapInterval() != interval) SDL_GL_SetSwapInterval(interval);
+  }
+#endif
   GlProbe probe_;
   EmittedState emitted_;
   std::unordered_map<GLuint, ProgramAttributes> attribute_locations_;
@@ -1853,14 +1625,9 @@ void main() {
 #endif
   GLuint picture_program_ = 0;              // the present pass (picture())
   uint32_t capture_frame_ = 0;
-  uint64_t capture_sequence_ = 0;           // the simulation frame being presented              // --capture-sim-frame resolved to a presented frame
   uint64_t replacement_bytes_ = 0;          // texture pack replacements held, against a 512 MB budget
   int anisotropy_applied_ = 1;              // the filtering the cached samplers were made with
-  gx::EffectsFilter effects_filter_;   // "Visual effects" for the frame being submitted (submit_frame)
-  gx::LightweightFilter lightweight_filter_;   // "Lightweight" for the frame being submitted
-  GLuint white_ = 0;                           // "Lightweight" flat shading (white_texture)
-  gx::Surface look_surface_ = gx::Surface::Textured;   // the look's treatment for the textures being bound
-  bool widenable_scene_ = true;   // the frame being presented can be shown widened (frame_has_widenable_scene)
+  gx::MatchSceneFilter match_scene_filter_;   // Arcade 2D camera and backdrop filter for the frame being submitted
   bool clockwise_front_ = true;
 #ifdef __APPLE__
   shader_translation::Queue translations_;

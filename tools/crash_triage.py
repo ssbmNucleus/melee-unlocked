@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Groups Melee Unlocked crash reports by where they crashed.
+"""Groups Nucleus crash reports by where they crashed.
 
-A report is the zip the launcher builds (melee_port_crash.txt, melee_port_crash.dmp, melee_port.log,
-lobby.log) or a folder holding those files. The tool reads the crash line ("CRASH: exception
+A report is a zip of the game folder's crash files (melee_port_crash.txt, melee_port_crash.dmp,
+melee_port.log) or a folder holding those files. The tool reads the crash line ("CRASH: exception
 C0000005 at ... (module+0xOFFSET), version X" or "FATAL: game stopped at file:line: ..., version X"),
 the Source Port's unwound game stack in
-melee_port.log ("stack: melee_game.dll+0x..."), and the Static Recomp's last guest function, names
+melee_port.log ("stack: melee_game.dll+0x..."), names
 the addresses with the symbols of the build that crashed, and groups reports whose top frames match.
 
     py -3.12 tools/crash_triage.py REPORT_OR_FOLDER... [--symbols DIR]... [--top 3] [--json out.json]
@@ -16,13 +16,13 @@ Symbols (--symbols DIR, repeatable: a release folder, or build-release-080/port/
   melee_game.dll     melee_game.dbg, through GCC addr2line (--addr2line, MELEE_ADDR2LINE, PATH, or an
                      MSYS2 or ~/toolchains install)
   MSVC executables   <name>.pdb beside <name>.exe through DbgHelp, else the <name>.map /MAP file
-A folder names only reports of its own version (the FileVersion of its melee_source.exe or
-melee_port.exe), so an old report is never named with new symbols; --any-version overrides that.
+A symbol folder matches reports by the FileVersion of melee_source.exe.
+--any-version overrides that check.
 A frame without symbols stays module+offset, which still groups exactly. System DLLs are not named
 here: open the minidump (--extract) in a debugger with the Microsoft symbol server for those.
 
-Limits, so a flood of reports cannot hang it: --max-reports (newest first), --max-zip-bytes (the
-relay accepts 8 MB), --max-member-bytes (read per text file), --max-addresses and --timeout per
+Limits, so a flood of reports cannot hang it: --max-reports (newest first), --max-zip-bytes (8 MB,
+the old crash relay's cap), --max-member-bytes (read per text file), --max-addresses and --timeout per
 symbolizer call. Zips are read in memory; --extract writes only the four known file names.
 """
 import argparse
@@ -44,14 +44,12 @@ KNOWN = ("melee_port_crash.txt", "melee_port_crash.dmp", "melee_port.log", "lobb
 TEXT_MEMBERS = ("melee_port_crash.txt", "melee_port.log")
 GAME_DLL = "melee_game.dll"
 GAME_BASE = 0x82800000   # sourceport/game/CMakeLists.txt --image-base; read from the .dbg when it has one
-VERSIONED_EXES = ("melee_source.exe", "melee_port.exe", "melee_port_playback.exe", "melee_port_compat.exe",
-                  "MeleeUnlockedLauncher.exe")
 MAX_MEMBERS = 16
 
 HEAD = re.compile(r"CRASH: exception ([0-9A-Fa-f]{8}) at (?:(?:([0-9A-Fa-f]+) \())?(.*?)\+0x([0-9A-Fa-f]+)\)?, version\s*(\S+)")
 FATAL = re.compile(r"^FATAL: game stopped(?: at (.+):(\d+)(?::[ \t]*([^\r\n]*?))?)?(?:, version\s*(\S+))?[ \t]*\r?$", re.MULTILINE)
 PANIC = re.compile(r"game panic at (.+):(\d+)\s*$")
-LAST_GUEST = re.compile(r"last guest function ([0-9A-Fa-f]{8}) ([^\r\n]*?), lr ([0-9A-Fa-f]{8})")
+
 GAME_CRASH = re.compile(r"game crash ([0-9A-Fa-f]{8}) (?:at melee_game\.dll\+0x([0-9A-Fa-f]+)|calling ([0-9A-Fa-f]+))")
 PRIVATE_GAME_CRASH = re.compile(r"CRASH: exception ([0-9A-Fa-f]{8}) at melee_game\.dll\+0x([0-9A-Fa-f]+)")
 STACK = re.compile(r"stack: melee_game\.dll\+0x([0-9A-Fa-f]+)")
@@ -77,7 +75,7 @@ class Limits:
 
 @dataclasses.dataclass
 class Frame:
-    module: str              # a module file name, "guest" (a Static Recomp game function) or "?"
+    module: str              # a module file name or "?"
     offset: int = 0
     name: str = ""
     where: str = ""
@@ -85,13 +83,9 @@ class Frame:
     def key(self):
         # A named frame groups by function, so two builds of the same crash still meet; an unnamed
         # one groups by its exact offset.
-        if self.module == "guest":
-            return "guest " + self.name if self.name else f"guest+0x{self.offset:X}"
         return f"{self.module}!{self.name}" if self.name else f"{self.module}+0x{self.offset:X}"
 
     def label(self):
-        if self.module == "guest":
-            return "guest " + self.name if self.name else f"guest+0x{self.offset:X}"
         text = f"{self.module}+0x{self.offset:X}"
         if self.name:
             text += "  " + self.name
@@ -208,7 +202,7 @@ def load_folder(path, limits, extract):
     return report, None
 
 
-MARKDOWN_HEAD = "# Melee Unlocked "
+MARKDOWN_HEADS = (b"# Nucleus ", b"# Melee Unlocked ")
 MARKDOWN_SECTION = re.compile(r"^## (\S+)\n\n```text\n(.*?)\n?```\n", re.MULTILINE | re.DOTALL)
 REPORTED_CRASH = re.compile(r"^Reported crash: (.+)$", re.MULTILINE)
 
@@ -217,7 +211,7 @@ def is_markdown_report(path):
     if path.suffix.lower() != ".md" or not path.is_file():
         return False
     with open(path, "rb") as f:
-        return f.read(len(MARKDOWN_HEAD)).decode("utf-8", "replace") == MARKDOWN_HEAD
+        return f.read(max(map(len, MARKDOWN_HEADS))).startswith(MARKDOWN_HEADS)
 
 
 def load_markdown(path, limits):
@@ -308,20 +302,12 @@ def parse(report, texts):
                 report.access = access.group(0)
             if "(leaves the game" in line or HEAD.search(line) or FATAL.search(line):
                 break
-    guest = LAST_GUEST.search(txt)
-    if guest and int(guest.group(1), 16):
-        name = guest.group(2).strip()
-        if name in ("?", "(symbol omitted)"):
-            name = ""
-        report.frames.insert(min(1, len(report.frames)), Frame("guest", int(guest.group(1), 16), name=name))
     forced = FORCED.findall(log)
     if forced:
         report.forced_frame = int(forced[-1])
     if report.module == GAME_DLL or report.module == "melee_source.exe" or "source port: melee_game.dll" in log or \
        any(f.module == GAME_DLL for f in report.frames):
         report.engine = "Source Port"
-    elif report.module.startswith("melee_port") or "boot: entering __start" in log:
-        report.engine = "Static Recomp"
     else:
         report.engine = "?"
 
@@ -429,13 +415,9 @@ class SymbolDir:
 
     @staticmethod
     def open(path):
-        folder = SymbolDir(Path(path))
-        for exe in VERSIONED_EXES:
-            if (folder.path / exe).is_file():
-                folder.version = file_version(folder.path / exe) or ""
-                if folder.version:
-                    break
-        return folder
+        path = Path(path)
+        exe = path / "melee_source.exe"
+        return SymbolDir(path, (file_version(exe) or "") if exe.is_file() else "")
 
     def describe(self):
         parts = [name for name in ("melee_game.dbg",) if (self.path / name).is_file()]
@@ -630,7 +612,7 @@ def symbolize(reports, dirs, options, limits, problems):
             continue
         report.symbols = str(folder.path)
         for frame in report.frames:
-            if frame.module != "guest" and frame.module != "?":
+            if frame.module != "?":
                 wanted.setdefault((folder.path, frame.module.lower()), set()).add(frame.offset)
     tool = find_addr2line(options.addr2line)
     resolved = {}
@@ -667,8 +649,8 @@ def symbolize(reports, dirs, options, limits, problems):
         if not report.symbols:
             continue
         for frame in report.frames:
-            if frame.module in ("guest", "?"):
-                continue   # guest frames carry their own names
+            if frame.module == "?":
+                continue
             frame.name, frame.where = resolved.get((Path(report.symbols), frame.module.lower()), {}).get(frame.offset, ("", ""))
 
 
@@ -788,18 +770,16 @@ def self_test():
                   f"CRASH: exception C0000005 at {0x82800000 + fault:016X} (melee_game.dll+0x{fault:X}), version {version}"]
         return "\n".join(lines) + "\n"
 
-    def crash_txt(module, offset, version, guest="00000000 ?"):
+    def crash_txt(module, offset, version):
         base = GAME_BASE if module == GAME_DLL else 0x140000000
-        return (f"CRASH: exception C0000005 at {base + offset:016X} ({module}+0x{offset:X}), version {version}\n"
-                f"last guest function {guest}, lr 00000000\nrecent guest functions (oldest first):\n")
+        return f"CRASH: exception C0000005 at {base + offset:016X} ({module}+0x{offset:X}), version {version}\n"
 
     got = parse_addr2line("0x0000000082b157d3: _tyList_80313508 at C:/src/melee/ty/tylist.c:456\n"
                           "0x00000000828274ca: ?? at ledgedash.c:?\n0x0000000082800010: ?? ??:0\n")
     expect(got == {0x82B157D3: ("_tyList_80313508", "tylist.c:456"), 0x828274CA: ("", "ledgedash.c"), 0x82800010: ("", "")},
            "addr2line output parsed (named, file only, unknown)")
 
-    fatal_txt = ("FATAL: game stopped at C:/src/melee/lb/lbarchive.c:94: , version 0.8.62\r\n"
-                 "last guest function 00000000 ?, lr 00000000\r\n")
+    fatal_txt = "FATAL: game stopped at C:/src/melee/lb/lbarchive.c:94: , version 0.8.62\r\n"
     fatal_log = ("source port: melee_game.dll at 0000000082800000\n"
                  "game panic at C:/src/melee/lb/lbarchive.c:94\n"
                  "  stack: melee_game.dll+0x39B749\n"
@@ -836,7 +816,6 @@ def self_test():
                     " 0001:00002000       g_counter 0000000140002800     main.obj\n"
                     " 0001:00003000       ?crash_filter@@YAJPEAU_EXCEPTION_POINTERS@@@Z 0000000140004000 f   main.obj\n")
         (symbols / "melee_source.map").write_text(map_text)
-        (symbols / "melee_port.map").write_text(map_text.replace("melee_source", "melee_port"))
         expect(file_version(symbols / "melee_source.exe") == "0.8.5", "version read from the FileVersion resource")
 
         reports = temp / "reports"
@@ -852,8 +831,6 @@ def self_test():
                                             "melee_port.log": "source port: melee_game.dll at 0000000082800000\n"
                                                               "test: forced crash at frame 300\n"})
         stored_zip(reports / "old.zip", {"melee_port_crash.txt": crash_txt("melee_source.exe", 0x2010, "0.8.1")})
-        stored_zip(reports / "recomp.zip", {"melee_port_crash.txt": crash_txt("melee_port.exe", 0x4010, "0.8.5",
-                                                                               "8006B7F8 ftCo_800693AC")})
         (reports / "not-a-zip.zip").write_bytes(b"this is not a zip file")
         stored_zip(reports / "too-big.zip", {"melee_port_crash.dmp": bytes(300 * 1024)})
         stored_zip(reports / "bomb.zip", {"melee_port_crash.txt": crash_txt("melee_game.dll", 0x10, "0.8.5"),
@@ -893,15 +870,12 @@ def self_test():
                [f.offset for f in private_fatal.frames] == [0x39B749, 0x280E88],
                "a privacy-forwarded fatal ZIP keeps its basename assertion and Source stack")
 
-        forwarded_static = temp / "private-static.zip"
-        stored_zip(forwarded_static, {"melee_port_crash.txt":
-                   "CRASH: exception C0000005 at melee_port.exe+0x4010, version 0.8.5\n"
-                   "last guest function 8006B7F8 (symbol omitted), lr 80000000\n"})
-        private_static = triage([str(forwarded_static)], options, limits)["reports"][0]
-        expect(private_static.frames[0].name == "crash_filter" and private_static.frames[1].module == "guest" and
-               private_static.frames[1].offset == 0x8006B7F8 and private_static.frames[1].name == "" and
-               private_static.frames[1].label() == "guest+0x8006B7F8",
-               "canonical host module offsets still symbolize and omitted guest symbols retain only the address")
+        forwarded_host = temp / "private-host.zip"
+        stored_zip(forwarded_host, {"melee_port_crash.txt":
+                   "CRASH: exception C0000005 at melee_source.exe+0x2010, version 0.8.5\n"})
+        private_host = triage([str(forwarded_host)], options, limits)["reports"][0]
+        expect(len(private_host.frames) == 1 and private_host.frames[0].name == "arm_test_crash",
+               "canonical host module offsets still symbolize")
 
         fatal_problems = []
         symbolize([fatal_report], [SymbolDir.open(symbols)], options, limits, fatal_problems)
@@ -912,7 +886,7 @@ def self_test():
         by_name = {Path(r.source).name: r for r in result["reports"]}
         skipped = dict((Path(s).name, why) for s, why in result["skipped"])
 
-        expect(set(by_name) == {"sp-a.zip", "sp-b.zip", "sp-other.zip", "forced.zip", "old.zip", "recomp.zip",
+        expect(set(by_name) == {"sp-a.zip", "sp-b.zip", "sp-other.zip", "forced.zip", "old.zip",
                                 "bomb.zip", "odd.zip", "extracted-report"}, "every readable report was read")
         expect("not-a-zip.zip" in skipped and "unreadable" in skipped["not-a-zip.zip"], "a broken zip is skipped")
         expect("too-big.zip" in skipped and "--max-zip-bytes" in skipped["too-big.zip"], "an oversized zip is skipped")
@@ -930,9 +904,6 @@ def self_test():
                "forced test crash marked and named from the /MAP file")
         expect(by_name["old.zip"].frames[0].name == "" and any("0.8.1" in n for n in by_name["old.zip"].notes),
                "an old report is not named with new symbols")
-        recomp = by_name["recomp.zip"]
-        expect([f.label() for f in recomp.frames] == ["melee_port.exe+0x4010  crash_filter", "guest ftCo_800693AC"] and
-               recomp.engine == "Static Recomp", "Static Recomp: host frame named, guest function kept")
         expect(any("over the read limit" in n for n in by_name["bomb.zip"].notes) and by_name["bomb.zip"].code == "C0000005",
                "an oversized member is not inflated; the rest of the report still reads")
         odd = by_name["odd.zip"]
@@ -943,13 +914,13 @@ def self_test():
         expect(by_name["extracted-report"].engine == "Source Port" and by_name["extracted-report"].frames[0].key() ==
                "ucrtbase.dll+0x48AC3", "an extracted report folder reads too (game.log from test runs)")
 
-        # The relay's readable report: pull_reports.py saves it as <out>/<id>/report.md, the Discord copy
-        # posts it as crash-<ms>.md beside crash-<ms>.zip. Its Version line is the launcher's.
+        # A readable report saved as <out>/<id>/report.md. A Discord copy posts it as
+        # crash-<ms>.md beside crash-<ms>.zip. Its Version line is the launcher's.
         def fenced(name, text):
             return f"## {name}\n\n```text\n{text}{'' if text.endswith(chr(10)) else chr(10)}```\n\n"
         pulled = temp / "pulled"
         (pulled / "2026-10-08T01-02-03-000Z-1a2b3c4d").mkdir(parents=True)
-        markdown = ("# Melee Unlocked crash report\n\n" +
+        markdown = ("# Nucleus Unlocked crash report\n\n" +
                     fenced("Build", "Version: 0.8.83\nEngine: Source Port\nReported crash: " +
                            crash_txt(GAME_DLL, 0x3157D3, "0.8.5").splitlines()[0]) +
                     fenced("melee_port_crash.txt", crash_txt(GAME_DLL, 0x3157D3, "0.8.5")) +
@@ -958,8 +929,8 @@ def self_test():
         (pulled / "header-only").mkdir()
         (pulled / "header-only" / "report.md").write_text(
             "# Melee Unlocked logs from a player\n\n" +
-            fenced("Build", "Version: 0.8.83\nEngine: Static Recomp\nReported crash: " +
-                   crash_txt("melee_port.exe", 0x4010, "0.8.82").splitlines()[0]) +
+            fenced("Build", "Version: 0.8.83\nEngine: Source Port\nReported crash: " +
+                   crash_txt("melee_source.exe", 0x2010, "0.8.82").splitlines()[0]) +
             fenced("lobby.log", "lobby: online\n"), encoding="utf-8")
         discord = pulled / "discord-message"
         discord.mkdir()
@@ -974,7 +945,7 @@ def self_test():
                [f.offset for f in relay_md.frames] == [0x3157D3, *same_stack],
                "a pulled report.md reads its crash, the game's version (not the launcher's) and its stack")
         header = md_by.get("header-only/report.md")
-        expect(header is not None and header.version == "0.8.82" and header.engine == "Static Recomp" and
+        expect(header is not None and header.version == "0.8.82" and header.engine == "Source Port" and
                "crash line taken from the report header" in header.notes,
                "a report.md without a crash file falls back to its Reported crash line")
         expect("discord-message/crash-1790903368400.zip" in md_by and "discord-message/crash-1790903368400.md" not in md_by,

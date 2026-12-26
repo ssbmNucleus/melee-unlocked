@@ -1,12 +1,15 @@
-// One peer-to-peer rollback session (one game, or several with --p2p-games) from the command line, in the build without the Slippi layer:
-// owns the mu_net session, answers the game's session commands from it, and publishes its state to
-// the neutral netplay state the rest of the host reads.
+// Command-line peer-to-peer rollback: owns the mu_net session, answers the game's session
+// commands, and publishes its state to the rest of the host.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "source_p2p.h"
 #include "host.h"
-#include "netplay_state.h"
+#include "mu_commands.h"
+#include "p2p_state.h"
+#include "mu_wire.gen.h"
 #include "rollback_session.h"
+#include "slippi_online.h"
 #include "window.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -21,10 +24,6 @@
 namespace source_p2p {
 namespace {
 
-constexpr uint8_t kCleanup = 0xBA;   // the game leaves its online scene
-// Asked by the game when its match scene ends (mu_p2p_entry.c): one reply byte, 1 when another game
-// of this session may follow and the game should wait for it instead of leaving for the title.
-constexpr uint8_t kSeriesState = 0xC0;
 // The stages a game after the first is drawn from: the legal list of the default singles rules, in
 // the order the protocol document gives (docs/mu-net-protocol.md, 14.2). Both sides must hold the
 // same list, so it is fixed here and not read from any setting.
@@ -38,7 +37,7 @@ struct Options {
   uint8_t color[2] = {0, 0};
   int stage = 0x1F;                // external stage id, as the stage select screen has them
   uint32_t seed = 0;
-  int delay = 2;
+  int delay = 0;                  // explicit --p2p-delay override, otherwise use the local Input delay setting
   std::string identity_path = "p2p_identity.json";
   std::string result_path;
   bool has_expected = false;
@@ -72,18 +71,14 @@ bool refuse(const char* name, const char* expected) {
 }
 
 // The session has nothing more for the game: it failed before a match, or its games are played.
-// The game library of the build without the Slippi layer handles both itself (a message, then the
-// title screen). The library of the build with it has no such way out of the waiting scene and no
-// scene to go to after the match, so there the process ends: 2 when no game was played, 0 after one.
+// The process ends with code 2 when no game was played or code 0 after a match.
 // The host's exit sequence then calls shutdown(), which writes the result file and stops the session.
 void session_done() {
-#ifndef MELEE_NO_SLIPPI
   State& s = g();
   if (s.exit_asked) return;
   s.exit_asked = true;
   host::log("p2p: leaving the game (%s)", s.played ? "the session's game is over" : "no match was played");
   host::request_exit(s.played ? 0 : 2);
-#endif
 }
 
 bool parse_number(const char* text, int base, long low, long high, long* out) {
@@ -109,23 +104,15 @@ bool parse_fighter(const std::string& text, uint8_t* character, uint8_t* color) 
 // The game content and rule set both sides must share. Fixed for now: the retail 1.02 disc under
 // the project's singles rules. A real hash of the loaded disc and gameplay mods replaces this one
 // function, and two builds that load different content then refuse each other in the handshake.
-// The rules profile names the game library: the one built with the Slippi layer applies a different
-// set of online rule codes than the one built without it, so the same inputs would not give the same
-// match. Profile 1 is the library without that layer, 2 the one with it; a game of each kind then
-// refuses the other in the handshake instead of desyncing a few seconds in.
 void content_identity(mu_net::Bytes32& content_hash, uint32_t& rules_profile) {
   static const char kContent[] = "retail-1.02";
   content_hash.fill(0);
   std::memcpy(content_hash.data(), kContent, sizeof kContent - 1);
-#ifdef MELEE_NO_SLIPPI
-  rules_profile = 1;
-#else
-  rules_profile = 2;
-#endif
+  rules_profile = 2;  // Slippi online rules
 }
 
-// There is no negotiation message yet, so everything in the descriptor comes from options both
-// players pass identically. The match id too: it is made from them, not drawn at random.
+// The descriptor and match id come from options both players pass identically. The descriptor
+// keeps its protocol default for delay, and id byte 14 keeps the legacy default value.
 mu_net::SessionDescriptor build_descriptor(const Options& o) {
   mu_net::SessionDescriptor d;
   d.route = mu_net::Route::P2PDirect;
@@ -139,10 +126,9 @@ mu_net::SessionDescriptor build_descriptor(const Options& o) {
   }
   d.stage = (uint16_t)o.stage;
   d.rng_seed = o.seed;
-  d.input_delay = (uint8_t)o.delay;
   const uint8_t id[16] = {'c', 'l', 'i', 0, (uint8_t)(o.seed >> 24), (uint8_t)(o.seed >> 16), (uint8_t)(o.seed >> 8),
                           (uint8_t)o.seed, o.character[0], o.color[0], o.character[1], o.color[1],
-                          (uint8_t)(o.stage >> 8), (uint8_t)o.stage, (uint8_t)o.delay, 0};
+                          (uint8_t)(o.stage >> 8), (uint8_t)o.stage, 2, 0};
   std::memcpy(d.match_id.data(), id, sizeof id);
   return d;
 }
@@ -250,17 +236,17 @@ void close_session() {
 }
 
 bool on_command(uint8_t cmd, const uint8_t* payload, uint32_t size, std::vector<uint8_t>& reply) {
-  using namespace host::netplay;
   State& s = g();
   apply_speed();
+  constexpr uint8_t kStateError = 5;  // connection state: no match can be made
   switch (cmd) {
-    case kMatchState:
+    case MU_CMD_GET_MATCH_STATE:
       if (s.closed) {
         // A stopped session reports "idle", which the game's wait would sit on forever.
         static const char text[] = "The match is over";
-        reply.assign(kMatchStateSize, 0);
+        reply.assign(MUW_MATCH_STATE_RX_SIZE, 0);
         reply[0] = kStateError;
-        std::memcpy(reply.data() + kMatchStateError, text, sizeof text);
+        std::memcpy(reply.data() + MUW_MATCH_STATE_RX_ERROR_TEXT, text, sizeof text);
         session_done();
         return true;
       }
@@ -272,9 +258,9 @@ bool on_command(uint8_t cmd, const uint8_t* payload, uint32_t size, std::vector<
         if (s.session->state() == mu_net::SessionState::Ended && s.session->next_game(&why) == mu_net::NextGame::Over) {
           if (!s.over_logged) { s.over_logged = true; host::log("p2p: the session is over: %s", why.c_str()); }
           static const char text[] = "The match is over";
-          reply.assign(kMatchStateSize, 0);
+          reply.assign(MUW_MATCH_STATE_RX_SIZE, 0);
           reply[0] = kStateError;
-          std::memcpy(reply.data() + kMatchStateError, text, sizeof text);
+          std::memcpy(reply.data() + MUW_MATCH_STATE_RX_ERROR_TEXT, text, sizeof text);
           publish();
           session_done();
           return true;
@@ -283,42 +269,30 @@ bool on_command(uint8_t cmd, const uint8_t* payload, uint32_t size, std::vector<
       s.session->match_state_reply(reply);
       publish();
       return true;
-    case kSeriesState: {
-      // Only a game that reported its end and is waiting for, or has, the other side's NEXT goes
-      // back to the waiting scene. Anything else leaves as a single game always did.
-      const mu_net::NextGame next = s.closed ? mu_net::NextGame::Over : s.session->next_game();
-      reply.assign(1, (uint8_t)(next == mu_net::NextGame::Waiting || next == mu_net::NextGame::Agreed ? 1 : 0));
-      publish();
-      return true;
-    }
-    case kInputs:
-      // The game resends frame 1 while it waits for the other side; the first one is the start that
-      // `@match` sections of an input script count from.
-      if (!s.match_marked && size >= 4 && mu_net::get_be32(payload) == 1) {
+    case MU_CMD_ONLINE_INPUTS: {
+      // Frame 1 is both the script's `@match` mark (any 4-byte prefix) and, on a full request, the
+      // start of early-input sampling. One schema read serves both.
+      const int32_t frame = size >= 4 ? muw_online_inputs_tx_frame(payload) : 0;
+      const bool full = size >= MUW_ONLINE_INPUTS_TX_SIZE;
+      if (!s.match_marked && frame == 1) {
         s.match_marked = true;
         host::input_mark_match_start();
       }
-      {
-        // Early inputs: the sampler watches the controller from the game's first frame; every pad
-        // the session commits (frame + delay, as the game numbers it) is its baseline.
-        const int32_t frame = size >= 25 ? (int32_t)mu_net::get_be32(payload) : 0;
-        if (frame == 1 && !host::early_input::running() && host::early_input::enabled()) {
-          host::early_input::reset_stats();
-          host::early_input::start(send_early_pad);
-        }
-        s.session->on_inputs(payload, size, reply);
-        s.session->append_early_pads(reply);
-        if (frame > 0 && !reply.empty() && (reply[0] == mu_net::kInputsNormal || reply[0] == mu_net::kInputsAdvance))
-        {
-          host::early_input::note_sent_pad(frame + payload[12], payload + 13);
-          host::input_note_pad_frame(frame);
-        }
-        else if (frame > 0 && !reply.empty())
-          host::early_input::note_skipped();   // a stall or a wait: no pad went out for this poll
+      if (full && frame == 1 && !host::early_input::running() && host::early_input::enabled()) {
+        host::early_input::reset_stats();
+        host::early_input::start(send_early_pad);
       }
+      s.session->on_inputs(payload, size, reply);
+      s.session->append_early_pads(reply);
+      if (full && frame > 0 && !reply.empty() && (reply[0] == mu_net::kInputsNormal || reply[0] == mu_net::kInputsAdvance)) {
+        host::early_input::note_sent_pad(frame + (int)muw_online_inputs_tx_delay(payload), muw_online_inputs_tx_pad(payload));
+        host::input_note_pad_frame(frame);
+      } else if (full && frame > 0 && !reply.empty())
+        host::early_input::note_skipped();   // a stall or a wait: no pad went out for this poll
       publish();
       return true;
-    case kReportGame: {
+    }
+    case MU_CMD_REPORT_GAME: {
       s.session->on_game_end(payload, size);
       {
         const host::early_input::Stats e = host::early_input::stats();
@@ -339,14 +313,14 @@ bool on_command(uint8_t cmd, const uint8_t* payload, uint32_t size, std::vector<
       publish();
       return true;
     }
-    case kCleanup:
+    case MU_CMD_CLEANUP_CONNECTION:   // the game leaves its online scene
       close_session();
       session_done();
       return true;
     default:
       // The other session commands (searching, chat, ranked reports) have nothing behind them here:
-      // an empty answer, as the host gives without a session.
-      return is_session_command(cmd);
+      // answer them with an empty reply.
+      return host::netplay::is_session_command(cmd);
   }
 }
 
@@ -434,6 +408,8 @@ void start(bool harness) {
   State& s = g();
   if (!requested() || s.session) return;
   const Options& o = s.opt;
+  const int local_delay = o.delay ? o.delay :
+      std::clamp(slippi::online::config().delay.load(), mu_net::kMinInputDelay, mu_net::kMaxInputDelay);
   mu_net::PeerIdentity identity;
   std::string error;
   const mu_net::IdentityFile loaded = mu_net::load_or_create_identity(o.identity_path, identity, &error);
@@ -453,6 +429,7 @@ void start(bool harness) {
   // here, so it asks for a longer wait than two games started by hand at the same moment need.
   mu_net::SessionOptions session_options;
   if (o.connect_seconds > 0) session_options.connect_limit_us = (uint64_t)o.connect_seconds * 1000000;
+  session_options.local_input_delay = (uint8_t)local_delay;
   session_options.max_games = (uint32_t)o.games;
   session_options.early_inputs = host::early_input::enabled();
   session_options.stage_pool.assign(std::begin(kLegalStages), std::end(kLegalStages));
@@ -470,9 +447,9 @@ void start(bool harness) {
   for (const mu_net::Endpoint& e : o.peers) peers += (peers.empty() ? "" : ", ") + e.address + ":" + std::to_string(e.port);
   host::log("p2p: slot %d, characters %u/%u and %u/%u, stage %d, seed %08X, delay %d, games %d, UDP port %d, peer %s", o.slot,
             (unsigned)o.character[0], (unsigned)o.color[0], (unsigned)o.character[1], (unsigned)o.color[1], o.stage,
-            o.seed, o.delay, o.games, o.local_port, peers.c_str());
-  // The launcher's lobby held this port a moment ago and closes it just before it starts the game:
-  // a port still busy gets two seconds to come free. Every other failure is final at once.
+            o.seed, local_delay, o.games, o.local_port, peers.c_str());
+  // A launcher that set up the match may have held this port a moment ago and close it just before it
+  // starts the game: a port still busy gets two seconds to come free. Every other failure is final at once.
   bool started = s.session->start(descriptor, o.slot, endpoint);
   for (int attempt = 0; !started && attempt < 10 && o.local_port > 0 &&
                         s.session->failure_text().find("port could not be opened") != std::string::npos; ++attempt) {
@@ -481,15 +458,12 @@ void start(bool harness) {
     started = s.session->start(descriptor, o.slot, endpoint);
   }
   if (!started) {
-    // Without a started session the game is not asked to enter a match: it boots as usual (the build
-    // without the Slippi layer), or the run ends with the failure code (the build with it, which a
-    // launcher started for this one match).
+    // Exit with the failure code before asking the game to enter a match.
     host::log("p2p: the session did not start: %s", s.session->failure_text().c_str());
     s.closed = true;
     session_done();
     return;
   }
-  host::netplay::config().delay = o.delay;
   std::array<std::string, 4> names;
   names[0] = o.names[0];
   names[1] = o.names[1];

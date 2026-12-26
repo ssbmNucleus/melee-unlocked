@@ -18,7 +18,12 @@
 #include <cerrno>
 #include <climits>
 #include <unistd.h>
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <mach/mach_time.h>
+inline uint64_t __rdtsc() { return mach_absolute_time(); }
+#else
 #include <x86intrin.h>
+#endif
 
 #define WINAPI
 #define CALLBACK
@@ -220,7 +225,13 @@ inline LONG InterlockedDecrement(volatile LONG* v) { return __atomic_sub_fetch(v
 inline LONG InterlockedExchange(volatile LONG* v, LONG x) { return __atomic_exchange_n(v, x, __ATOMIC_SEQ_CST); }
 inline LONG InterlockedCompareExchange(volatile LONG* v, LONG x, LONG cmp) {
   __atomic_compare_exchange_n(v, &cmp, x, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); return cmp; }
-inline void YieldProcessor() { _mm_pause(); }
+inline void YieldProcessor() {
+#ifdef __aarch64__
+  __asm__ volatile("yield");
+#else
+  _mm_pause();
+#endif
+}
 inline void MemoryBarrier() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
 // ---- modules ----
@@ -290,7 +301,6 @@ BOOL ReadFile(HANDLE file, LPVOID buffer, DWORD bytes, LPDWORD read, LPVOID over
 BOOL WriteFile(HANDLE file, LPCVOID buffer, DWORD bytes, LPDWORD written, LPVOID overlapped);
 BOOL FlushFileBuffers(HANDLE file);
 BOOL GetFileSizeEx(HANDLE file, LARGE_INTEGER* size);
-UINT GetSystemDirectoryW(LPWSTR out, UINT size);
 DWORD GetTempPathW(DWORD size, LPWSTR out);
 
 // ---- desktop ----

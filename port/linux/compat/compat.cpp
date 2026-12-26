@@ -2,20 +2,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "windows.h"
 #include "winsock2.h"
-#include "iphlpapi.h"
 #include "bcrypt.h"
 #include "commdlg.h"
 #include "winhttp.h"
-#include "winhttp_ws_internal.h"
 #include "winhttp_cancel.h"
 #include <curl/curl.h>
 #ifdef __APPLE__
 #include <CommonCrypto/CommonDigest.h>
 #include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <mach-o/dyld.h>
 #include <crt_externs.h>
 #include <sys/sysctl.h>
-#include <net/route.h>
 #else
 #include <openssl/evp.h>
 #endif
@@ -28,6 +26,7 @@
 #include <sys/mman.h>
 #ifndef __APPLE__
 #include <sys/random.h>
+#include <sys/syscall.h>
 #endif
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -260,13 +259,19 @@ BOOL SetThreadPriority(HANDLE, int priority) {
 }
 DWORD GetLastError() { return g_last_error; }
 void SetLastError(DWORD error) { g_last_error = error; }
+// A file's close that fails (a network file system's last write: a full disk, a quota, a lost server)
+// says so, as Windows' does: FALSE with the error. The handle is gone either way. EINTR is not a failure:
+// Linux has closed the descriptor then. The replay save is the one caller that reads the answer.
 BOOL CloseHandle(HANDLE handle) {
   if (!handle || handle == INVALID_HANDLE_VALUE) return FALSE;
   auto* h = static_cast<Handle*>(handle);
   if (h->kind == Handle::Pseudo) return TRUE;
-  if (h->kind == Handle::File && h->fd >= 0) close(h->fd);
+  const bool failed = h->kind == Handle::File && h->fd >= 0 && close(h->fd) != 0 && errno != EINTR;
+  const int error = errno;
   delete h;
-  return TRUE;
+  if (!failed) return TRUE;
+  errno = error;
+  return fail_errno();
 }
 static bool reap(Handle* h, bool block) {
   if (h->exited) return true;
@@ -476,8 +481,21 @@ LPVOID VirtualAlloc(LPVOID address, SIZE_T size, DWORD type, DWORD protect) {
   }
   int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
 #ifdef __APPLE__
-  // A checked hint never overwrites a live mapping.
+#ifdef __aarch64__
+  void* p = MAP_FAILED;
+  if (address) {
+    mach_vm_address_t base = reinterpret_cast<uintptr_t>(address);
+    if (mach_vm_allocate(mach_task_self(), &base, size, VM_FLAGS_FIXED) == KERN_SUCCESS) {
+      if (mprotect(address, size, prot) == 0) p = address;
+      else mach_vm_deallocate(mach_task_self(), base, size);
+    }
+    if (p == MAP_FAILED) errno = ENOMEM;
+  } else {
+    p = mmap(nullptr, size, prot, flags, -1, 0);
+  }
+#else
   void* p = mmap(address, size, prot, flags, -1, 0);
+#endif
 #else
   void* p = mmap(address, size, prot, address ? flags | MAP_FIXED_NOREPLACE : flags, -1, 0);
 #endif
@@ -584,8 +602,14 @@ int wide_to_sjis_pair(wchar_t c) {
 }
 
 iconv_t open_sjis(bool to_wide) {
+#ifdef __APPLE__
+  // Darwin uses native little-endian UTF-32 for wchar_t on both supported CPUs.
+  constexpr auto wide_encoding = "UTF-32LE";
+#else
+  constexpr auto wide_encoding = "WCHAR_T";
+#endif
   for (const char* name : {"CP932", "SHIFT_JIS", "SJIS"}) {
-    iconv_t cd = to_wide ? iconv_open("WCHAR_T", name) : iconv_open(name, "WCHAR_T");
+    iconv_t cd = to_wide ? iconv_open(wide_encoding, name) : iconv_open(name, wide_encoding);
     if (cd != (iconv_t)-1) return cd;
   }
   return (iconv_t)-1;
@@ -692,15 +716,36 @@ static BOOL copy_file(const std::string& from, const std::string& to, bool fail_
   if (ec) { errno = ec.value(); return fail_errno(); }
   return TRUE;
 }
+// A rename that never replaces a file (MoveFileEx without MOVEFILE_REPLACE_EXISTING, as on Windows), in
+// one step. A look first and rename() after replaced a file another process gave that name in between
+// (and a link pointing nowhere, which the look does not see). Linux: renameat2 with RENAME_NOREPLACE.
+// Where the file system or the kernel has no such rename (EINVAL, ENOSYS; a sandbox may say EPERM or
+// ENOTSUP), and on macOS: a hard link at the new name, which fails if the name is taken, then the old
+// name removed. Only a file system that has neither (no hard links, a directory) gets the look first.
+// 0 or -1 with errno, as rename().
+static bool no_rename_here(int e) { return e == EINVAL || e == ENOSYS || e == EPERM || e == ENOTSUP || e == EOPNOTSUPP; }
+static int rename_no_replace(const char* from, const char* to) {
+#if defined(__linux__) && defined(SYS_renameat2)
+  if (syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, 1u /* RENAME_NOREPLACE */) == 0) return 0;
+  if (!no_rename_here(errno)) return -1;
+#endif
+  if (link(from, to) == 0) {
+    unlink(from);
+    return 0;
+  }
+  if (!no_rename_here(errno)) return -1;
+  if (access(to, F_OK) == 0) { errno = EEXIST; return -1; }
+  return rename(from, to);
+}
 BOOL MoveFileExA(LPCSTR from, LPCSTR to, DWORD flags) {
   if (!to) return DeleteFileA(from);
-  if (!(flags & MOVEFILE_REPLACE_EXISTING) && access(to, F_OK) == 0) { g_last_error = ERROR_ALREADY_EXISTS; return FALSE; }
-  if (rename(from, to) == 0) {
+  const bool replace = (flags & MOVEFILE_REPLACE_EXISTING) != 0;
+  if ((replace ? rename(from, to) : rename_no_replace(from, to)) == 0) {
     if (flags & MOVEFILE_WRITE_THROUGH) { int fd = open(to, O_RDONLY); if (fd >= 0) { fsync(fd); close(fd); } }
     return TRUE;
   }
   if (errno == EXDEV && (flags & MOVEFILE_COPY_ALLOWED)) {
-    if (!copy_file(from, to, false)) return FALSE;
+    if (!copy_file(from, to, !replace)) return FALSE;
     unlink(from);
     return TRUE;
   }
@@ -797,9 +842,11 @@ BOOL WriteFile(HANDLE file, LPCVOID buffer, DWORD bytes, LPDWORD written, LPVOID
   if (written) *written = (DWORD)done;
   return TRUE;
 }
+// A failed flush also says why (GetLastError), as on Windows; what it returns is unchanged.
 BOOL FlushFileBuffers(HANDLE file) {
   auto* h = static_cast<Handle*>(file);
-  return h && h != INVALID_HANDLE_VALUE && h->kind == Handle::File && fsync(h->fd) == 0;
+  if (!h || h == INVALID_HANDLE_VALUE || h->kind != Handle::File) { errno = EBADF; return fail_errno(); }
+  return fsync(h->fd) == 0 ? TRUE : fail_errno();
 }
 BOOL GetFileSizeEx(HANDLE file, LARGE_INTEGER* size) {
   auto* h = static_cast<Handle*>(file);
@@ -807,12 +854,6 @@ BOOL GetFileSizeEx(HANDLE file, LARGE_INTEGER* size) {
   if (!h || h == INVALID_HANDLE_VALUE || h->kind != Handle::File || fstat(h->fd, &st) != 0) return FALSE;
   size->QuadPart = st.st_size;
   return TRUE;
-}
-UINT GetSystemDirectoryW(LPWSTR out, UINT size) {
-  static const wchar_t dir[] = L"/usr/bin";
-  if (size <= std::wcslen(dir)) return (UINT)std::wcslen(dir) + 1;
-  std::wcscpy(out, dir);
-  return (UINT)std::wcslen(dir);
 }
 DWORD GetTempPathW(DWORD size, LPWSTR out) {
   const char* t = std::getenv("TMPDIR");
@@ -842,10 +883,10 @@ HINSTANCE ShellExecuteW(HWND window, LPCWSTR verb, LPCWSTR file, LPCWSTR params,
   return ShellExecuteA(window, nullptr, f.c_str(), params ? p.c_str() : nullptr, nullptr, show);
 }
 int MessageBoxA(HWND, LPCSTR text, LPCSTR caption, UINT type) {
-  std::fprintf(stderr, "%s: %s\n", caption ? caption : "Melee Unlocked", text ? text : "");
+  std::fprintf(stderr, "%s: %s\n", caption ? caption : "Nucleus Unlocked", text ? text : "");
   const bool question = (type & 0xF) == MB_YESNO || (type & 0xF) == MB_OKCANCEL;
   int status = 1;
-  const std::string t = text ? text : "", c = caption ? caption : "Melee Unlocked";
+  const std::string t = text ? text : "", c = caption ? caption : "Nucleus Unlocked";
   if (have_program("zenity")) {
     const char* kind = question ? "--question" : (type & 0xF0) == MB_ICONERROR ? "--error" : (type & 0xF0) == MB_ICONWARNING ? "--warning" : "--info";
     run_capture({"zenity", kind, "--no-markup", "--title=" + c, "--text=" + t}, nullptr, &status);
@@ -924,7 +965,7 @@ static BOOL file_dialog(OPENFILENAMEW* dialog, bool save) {
     if (multi) { argv.push_back("--multiple"); argv.push_back("--separate-output"); }
     if (!run_capture(argv, &out, &status)) return FALSE;
   } else {
-    MessageBoxA(nullptr, "Install zenity or kdialog to choose files.", "Melee Unlocked", MB_ICONWARNING);
+    MessageBoxA(nullptr, "Install zenity or kdialog to choose files.", "Nucleus Unlocked", MB_ICONWARNING);
     return FALSE;
   }
   if (status != 0) return FALSE;
@@ -946,62 +987,15 @@ static BOOL file_dialog(OPENFILENAMEW* dialog, bool save) {
 }
 BOOL GetOpenFileNameW(OPENFILENAMEW* dialog) { return file_dialog(dialog, false); }
 BOOL GetSaveFileNameW(OPENFILENAMEW* dialog) { return file_dialog(dialog, true); }
-std::wstring linux_compat::choose_folder(const wchar_t* title) {
+std::optional<std::string> linux_compat::choose_folder(const wchar_t* title) {
   std::string out; int status = 1;
   const std::string t = title ? narrow(title) : "Choose a folder";
   if (have_program("zenity")) run_capture({"zenity", "--file-selection", "--directory", "--title=" + t}, &out, &status);
   else if (have_program("kdialog")) run_capture({"kdialog", "--title", t, "--getexistingdirectory", "."}, &out, &status);
-  if (status != 0) return {};
-  while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
-  return widen(out.c_str());
-}
-
-// ---- routing ----
-DWORD GetBestRoute(DWORD, DWORD, MIB_IPFORWARDROW* row) {
-#ifdef __APPLE__
-  if (!row) return ERROR_FILE_NOT_FOUND;
-  int mib[] = {CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_FLAGS, RTF_GATEWAY};
-  size_t bytes = 0;
-  if (sysctl(mib, 6, nullptr, &bytes, nullptr, 0)) return ERROR_FILE_NOT_FOUND;
-  std::vector<char> routes(bytes);
-  if (sysctl(mib, 6, routes.data(), &bytes, nullptr, 0)) return ERROR_FILE_NOT_FOUND;
-  for (size_t at = 0; at + sizeof(rt_msghdr) <= bytes;) {
-    const auto* message = reinterpret_cast<const rt_msghdr*>(routes.data() + at);
-    if (message->rtm_msglen < sizeof(*message) || message->rtm_msglen > bytes - at) break;
-    const char* cursor = reinterpret_cast<const char*>(message + 1);
-    const char* end = routes.data() + at + message->rtm_msglen;
-    const sockaddr_in *destination = nullptr, *gateway = nullptr;
-    for (int index = 0; index < RTAX_MAX && cursor + sizeof(sockaddr) <= end; ++index) {
-      if (!(message->rtm_addrs & (1 << index))) continue;
-      const auto* address = reinterpret_cast<const sockaddr*>(cursor);
-      size_t length = address->sa_len ? (address->sa_len + sizeof(long) - 1) & ~(sizeof(long) - 1) : sizeof(long);
-      if (cursor + length > end || !length) break;
-      if (address->sa_family == AF_INET && address->sa_len >= sizeof(sockaddr_in)) {
-        if (index == RTAX_DST) destination = reinterpret_cast<const sockaddr_in*>(address);
-        if (index == RTAX_GATEWAY) gateway = reinterpret_cast<const sockaddr_in*>(address);
-      }
-      cursor += length;
-    }
-    if ((message->rtm_flags & RTF_UP) && destination && gateway && destination->sin_addr.s_addr == 0) {
-      std::memset(row, 0, sizeof *row); row->dwForwardNextHop = gateway->sin_addr.s_addr; return NO_ERROR;
-    }
-    at += message->rtm_msglen;
-  }
-  return ERROR_FILE_NOT_FOUND;
-#else
-  std::ifstream in("/proc/net/route"); std::string line;
-  std::getline(in, line);   // header
-  unsigned best_metric = ~0u; bool found = false;
-  while (std::getline(in, line)) {
-    char iface[64]; unsigned dest = 0, gateway = 0, flags = 0, refcnt, use, metric = 0, mask = 0;
-    if (std::sscanf(line.c_str(), "%63s %x %x %x %u %u %u %x", iface, &dest, &gateway, &flags, &refcnt, &use, &metric, &mask) < 8) continue;
-    if (dest != 0 || mask != 0 || !(flags & 0x2) || metric >= best_metric) continue;   // the default route via a gateway
-    std::memset(row, 0, sizeof *row);
-    row->dwForwardNextHop = gateway;   // /proc lists it in network byte order already
-    best_metric = metric; found = true;
-  }
-  return found ? NO_ERROR : 1168u;   // ERROR_NOT_FOUND
-#endif
+  else return std::nullopt;
+  if (status != 0) return std::string{};
+  if (!out.empty() && out.back() == '\n') out.pop_back();   // only the picker's output delimiter
+  return out;
 }
 
 #ifdef __APPLE__
@@ -1085,10 +1079,7 @@ struct HttpRequest {
   HttpConnect* connect; std::string verb, path; bool secure; std::vector<std::string> headers;
   std::string body, response; size_t read_at = 0; long status = 0; bool done = false; bool follow;
   int connect_ms, receive_ms;
-  bool upgrade = false;
-  HINTERNET websocket = nullptr;
   std::function<bool()> cancelled;
-  ~HttpRequest() { if (websocket) winhttp_ws_close(websocket); }
 };
 enum class Kind { Session, Connect, Request };
 struct Any { Kind kind; void* p; };
@@ -1122,10 +1113,6 @@ HINTERNET WinHttpOpenRequest(HINTERNET connect, LPCWSTR verb, LPCWSTR path, LPCW
   r->follow = c->session->follow; r->connect_ms = c->session->connect_ms; r->receive_ms = c->session->receive_ms;
   return new Any{Kind::Request, r};
 }
-void WinHttpSetCancelCallback(HINTERNET request, const std::function<bool()>& cancelled) {
-  auto* a = static_cast<Any*>(request);
-  if (a && a->kind == Kind::Request) static_cast<HttpRequest*>(a->p)->cancelled = cancelled;
-}
 BOOL WinHttpSetTimeouts(HINTERNET handle, int, int connect, int, int receive) {
   auto* a = static_cast<Any*>(handle);
   if (!a) return FALSE;
@@ -1134,12 +1121,9 @@ BOOL WinHttpSetTimeouts(HINTERNET handle, int, int connect, int, int receive) {
   return TRUE;
 }
 BOOL WinHttpSetOption(HINTERNET handle, DWORD option, LPVOID buffer, DWORD length) {
-  if (option == WINHTTP_OPTION_RECEIVE_TIMEOUT && buffer && length == sizeof(DWORD) &&
-      winhttp_ws_timeout(handle, *static_cast<DWORD*>(buffer))) return TRUE;
   auto* a = static_cast<Any*>(handle);
   if (a && a->kind == Kind::Request) {
     auto* r = static_cast<HttpRequest*>(a->p);
-    if (option == WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET) { r->upgrade = true; return TRUE; }
     if (option == WINHTTP_OPTION_RECEIVE_TIMEOUT) {
       if (!buffer || length != sizeof(DWORD)) return FALSE;
       r->receive_ms = (int)std::min<DWORD>(*static_cast<DWORD*>(buffer), INT_MAX);
@@ -1150,12 +1134,6 @@ BOOL WinHttpSetOption(HINTERNET handle, DWORD option, LPVOID buffer, DWORD lengt
   const bool follow = *static_cast<DWORD*>(buffer) != WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
   if (a->kind == Kind::Session) static_cast<HttpSession*>(a->p)->follow = follow;
   if (a->kind == Kind::Request) static_cast<HttpRequest*>(a->p)->follow = follow;
-  return TRUE;
-}
-BOOL WinHttpAddRequestHeaders(HINTERNET request, LPCWSTR headers, DWORD length, DWORD) {
-  auto* a = static_cast<Any*>(request);
-  if (!a || a->kind != Kind::Request || !headers) return FALSE;
-  add_header_lines(static_cast<HttpRequest*>(a->p), narrow(headers, length == (DWORD)-1 ? std::string::npos : length));
   return TRUE;
 }
 BOOL WinHttpSendRequest(HINTERNET request, LPCWSTR headers, DWORD headers_length, LPVOID optional, DWORD optional_length,
@@ -1172,11 +1150,6 @@ BOOL WinHttpReceiveResponse(HINTERNET request, LPVOID) {
   if (!a || a->kind != Kind::Request) return FALSE;
   auto* r = static_cast<HttpRequest*>(a->p);
   if (r->done) return TRUE;
-  if (r->upgrade) {
-    r->done = winhttp_ws_open(r->connect->host, r->connect->port, r->secure, r->path, r->headers,
-                             r->connect_ms, r->receive_ms, r->status, r->websocket, r->cancelled);
-    return r->done;
-  }
   CURL* curl = curl_easy_init();
   if (!curl) {
     const int code = errno;
@@ -1236,13 +1209,6 @@ BOOL WinHttpQueryHeaders(HINTERNET request, DWORD level, LPCWSTR, LPVOID buffer,
   }
   return TRUE;
 }
-BOOL WinHttpQueryDataAvailable(HINTERNET request, LPDWORD available) {
-  auto* a = static_cast<Any*>(request);
-  if (!a || a->kind != Kind::Request || !available) return FALSE;
-  auto* r = static_cast<HttpRequest*>(a->p);
-  *available = (DWORD)(r->response.size() - r->read_at);
-  return TRUE;
-}
 BOOL WinHttpReadData(HINTERNET request, LPVOID buffer, DWORD size, LPDWORD got) {
   auto* a = static_cast<Any*>(request);
   if (!a || a->kind != Kind::Request) return FALSE;
@@ -1254,54 +1220,12 @@ BOOL WinHttpReadData(HINTERNET request, LPVOID buffer, DWORD size, LPDWORD got) 
   return TRUE;
 }
 BOOL WinHttpCloseHandle(HINTERNET handle) {
-  if (winhttp_ws_close(handle)) return TRUE;
   auto* a = static_cast<Any*>(handle);
   if (!a) return FALSE;
   if (a->kind == Kind::Session) delete static_cast<HttpSession*>(a->p);
   else if (a->kind == Kind::Connect) delete static_cast<HttpConnect*>(a->p);
   else delete static_cast<HttpRequest*>(a->p);
   delete a;
-  return TRUE;
-}
-HINTERNET WinHttpWebSocketCompleteUpgrade(HINTERNET request, DWORD_PTR) {
-  auto* a = static_cast<Any*>(request);
-  if (!a || a->kind != Kind::Request) return nullptr;
-  auto* r = static_cast<HttpRequest*>(a->p);
-  if (!r->done || r->status != 101) return nullptr;
-  HINTERNET socket = r->websocket;
-  r->websocket = nullptr; // ownership passes from the request to the caller
-  return socket;
-}
-BOOL WinHttpCrackUrl(LPCWSTR url, DWORD length, DWORD, URL_COMPONENTS* parts) {
-  if (!url || !parts) return FALSE;
-  const std::wstring u = length ? std::wstring(url, length) : std::wstring(url);
-  const size_t scheme_end = u.find(L"://");
-  if (scheme_end == std::wstring::npos) return FALSE;
-  const std::wstring scheme = u.substr(0, scheme_end);
-  const bool https = _wcsicmp(scheme.c_str(), L"https") == 0;
-  size_t host_start = scheme_end + 3;
-  size_t path_start = u.find(L'/', host_start);
-  if (path_start == std::wstring::npos) path_start = u.size();
-  std::wstring hostport = u.substr(host_start, path_start - host_start);
-  INTERNET_PORT port = https ? 443 : 80;
-  const size_t colon = hostport.find(L':');
-  if (colon != std::wstring::npos) { port = (INTERNET_PORT)std::wcstoul(hostport.c_str() + colon + 1, nullptr, 10); hostport.resize(colon); }
-  size_t extra_start = u.find(L'?', path_start);
-  if (extra_start == std::wstring::npos) extra_start = u.size();
-  parts->nScheme = https ? INTERNET_SCHEME_HTTPS : INTERNET_SCHEME_HTTP;
-  parts->nPort = port;
-  // Windows hands back pointers into the URL with lengths when the caller passed a length of 1 and
-  // no buffer, or copies into the caller's buffers otherwise.
-  auto fill = [&](LPWSTR& ptr, DWORD& len, size_t start, size_t count) {
-    if (!len && !ptr) return;
-    if (!ptr) { ptr = const_cast<wchar_t*>(url) + start; len = (DWORD)count; return; }
-    if (len <= count) return;
-    std::wmemcpy(ptr, u.c_str() + start, count); ptr[count] = 0; len = (DWORD)count;
-  };
-  fill(parts->lpszScheme, parts->dwSchemeLength, 0, scheme_end);
-  fill(parts->lpszHostName, parts->dwHostNameLength, host_start, hostport.size());
-  fill(parts->lpszUrlPath, parts->dwUrlPathLength, path_start, extra_start - path_start);
-  fill(parts->lpszExtraInfo, parts->dwExtraInfoLength, extra_start, u.size() - extra_start);
   return TRUE;
 }
 

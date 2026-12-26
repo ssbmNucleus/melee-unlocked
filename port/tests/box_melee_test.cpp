@@ -1,7 +1,7 @@
 // Box controller Melee coordinates (box_melee.h) and box mode on a binding table (apply_box_actions):
 // every value checked against the published B0XX Melee coordinates, in the game's units (80 = full).
 // SPDX-License-Identifier: GPL-2.0-or-later
-#include "host.h"
+#include "host_input.h"
 #include "input_bindings.h"
 #include <cstdio>
 

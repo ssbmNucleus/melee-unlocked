@@ -67,14 +67,9 @@ void mu_post(MuEventFn fn, void* a, intptr_t b)
 
 static void mu_run_events(void)
 {
-    int console_clock;
     if (mu_delivering)
         return;
     mu_delivering = 1;
-    /* Deferred hardware callbacks retain their clock domain even when delivered after poll/VI
-     * returned to the game, or when a checkpoint is being replayed. OFF/Slippi does nothing. */
-    console_clock = mu_host->version >= 25 && mu_host->console_rollback &&
-                    mu_host->console_rollback(MU_CONSOLE_SERVICE, 1, NULL);
     while (mu_event_count) {
         MuEventFn fn = mu_events[mu_event_head].fn;
         void* a = mu_events[mu_event_head].a;
@@ -86,7 +81,6 @@ static void mu_run_events(void)
         fn(a, b);
         mu_interrupt_level = 1;
     }
-    if (console_clock) mu_host->console_rollback(MU_CONSOLE_SERVICE, 0, NULL);
     mu_delivering = 0;
 }
 
@@ -241,7 +235,7 @@ static void mu_alarm_insert(OSAlarm* alarm, OSTime fire, OSTime period, OSAlarmH
 void OSSetAlarm(OSAlarm* alarm, OSTime tick, OSAlarmHandler handler)
 {
     uint64_t simulation, hardware;
-    if (mu_host->version >= 25 && mu_host->console_alarm_clock &&
+    if (mu_host->console_alarm_clock &&
         mu_host->console_alarm_clock(&simulation, &hardware)) {
         mu_alarm_insert(alarm, (OSTime) hardware + tick, 0, handler);
         return;
@@ -252,7 +246,7 @@ void OSSetAlarm(OSAlarm* alarm, OSTime tick, OSAlarmHandler handler)
 void OSSetAbsAlarm(struct OSAlarm* alarm, long long time, OSAlarmHandler handler)
 {
     uint64_t simulation, hardware;
-    if (mu_host->version >= 25 && mu_host->console_alarm_clock &&
+    if (mu_host->console_alarm_clock &&
         mu_host->console_alarm_clock(&simulation, &hardware)) {
         mu_alarm_insert(alarm, (OSTime) (time - (long long) mu_host->boot_time()) +
                                   (OSTime) hardware - (OSTime) simulation, 0, handler);
@@ -264,7 +258,7 @@ void OSSetAbsAlarm(struct OSAlarm* alarm, long long time, OSAlarmHandler handler
 void OSSetPeriodicAlarm(OSAlarm* alarm, OSTime start, OSTime period, OSAlarmHandler handler)
 {
     uint64_t simulation, hardware;
-    int console = mu_host->version >= 25 && mu_host->console_alarm_clock &&
+    int console = mu_host->console_alarm_clock &&
                   mu_host->console_alarm_clock(&simulation, &hardware);
     OSTime now = console ? (OSTime) hardware : (OSTime) mu_host->ticks();
     OSTime fire;
@@ -381,7 +375,7 @@ void OSSleepThread(OSThreadQueue* queue)
  * game's input sample are unchanged. */
 void mu_audio_idle(void)
 {
-    if (mu_host->version >= 16 && mu_host->vi_idle_step != NULL) {
+    if (mu_host->vi_idle_step != NULL) {
         while (mu_host->vi_idle_step())
             mu_deliver_pending();
     }
@@ -460,12 +454,11 @@ BOOL OSGetResetSwitchState(void) { return mu_host->reset_switch(); }
  * are twice the size. */
 u32 OSGetPhysicalMemSize(void) { return 24u << 20; }
 
-/* True when a 32-bit address is in the game's memory: MEM1 (the arena), or Melee Maker's loading
- * cache 64 MB above its start. Data files load there; anything else is not a loaded file's. */
+/* True when a 32-bit address is in the game's arena. */
 unsigned int mu_game_memory_has(unsigned int addr)
 {
     const u32 mem1_end = 0x80000000u + mu_host->mem1_size();
-    return (addr >= 0x80000000u && addr < mem1_end) || (addr >= 0x84000000u && addr < 0x86000000u);
+    return addr >= 0x80000000u && addr < mem1_end;
 }
 u32 OSGetConsoleSimulatedMemSize(void) { return 24u << 20; }
 u32 OSGetSoundMode(void) { return (u32) mu_host->sound_mode(); }
@@ -479,8 +472,8 @@ void OSSetProgressiveMode(u32 mode) { mu_host->set_progressive_mode((int32_t) mo
 void OSInit(void)
 {
     /* Low memory (the first 64 KB) holds the disc header and what the host puts there for the game. */
-    OSSetArenaLo((void*) (uintptr_t) 0x80010000u);
-    OSSetArenaHi((void*) (uintptr_t) (0x80000000u + mu_host->mem1_size()));
+    OSSetArenaLo((void*) MU_Z(0x80010000u));
+    OSSetArenaHi((void*) MU_Z(0x80000000u + mu_host->mem1_size()));
     OSInitAlarm();
     mu_interrupt_level = 1;
 }

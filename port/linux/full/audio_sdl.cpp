@@ -5,12 +5,11 @@
 // pack (jukebox) and the settings menu ticks mixed in after it.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "audio.h"
-#include "host.h"
+#include "host_events.h"
+#include "host_log.h"
 #include "audio_sinc.h"
 #include "audio_sample_conversion.h"
-#ifndef MELEE_NO_SLIPPI
 #include "jukebox.h"
-#endif
 #include <SDL.h>
 #include <algorithm>
 #include <atomic>
@@ -34,7 +33,7 @@ constexpr double MAX_SKEW = 0.001;
 
 std::atomic<int> g_volume{0};
 std::atomic<bool> g_muted{false};
-std::atomic<int> g_page_volume{100};  // audio_set_page_volume: the YouGame page's master
+std::atomic<int> g_page_volume{100};
 // What plays: the player's volume under the page's master (audio.h).
 int output_volume() { return g_volume.load(std::memory_order_relaxed) * g_page_volume.load(std::memory_order_relaxed) / 100; }
 std::atomic<double> g_speed{1.0};
@@ -83,27 +82,6 @@ void wav_header(FILE* f, uint32_t data_bytes, uint32_t rate = SAMPLE_RATE) {
 // The same band-limited converter as the Windows output and the music player.
 using audio_resampling::SINC_TAPS;
 audio_resampling::SincTable g_sinc;
-
-std::atomic<int> g_ui_sound_request{0};
-struct UiTick { int remaining = 0, total = 0; double step = 0, phase = 0, level = 0; } g_ui_tick;
-void mix_ui_sound(float* out, size_t frames, int volume, uint32_t rate) {
-  if (const int kind = g_ui_sound_request.exchange(0)) {
-    const double freq = kind == 1 ? 740.0 : kind == 2 ? 990.0 : 590.0;
-    const double seconds = kind == 1 ? 0.030 : 0.055;
-    g_ui_tick.total = g_ui_tick.remaining = (int)(rate * seconds);
-    g_ui_tick.step = 6.283185307179586 * freq / rate;
-    g_ui_tick.phase = 0.0;
-    g_ui_tick.level = (kind == 1 ? 0.045 : 0.065) * 32767.0;
-  }
-  if (g_ui_tick.remaining <= 0 || volume <= 0) return;
-  const double gain = g_ui_tick.level * volume / 100.0;
-  for (size_t i = 0; i < frames && g_ui_tick.remaining > 0; ++i, --g_ui_tick.remaining) {
-    const double env = (double)g_ui_tick.remaining / g_ui_tick.total;
-    const double v = std::sin(g_ui_tick.phase) * env * env * gain;
-    g_ui_tick.phase += g_ui_tick.step;
-    for (int c = 0; c < 2; ++c) out[i * 2 + c] += (float)v;
-  }
-}
 
 // One device period: resample the ring into `frames` stereo frames at the device rate.
 void render(float* out, size_t frames) {
@@ -158,10 +136,7 @@ void callback(void*, Uint8* stream, int len) {
   float* out = reinterpret_cast<float*>(stream);
   const size_t frames = (size_t)len / (2 * sizeof(float));
   render(out, frames);
-#ifndef MELEE_NO_SLIPPI
   slippi::jukebox::mix(out, frames, output_volume() / 100.0, (double)g_device_rate / g_rate, g_device_rate);
-#endif
-  mix_ui_sound(out, frames, output_volume(), g_device_rate);
   for (size_t i = 0; i < frames * 2; ++i) out[i] = audio_pcm_float(out[i]);
 }
 
@@ -195,9 +170,7 @@ bool open_device() {
   g_engine_period_us.store((uint32_t)((uint64_t)have.samples * 1000000 / std::max<uint32_t>(g_device_rate, 1)));
   g_device_queue_ms.store((uint32_t)((uint64_t)have.samples * 1000 / std::max<uint32_t>(g_device_rate, 1)));
   g_priming = true;
-#ifndef MELEE_NO_SLIPPI
   slippi::jukebox::set_output_rate(g_device_rate);
-#endif
   SDL_PauseAudioDevice(g_device, 0);
   log("audio: %s (%s), %u Hz, %u-frame periods, buffer %d ms", SDL_GetCurrentAudioDriver(),
       name ? name : "default device", g_device_rate, (unsigned)have.samples, target_ms);
@@ -257,7 +230,6 @@ void audio_reset_stream() {
   g_ring_write.store(0); g_ring_read.store(0); g_phase = 0;
   g_rate = 1; g_fill_average = 0; g_skew = 0;
   std::memset(g_ring, 0, sizeof g_ring); g_last_output[0] = g_last_output[1] = 0;
-  g_ui_sound_request.store(0);
   if (had_device) audio_open(volume, nullptr, true);
   g_wav = wav;
   if (wav) g_open = true;
@@ -306,7 +278,6 @@ void audio_trace_event(const char* name) {
 }
 bool audio_tracing() { return g_trace != nullptr; }
 uint64_t audio_pushed_frames() { return g_frames.load(); }
-void audio_ui_sound(int kind) { g_ui_sound_request.store(kind); }
 uint64_t audio_dropped_blocks() { return g_dropped.load(); }
 uint64_t audio_underruns(uint64_t* silent_ms) {
   if (silent_ms) *silent_ms = g_underrun_frames.load() * 1000 / std::max<uint32_t>(g_device_rate, 1);

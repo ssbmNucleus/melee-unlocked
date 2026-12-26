@@ -15,10 +15,9 @@ typedef intptr_t INT_PTR;
 #define TIMER_ALL_ACCESS 0x1F0003u
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002u
 
-// The game's own processes by id (the updater waits for them to close): a handle whose image path is
+// The game's own processes by id (waited on until they close): a handle whose image path is
 // read from /proc and which can be waited on until the process is gone.
 HANDLE OpenProcess(DWORD access, BOOL inherit, DWORD pid);
-BOOL QueryFullProcessImageNameW(HANDLE process, DWORD flags, LPWSTR name, LPDWORD size);
 
 // A one-shot high-resolution timer: SetWaitableTimer arms it (negative = relative, in 100 ns units),
 // WaitForSingleObject sleeps until it is due with clock_nanosleep.
@@ -43,6 +42,7 @@ USHORT RtlCaptureStackBackTrace(ULONG skip, ULONG count, void** frames, ULONG* h
 BOOL QueryThreadCycleTime(HANDLE thread, ULONG64* cycles);
 
 // MSVC's CPU feature intrinsics.
+#ifndef __aarch64__
 #include <cpuid.h>
 #undef __cpuid
 inline void __cpuid(int r[4], int leaf) { __cpuid_count((unsigned)leaf, 0u, r[0], r[1], r[2], r[3]); }
@@ -57,6 +57,7 @@ inline unsigned long long linux_xgetbv(unsigned index) {
 #endif
 #endif
 #define _xgetbv linux_xgetbv
+#endif
 #ifdef __APPLE__
 inline int _putenv_s(const char* name, const char* value) {
   if (!name || !value) return EINVAL;
@@ -92,7 +93,6 @@ inline int _dupenv_s(char** out, size_t* size, const char* name) {
   if (size) *size = v ? std::strlen(v) + 1 : 0;
   return 0;
 }
-DWORD GetFullPathNameA(LPCSTR path, DWORD size, LPSTR out, LPSTR* file_part);
 
 typedef struct _SYSTEMTIME { WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds; } SYSTEMTIME;
 inline void linux_fill_systemtime(SYSTEMTIME* t, bool local) {

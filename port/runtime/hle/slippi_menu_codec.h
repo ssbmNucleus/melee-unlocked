@@ -6,22 +6,12 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include "../abi/mu_wire.gen.h"
 
 namespace slippi::menu {
 
-// B3 match state reply (MSRB).
-enum : uint32_t {
-  MSRB_CONNECTION_STATE = 0, MSRB_LOCAL_READY = 1, MSRB_REMOTE_READY = 2, MSRB_LOCAL_INDEX = 3,
-  MSRB_REMOTE_INDEX = 4, MSRB_RNG_OFFSET = 5, MSRB_DELAY = 9, MSRB_USER_CHAT = 10, MSRB_OPP_CHAT = 11,
-  MSRB_CHAT_PLAYER = 12, MSRB_USER_RANK = 13, MSRB_OPP_RANK = 14, MSRB_LOCAL_NAME = 15,
-  MSRB_PLAYER_NAMES = 46, MSRB_OPP_NAME = 170, MSRB_CONNECT_CODES = 201, MSRB_UIDS = 241,
-  MSRB_ERROR = 357, MSRB_GAME_INFO = 598, MSRB_MATCH_ID = 910, MSRB_ALT_STAGE = 961,
-  // Slippi 3.7.0: each player's ranked info (16 bytes, by port), then whether each is a bot account.
-  MSRB_RANKED_PLAYER_INFO = 962, MSRB_IS_BOT = 1026, MSRB_SIZE = 1030,
-  NAME_LEN = 31, CODE_LEN = 10, UID_LEN = 29, ERROR_LEN = 241, GAME_INFO_LEN = 312, MATCH_ID_LEN = 51,
-};
 // B9 online status reply, B5 selections, B4 find opponent, BB chat, BE suggestion (request, reply).
-enum : uint32_t { B9_SIZE = 42, B5_SIZE = 9, B4_SIZE = 19, BB_SIZE = 2, BE_SIZE = 31, BE_REPLY_SIZE = 30 };
+enum : uint32_t { B9_SIZE = 42, NAME_LEN = 31, CODE_LEN = 10, B5_SIZE = 9, B4_SIZE = 19, BB_SIZE = 2, BE_SIZE = 31, BE_REPLY_SIZE = 30 };
 
 inline uint32_t rd_be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 inline void wr_be32(uint8_t* p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
@@ -35,22 +25,31 @@ struct MatchState {
   const uint8_t* game_info;   // 312 raw bytes, console layout
 };
 inline bool parse_match_state(const uint8_t* r, uint32_t n, MatchState* m) {
-  if (n != MSRB_SIZE) return false;
-  m->state = r[MSRB_CONNECTION_STATE]; m->local_ready = r[MSRB_LOCAL_READY]; m->remote_ready = r[MSRB_REMOTE_READY];
-  m->local_index = r[MSRB_LOCAL_INDEX]; m->remote_index = r[MSRB_REMOTE_INDEX];
-  m->rng_offset = rd_be32(r + MSRB_RNG_OFFSET); m->delay = r[MSRB_DELAY];
-  m->user_chat = r[MSRB_USER_CHAT]; m->opp_chat = r[MSRB_OPP_CHAT]; m->chat_player = r[MSRB_CHAT_PLAYER];
-  m->local_name = cstr(r + MSRB_LOCAL_NAME, NAME_LEN);
-  for (int i = 0; i < 4; ++i) {
-    m->names[i] = cstr(r + MSRB_PLAYER_NAMES + i * NAME_LEN, NAME_LEN);
-    m->codes[i] = cstr(r + MSRB_CONNECT_CODES + i * CODE_LEN, CODE_LEN);
-    m->uids[i] = cstr(r + MSRB_UIDS + i * UID_LEN, UID_LEN);
+  if (n != MUW_MATCH_STATE_RX_SIZE) return false;
+  m->state = muw_match_state_rx_connection_state(r);
+  m->local_ready = muw_match_state_rx_local_ready(r);
+  m->remote_ready = muw_match_state_rx_remote_ready(r);
+  m->local_index = muw_match_state_rx_local_player_index(r);
+  m->remote_index = muw_match_state_rx_remote_player_index(r);
+  m->rng_offset = muw_match_state_rx_rng_offset(r);
+  m->delay = muw_match_state_rx_delay_frames(r);
+  m->user_chat = muw_match_state_rx_sent_chat_id(r);
+  m->opp_chat = muw_match_state_rx_chat_id(r);
+  m->chat_player = muw_match_state_rx_chat_player_index(r);
+  m->local_name = cstr(muw_match_state_rx_local_name(r), MUW_MATCH_STATE_RX_LOCAL_NAME_BYTES);
+  for (unsigned int i = 0; i < MUW_MATCH_STATE_RX_PLAYER_NAME_COUNT; ++i) {
+    m->names[i] = cstr(muw_match_state_rx_player_name(r, i),
+                   MUW_MATCH_STATE_RX_PLAYER_NAME_BYTES);
+    m->codes[i] = cstr(muw_match_state_rx_connect_code(r, i),
+                   MUW_MATCH_STATE_RX_CONNECT_CODE_BYTES);
+    m->uids[i] = cstr(muw_match_state_rx_uid(r, i),
+                   MUW_MATCH_STATE_RX_UID_BYTES);
   }
-  m->opp_name = cstr(r + MSRB_OPP_NAME, NAME_LEN);
-  m->error = cstr(r + MSRB_ERROR, ERROR_LEN);
-  m->game_info = r + MSRB_GAME_INFO;
-  m->match_id = cstr(r + MSRB_MATCH_ID, MATCH_ID_LEN);
-  m->alt_stage = r[MSRB_ALT_STAGE];
+  m->opp_name = cstr(muw_match_state_rx_opponent_name(r), MUW_MATCH_STATE_RX_OPPONENT_NAME_BYTES);
+  m->error = cstr(muw_match_state_rx_error_text(r), MUW_MATCH_STATE_RX_ERROR_TEXT_BYTES);
+  m->game_info = muw_match_state_rx_game_info(r);
+  m->match_id = cstr(muw_match_state_rx_match_id(r), MUW_MATCH_STATE_RX_MATCH_ID_BYTES);
+  m->alt_stage = muw_match_state_rx_alt_stage_mode(r);
   return true;
 }
 

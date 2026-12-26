@@ -2,35 +2,55 @@
 // preset, a texture pack folder with a space) must not shift the settings after it.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "gx/pc_settings.h"
+#include "gx/settings_store.h"
+#include "gx/settings_view.h"
 #include "gx/fullscreen_state.h"
 #include "host/window.h"
-#include "host/host.h"
+#include "abi/mu_host.h"
+#include "host/host_game_options.h"
+#include "host/host_options.h"
+#include <vector>
 #include "host/input_bindings.h"
+#include "host/audio.h"
 #include "host/audio_buffer_policy.h"
 #include "host/audio_sample_conversion.h"
 #include "host/lcancel.h"
 #include "abi/mu_lcancel_flash.h"
+#include "abi/mu_color_overlays.h"
+#include "abi/mu_commands.h"
 #include "gx/gx_core.h"
-#include "gx/texture_pack.h"
-#include "host/mod_scan.h"
+#include "host/hid_pad.h"
+#include "gx/texture_replacements.h"
 #include "hle/gecko_data.h"
-#ifdef GX_DLSS5
-#include "gx/gx_dlss5.h"
-#endif
+#include "hle/practice_cpu.h"
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
+#include <cctype>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
+#include <map>
 #include <chrono>
+#include <set>
 #include <sstream>
 #include <string>
-#include "slippi_version.h"
-#ifdef MELEE_NO_SLIPPI
-#include "host/netplay_state.h"
+#include <string_view>
+#include <thread>
+#ifdef _WIN32
+#include <windows.h>
 #else
-#include "hle/slippi_online.h"
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 #endif
+#include "slippi_version.h"
+#ifdef _WIN32
+#include <windows.h>
+#endif
+#include "hle/jukebox.h"
+#include "hle/slippi_online.h"
 
 namespace {
 int g_failures = 0;
@@ -42,6 +62,25 @@ std::string read_text(const std::filesystem::path& path) {
   text << in.rdbuf();
   return text.str();
 }
+
+std::vector<std::string> sorted_settings(const std::filesystem::path& path) {
+  std::ifstream file(path);
+  std::vector<std::string> lines;
+  std::string line;
+  while (std::getline(file, line))
+    if (!line.empty()) lines.push_back(line);
+  std::sort(lines.begin(), lines.end());
+  return lines;
+}
+
+bool retry_write(const gx::RenderOptions& options, bool automatic = false) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  do {
+    if (gx::settings_store::write(options, automatic)) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  } while (std::chrono::steady_clock::now() < deadline);
+  return false;
+}
 // A "key value" line for this key, anywhere in a settings file.
 bool has_key_line(const std::string& text, const std::string& key) {
   return text.rfind(key + " ", 0) == 0 || text.find("\n" + key + " ") != std::string::npos;
@@ -50,16 +89,432 @@ bool has_key_line(const std::string& text, const std::string& key) {
 // runs) share the temp folder, and loading settings writes delay-migration.ini beside the file.
 std::filesystem::path test_dir() {
   static const std::filesystem::path dir = [] {
-    const auto d = std::filesystem::temp_directory_path() /
-                   ("melee_settings_load_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    std::filesystem::create_directories(d);
-    return d;
+#ifdef _WIN32
+    const auto pid = GetCurrentProcessId();
+#else
+    const auto pid = getpid();
+#endif
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto prefix = std::filesystem::temp_directory_path() /
+        ("melee_settings_load_" + std::to_string(pid) + "_" + std::to_string(stamp));
+    for (unsigned attempt = 0; ; ++attempt) {
+      const auto path = prefix.string() + "_" + std::to_string(attempt);
+      if (std::filesystem::create_directory(path)) return std::filesystem::path(path);
+    }
   }();
   return dir;
 }
+
+void check_settings_view() {
+  using namespace gx::settings_view;
+  gx::RenderOptions options;
+  const auto path = test_dir() / "window.ini";
+  options.settings_path = path.u8string();
+  std::ofstream(path) << "volume 37\nlegacy keep\n";
+  CHECK(!load_advanced(options.settings_path));
+  CHECK(save_advanced(options.settings_path, true));
+  CHECK(load_advanced(options.settings_path));
+  CHECK(!load_advanced((test_dir() / "other.ini").u8string()));
+  CHECK(save_advanced(options.settings_path, false));
+  CHECK(!load_advanced(options.settings_path));
+  CHECK(read_text(path) == "volume 37\nlegacy keep\n");
+
+  const std::set<std::string> expected = {
+      "fullscreen", "aspect_ratio", "truewscustomw", "truewscustomh", "window", "scale",
+      "borderart", "borderedge", "open_borders_folder", "videobackgrounds", "open_video_backgrounds",
+      "music", "music_muted", "volume", "audio_device", "gamelanguage", "unlock_all",
+      "zelda_as_sheik", "results_screen", "onlinedelay", "quickchat", "directpause",
+      "rumble2", "controller_devices", "clean_replays", "playernicknames", "showfps", "showping"};
+  std::map<std::string, std::string> moved = {
+      {"autolcancel", "Page 1 > Auto L-cancel"}, {"lcancel_flash_mode", "Page 1 > L-cancel Flash"},
+      {"hitbox_id_order", "Page 1 > Hitbox Priority Order"}, {"hitbox_angles", "Page 1 > Hitbox Angles"},
+      {"hitbox_id_colors", "Page 1 > Hitbox ID Colors"}, {"hud_fade", "Page 2 > HUD Transparency"},
+      {"center_2p_hud", "Page 2 > Center 2P HUD"}, {"noscreenshake", "Page 2 > No Screen Shake"}};
+  std::set<std::string> basic, advanced;
+  const auto registry = gx::settings_interface::window_description(options);
+  for (const auto& row : placements(registry)) {
+    const auto id = row.entry->at("id").get<std::string>();
+    CHECK(row.matches(row.entry->at("label").get<std::string>()));
+    if (row.shown(false)) CHECK(basic.insert(id).second && row.tab != "Gecko Codes");
+    if (row.shown(true)) advanced.insert(id);
+    if (row.codes_path) {
+      CHECK(!row.shown(false) && !row.shown(true));
+      CHECK(moved.count(id) && moved.at(id) == row.codes_path && row.matches(row.codes_path));
+      moved.erase(id);
+    }
+    if (id == "backend") CHECK(row.matches("Vulkan"));
+  }
+  CHECK(basic == expected && moved.empty());
+  CHECK(advanced.size() + 8 == registry["settings"].size() + registry["actions"].size());
+  CHECK(advanced.count("add_gecko_code") && advanced.count("shield_color_online") && advanced.count("screenshake"));
 }
 
-int main() {
+constexpr unsigned kReloadShards = 8; // Separate CTest processes run disjoint keys without sharing globals.
+void check_reload_defaults(int shard = -1) {
+  // A key another writer removes or clears goes back to its documented default in the window,
+  // one key at a time in a full serialized file; pinned keys assert exact parsed values and
+  // defaults instead of comparing against a second run of the same loader.
+  using Lines = gx::settings_store::Lines;
+  const auto opened = [](const std::filesystem::path& file) {
+    gx::RenderOptions o; o.settings_path = file.string();
+    gx::settings_store::load_defaults(o);   // as a new process starts
+    int volume = 70; gx::load_pc_settings(o, volume); return o;
+  };
+  const auto lines_of = [](const gx::RenderOptions& o) { return gx::settings_store::lines_by_key(gx::settings_store::snapshot_for_window(o)); };
+  const auto lines_for = [](const Lines& l, const std::string& k) { auto i = l.find(k); return i == l.end() ? std::vector<std::string>{} : i->second; };
+  const auto expect = [](const std::string& k, const char* v) { return v ? std::vector<std::string>{k + " " + v} : std::vector<std::string>{}; };
+  const auto path = test_dir() / "reload-default.ini";
+  std::ofstream(path) << "";
+  const std::string base = gx::settings_store::snapshot_for_window(opened(path));
+  const auto defaults = gx::settings_store::lines_by_key(base);
+  CHECK(!defaults.count("chatmessages"));   // cut Chat Messages bindings are never written
+
+  // A replay folder may end in spaces; CRLF drops only the CR and pins the exact parsed path.
+  const auto replay_dir = (test_dir() / "Round-trip Replays ").u8string();
+  if (shard <= 0) {
+    gx::RenderOptions crlf; crlf.settings_path = path.string();
+    gx::settings_store::load_window_edit(crlf, "replay_folder " + replay_dir + "\r\n", true);
+    CHECK(crlf.replay_folder == replay_dir && !crlf.replay_folder_warning);
+  }
+
+  struct Pin { const char* key, *value, *standard, *companion = nullptr; };
+  MuPcConfig slot = practice_cpu::config(), practice = slot;
+  practice.enabled = !practice.enabled;
+  const std::string slot_text = practice_cpu::to_text(slot), practice_text = practice_cpu::to_text(practice);
+
+  // Pinned keys: interacting keys, loader defaults, accepted-value boundaries, and optional keys.
+  const Pin pinned[] = {
+    {"vsync", "0", "1"}, {"vsyncchoice", "1", nullptr}, {"vrrfound", "1", nullptr}, {"vulkandefault", "1", "1"},
+    {"fullscreen", "1", "0"}, {"exclusivefullscreen", "1", "0"}, {"hide_percents", "1", "0"},
+    {"hide_hud_emblems", "1", "0"}, {"onlinedelay", "9", "2"},
+    {"show_hitboxes", "1", nullptr}, {"community_codes", "1000", "0"},
+    {"volume", "100", "70"}, {"music", "0", "100"}, {"slippi_spectator_port", "12345", "51441"},
+    {"fps", "30", "-1"}, {"scale", "8", "0"}, {"window", "320x240", "follow"}, {"audio_mode", "3", "0"},
+    {"audio_buffer_ms", "5", "40"}, {"audio_asio_buffer", "2048", "0"}, {"anisotropy", "16", "4"},
+    {"ssaa", "4", "1"}, {"msaa", "8", "1"}, {"subframe", "2", "1"}, {"backend", "d3d11", "vulkan"},
+    {"truewscustomw", "100", "21"}, {"truewscustomh", "100", "9"},
+    {"stockhudscale", "175", "100"}, {"damagehudscale", "75", "100"},
+    {"screenshake", "200", "100"}, {"quickchat", "2", "0"}, {"rankdisplay", "1", "3"}, {"portcolour1", "3", "-1"},
+    {"inputoverlayports", "15", "1"}, {"inputoverlaystick", "10", "5"}, {"audio_device", "dev1", ""},
+    {"audio_asio_driver", "drv1", ""}, {"borderart", "b.png", ""},
+    {"blockcode1", "ABC#123", ""}, {"hide_match_hud", "1", nullptr},
+    {"inputoverlayrect0", "10 20 300 200 1920 1080", nullptr},
+    {"practicecpuslot1", slot_text.c_str(), nullptr}, {"practicecpu", practice_text.c_str(), slot_text.c_str()},
+    {"replay_folder", replay_dir.c_str(), nullptr}, {"replay_month_folders", "1", nullptr},
+    {"stick_modifier_percent", "30", nullptr}, {"radius_xbox_main", "80", nullptr}, {"pad0_A_level", "3", nullptr},
+    {"hid0_invert", "1", nullptr}, {"hid0_axes", "1 0 2 3 4 5", nullptr}, {"portname0", "Pad", nullptr},
+    {"lcancel_flash_mode", "5", "1", "lcancelindicator 1"}, {"lcancelindicator", "1", "1", "lcancel_flash_mode 1"},
+  };
+  const char* const default_on[] = {
+    "early_inputs3", "showping", "matchmakinghint", "directpause", "doubleslobbies", "unlock_all", "results_screen",
+    "training_hud", "slippi_spectator", "discordon", "prefetchtextures", "backgroundinput", "borderedge", "videobackgrounds",
+  };
+
+  struct Row { std::string key, value; std::vector<std::string> standard; bool pinned; const char* companion = nullptr; };
+  std::vector<Row> rows;
+  std::set<std::string> seen;
+  for (const Pin& row : pinned) { seen.insert(row.key); rows.push_back({row.key, row.value, expect(row.key, row.standard), true, row.companion}); }
+  for (const char* key : default_on) { seen.insert(key); rows.push_back({key, "0", expect(key, "1"), true}); }
+  const auto button = [](const std::string& key) {
+    for (const char* t : {"key", "pad", "gc", "ds4", "swpro", "hid"})
+      if (key.rfind(t, 0) == 0 && key.size() > std::strlen(t) && (key[std::strlen(t)] == '_' || std::isdigit((unsigned char)key[std::strlen(t)])))
+        return key.find('_') != std::string::npos;
+    return false;
+  };
+  for (const auto& [key, lines] : defaults) {
+    if (seen.count(key) || lines.size() != 1 || (button(key) && key.substr(key.size() - 2) != "_A")) continue;
+    seen.insert(key);
+    rows.push_back({key, lines[0] == key + " 1" ? "0" : "1", lines, false});
+  }
+
+  std::string mismatch;
+  auto note = [&](const std::string& label, const std::vector<std::string>& got, const std::vector<std::string>& want) {
+    if (got != want)
+      mismatch += " " + label + " (" + (got.empty() ? "-" : got[0]) + " vs " + (want.empty() ? "-" : want[0]) + ")";
+  };
+  size_t tried = 0;
+  for (size_t i = 0; i < rows.size(); ++i) {
+    if (shard >= 0 && i % kReloadShards != static_cast<size_t>(shard)) continue;
+    ++tried;
+    const Row& row = rows[i];
+    Lines init = row.companion ? gx::settings_store::lines_by_key(row.companion) : Lines{};
+    init[row.key] = {row.key + " " + row.value};
+    const std::string complete = gx::settings_store::replace_lines(base, init);
+    for (const bool cleared : {false, true}) {
+      std::ofstream(path) << complete;
+      auto window = opened(path);
+      if (!cleared) {
+        const auto got = lines_for(lines_of(window), row.key);
+        if (row.pinned) note(row.key + "[load]", got, {row.key + " " + row.value});
+        else if (got == row.standard) mismatch += " " + row.key + "[unchanged]";
+      }
+      const Lines change{{row.key, cleared ? std::vector<std::string>{row.key} : std::vector<std::string>{}}};
+      std::ofstream(path) << gx::settings_store::replace_lines(complete, change);
+      if (gx::settings_store::reload_window(window, {}) != 1) mismatch += " " + row.key + (cleared ? "[clear-took]" : "[remove-took]");
+      note(row.key + (cleared ? "[clear]" : "[remove]"), lines_for(lines_of(window), row.key), row.standard);
+    }
+  }
+  if (!mismatch.empty()) std::printf("reload mismatch:%s\n", mismatch.c_str());
+  CHECK(seen.size() > 120u && tried > (shard < 0 ? 120u : 120u / kReloadShards - 2u) && mismatch.empty());
+
+  // Volume at 0 when the window opens; removing or clearing restores 70, and saving 0 keeps unknown keys.
+  if (shard > 0) return;
+  for (const bool cleared : {false, true}) {
+    std::ofstream(path) << "volume 0\nfuture_test keep\n";
+    auto window = opened(path);
+    CHECK(gx::settings_store::panel_values().volume == 0);
+    std::ofstream(path) << (cleared ? "volume\n" : "") << "future_test keep\n";
+    CHECK(gx::settings_store::reload_window(window, {}) == 1 && gx::settings_store::panel_values().volume == 70);
+    gx::settings_store::panel_values().volume = 0;
+    CHECK(retry_write(window));
+    const auto text = read_text(path);
+    CHECK(text.find("volume 0\n") != std::string::npos && text.find("future_test keep\n") != std::string::npos);
+  }
+}
+}
+
+int main(int argc, char** argv) {
+  if (argc >= 2 && std::string_view(argv[1]) == "--reload-defaults") {
+    int shard = -1;
+    if (argc == 3 && std::strlen(argv[2]) == 1 && argv[2][0] >= '0' && argv[2][0] < '0' + kReloadShards)
+      shard = argv[2][0] - '0';
+    else if (argc != 2)
+      return 2;
+    check_reload_defaults(shard);
+    return g_failures != 0;
+  }
+  if (argc > 3 && std::string_view(argv[1]).rfind("--interface-test-", 0) == 0) {
+    using namespace gx::settings_interface;
+    const std::string_view fixture(argv[1]);
+    const auto platform = fixture == "--interface-test-linux" ? Platform::Linux :
+                          fixture == "--interface-test-macos" ? Platform::MacOS :
+                          fixture == "--interface-test-windows" ? Platform::Windows : kPlatform;
+    host::options.quiet = true;
+    std::string output, error;
+    const int result = run(argc - 1, argv + 1, output, error, platform);
+    if (!output.empty()) std::fputs(output.c_str(), stdout);
+    if (!error.empty()) std::fprintf(stderr, "%s\n", error.c_str());
+    return result;
+  }
+  if (argc == 3) {
+    const std::string writer = argv[1];
+    const std::filesystem::path path = argv[2];
+    gx::RenderOptions options;
+    options.settings_path = path.string();
+    int volume = 70;
+    gx::load_pc_settings(options, volume);
+    if (writer == "--check-merge") {
+      CHECK(gecko::option_no_screen_shake && options.hide_match_hud);
+      CHECK(volume == 38);
+      CHECK(gx::settings_store::display_menu_option(MU_DISPLAY_SETTING_LCANCEL_FLASH, -1) == 1);
+      CHECK(lcancel::automatic_enabled());
+      CHECK(options.community_codes == (MU_DISPLAY_OPTION_NANA_PERCENT | MU_DISPLAY_OPTION_HUD_FADE |
+                                         MU_DISPLAY_OPTION_INSTANT_MELEE));
+      CHECK(read_text(path).find("future_setting words go here") != std::string::npos);
+      return g_failures != 0;
+    }
+    std::puts("writer ready");
+    std::fflush(stdout);
+    if (std::getchar() != '\n') return 2;
+    if (writer == "--pc-writer") {
+      gx::settings_store::panel_values().volume = 38;
+      options.hide_match_hud = true;
+      options.community_codes |= MU_DISPLAY_OPTION_NANA_PERCENT;
+      return retry_write(options) ? 0 : 1;
+    }
+    CHECK(writer == "--game-writer");
+    CHECK(gx::settings_store::display_menu_option(MU_DISPLAY_SETTING_LCANCEL_FLASH, -1) == 3);
+    CHECK(gx::settings_store::display_menu_option(MU_DISPLAY_SETTING_LCANCEL_FLASH, 0) == 0);
+    CHECK(gx::settings_store::display_menu_option(MU_DISPLAY_SETTING_LCANCEL_FLASH, 1) == 1);
+    CHECK(gx::settings_store::display_menu_option(MU_DISPLAY_SETTING_NO_SHAKE, 1) == 1);
+    CHECK(gx::settings_store::display_menu_option(MU_DISPLAY_SETTING_AUTO_LCANCEL, 1, true) == 0);
+    CHECK(gx::settings_store::display_menu_option(MU_DISPLAY_SETTING_AUTO_LCANCEL, 1) == 1);
+    CHECK(gx::settings_store::display_menu_option(MU_DISPLAY_SETTING_HUD_FADE, 1, true) == 1);
+    CHECK(gx::settings_store::display_menu_option(MU_DISPLAY_SETTING_VCANCEL_SOUND, 1, true) == 0);
+    CHECK(gx::settings_store::display_menu_option(MU_DISPLAY_SETTING_HQ_FOD_REFLECTIONS, 1, true) == 0);
+    for (int id : {MU_DISPLAY_SETTING_SHOW_HITBOXES, MU_DISPLAY_SETTING_HITBOX_ID_ORDER,
+                   MU_DISPLAY_SETTING_HITBOX_ANGLES, MU_DISPLAY_SETTING_HITBOX_ID_COLORS}) {
+      using gx::settings_store::display_menu_option;
+      CHECK(display_menu_option(id, 1, true) == 1);
+      CHECK(display_menu_option(id, -1, true, true) == 0);
+      CHECK(display_menu_option(id, 0, true, true) == 0);
+      CHECK(display_menu_option(id, -1, true) == 1);  // Ranked didn't clear the saved choice.
+      CHECK(display_menu_option(id, 0, true) == 0);
+      CHECK(display_menu_option(id, 1, true, true) == 0);
+      CHECK(display_menu_option(id, -1, true) == 0);
+    }
+    CHECK(gx::settings_store::display_menu_option(MU_DISPLAY_SETTING_INSTANT_MELEE, 1) == 1);
+    CHECK(gx::settings_store::display_menu_option(MU_DISPLAY_SETTING_INSTANT_MELEE, 0, true) == 0);
+    bool automatic = false;
+    CHECK(gx::settings_store::collect_game_changes(options));
+    CHECK(retry_write(options));
+    return g_failures != 0;
+  }
+
+  check_settings_view();
+  {
+    // A first detection and a later change on a fixed-refresh display must save exactly the
+    // settings a full rewrite would, including defaults and migrations of a sparse older file.
+    const auto path = test_dir() / "auto.ini";
+    const auto snapshot_path = test_dir() / "auto-full.ini";
+    for (const bool has_vrr : {true, false}) {
+      if (!has_vrr) {
+        std::ofstream f(path);
+        f << "volume 44\nvrrfound 1\ncpu_20xx 1\nproaistronger 1\n";
+      }
+      gx::RenderOptions o;
+      o.settings_path = path.string();
+      int volume = 70;
+      gx::load_pc_settings(o, volume);
+      gx::RenderOptions::live_variable_refresh() = has_vrr ? 1 : 0;
+      CHECK(gx::settings_store::follow_display_refresh(o));
+      CHECK(o.vrr_found == has_vrr);
+      CHECK(gx::settings_store::write(o, true));
+      o.settings_path = snapshot_path.string();
+      CHECK(gx::save_pc_settings(o, volume));
+      CHECK(sorted_settings(path) == sorted_settings(snapshot_path));
+    }
+    gx::RenderOptions::live_variable_refresh() = -1;
+  }
+
+  {
+    const auto path = test_dir() / "auto-merge.ini";
+    const auto expected_path = test_dir() / "auto-merge-full.ini";
+    const auto reloaded_path = test_dir() / "auto-merge-reloaded.ini";
+    const std::string old_settings = "vrrfound 1\ncpu_20xx 1\ninputoverlayport 2\n";
+    std::ofstream(path) << old_settings << "volume 44\nhide_match_hud 1\n";
+    gx::RenderOptions o;
+    o.settings_path = path.string();
+    int volume = 70;
+    gx::load_pc_settings(o, volume);
+
+    // Another writer changed the volume and removed the optional Hide HUD key after load.
+    const std::string edited_settings = old_settings + "volume 38\n";
+    std::ofstream(path) << edited_settings;
+    gx::RenderOptions::live_variable_refresh() = 0;
+    CHECK(gx::settings_store::follow_display_refresh(o));
+    CHECK(gx::settings_store::write(o, true));
+
+    std::ofstream(expected_path) << edited_settings;
+    gx::RenderOptions expected;
+    expected.settings_path = expected_path.string();
+    gx::load_pc_settings(expected, volume);
+    CHECK(gx::settings_store::follow_display_refresh(expected));
+    CHECK(gx::save_pc_settings(expected, volume));
+    CHECK(sorted_settings(path) == sorted_settings(expected_path));
+
+    gx::RenderOptions reloaded;
+    reloaded.settings_path = path.string();
+    gx::load_pc_settings(reloaded, volume);
+    CHECK(volume == 38 && !reloaded.hide_match_hud && !reloaded.vrr_found);
+    CHECK(reloaded.cpu_20xx);
+    CHECK(reloaded.input_overlay_ports == (1 << 2));
+    reloaded.settings_path = reloaded_path.string();
+    CHECK(gx::save_pc_settings(reloaded, volume));
+    CHECK(sorted_settings(reloaded_path) == sorted_settings(expected_path));
+    gx::RenderOptions::live_variable_refresh() = -1;
+  }
+
+#ifdef _WIN32
+  {
+    const auto path = test_dir() / "busy.ini";
+    std::ofstream(path) << "volume 70\n";
+    gx::RenderOptions o;
+    o.settings_path = path.string();
+    int volume = 70;
+    gx::load_pc_settings(o, volume);
+    gx::settings_store::panel_values().volume = 42;
+    const auto lock_path = path.wstring() + L".lock";
+    const HANDLE lock = CreateFileW(lock_path.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+                                    FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    CHECK(lock != INVALID_HANDLE_VALUE);
+    if (lock != INVALID_HANDLE_VALUE) {
+      const auto start = std::chrono::steady_clock::now();
+      CHECK(!gx::settings_store::write(o));
+      CHECK(std::chrono::steady_clock::now() - start < std::chrono::milliseconds(250));
+      CHECK(!gx::settings_store::save_error().empty());
+      CHECK(read_text(path) == "volume 70\n");
+      CloseHandle(lock);
+      CHECK(gx::settings_store::write(o));
+      CHECK(gx::settings_store::save_error().empty());
+      CHECK(read_text(path) == "volume 42\n");
+    }
+  }
+#endif
+
+  {
+    // The settings window takes what another writer saved (reload_window), a cleared value and a
+    // removed line too, and a value then picked again is saved. Another writer clears the replay
+    // folder (an empty folder, as the settings interface writes it), or removes its line and Month
+    // folders' line; the window then picks the same folder (and ticks Month folders) again.
+    const auto folder = (test_dir() / "Reload Replays").u8string();
+    for (const bool removed : {false, true}) {
+      const auto path = test_dir() / (removed ? "reload-removed.ini" : "reload-cleared.ini");
+      std::ofstream(path) << "volume 70\nreplay_folder " << folder << "\nreplay_month_folders 1\n";
+      gx::RenderOptions o;
+      o.settings_path = path.string();
+      int volume = 70;
+      gx::load_pc_settings(o, volume);
+      gx::settings_store::begin_session(o);
+      CHECK(o.replay_folder == folder && o.replay_month_folders == true);
+      std::ofstream(path) << (removed ? "volume 70\n" : "volume 70\nreplay_folder\nreplay_month_folders 1\n");
+      CHECK(gx::settings_store::reload_window(o, {}) == (removed ? 2u : 1u));
+      CHECK(o.replay_folder.empty() && o.replay_month_folders.has_value() == !removed);
+      std::string error;
+      CHECK(gx::settings_interface::edit_window(o, "replay_folder", folder, error));
+      if (removed) CHECK(gx::settings_interface::edit_window(o, "replay_month_folders", true, error));
+      CHECK(retry_write(o));
+      const auto text = read_text(path);
+      CHECK(text.find("\nreplay_folder " + folder + "\n") != std::string::npos);
+      CHECK(text.find("\nreplay_folder\n") == std::string::npos);
+      CHECK(text.find("\nreplay_month_folders 1\n") != std::string::npos);
+    }
+  }
+
+  if (argc != 2 || std::string_view(argv[1]) != "--skip-reload-defaults")
+    check_reload_defaults();
+
+  {
+    // A file from before the Chat Messages page was cut still loads: its "chatmessages" line (the old
+    // D-pad bindings) is skipped and the lines after it load.
+    const auto path = test_dir() / "chat-settings.ini";
+    std::ofstream(path) << "chatmessages 4123456789abcdef\nrankdisplay 1\nquickchat 1\nfuture_test keep\n";
+    gx::RenderOptions o;
+    o.settings_path = path.string();
+    int volume = 70;
+    gx::load_pc_settings(o, volume);
+    auto& chat = slippi::online::config().chat_settings;
+    CHECK(chat.snapshot().rank_display == MU_RANK_SHOW_SELF && chat.snapshot().chat == 1);
+    // The game thread changes Rank Display while the renderer is saving. The save writes the copy it
+    // took, the change does not wait for the file, and the next save writes it. The first save (a
+    // plain one, which merges into the file) also takes the old "chatmessages" line out.
+    auto& changes = gx::RenderOptions::live_online_option_changes();
+    bool automatic = false;
+    CHECK(chat.set_rank_display(MU_RANK_SHOW_OPPONENT) == MU_RANK_SHOW_SELF);
+    changes.fetch_add(1);
+    CHECK(gx::settings_store::collect_game_changes(o));
+    bool changed_during_save = false;
+    CHECK(gx::settings_store::write(o, false, [&] {
+      auto game = std::async(std::launch::async, [&] {
+        const uint8_t before = chat.set_rank_display(0);
+        changes.fetch_add(1);
+        return before;
+      });
+      changed_during_save = game.wait_for(std::chrono::seconds(2)) == std::future_status::ready &&
+                            game.get() == MU_RANK_SHOW_OPPONENT;
+    }));
+    CHECK(changed_during_save);
+    const auto saved = read_text(path);
+    CHECK(saved.find("rankdisplay 2\n") != std::string::npos);
+    CHECK(!has_key_line(saved, "chatmessages"));
+    CHECK(saved.find("future_test keep\n") != std::string::npos);   // an unknown key another build may own stays
+    CHECK(gx::settings_store::collect_game_changes(o));
+    CHECK(gx::settings_store::write(o, false));
+    CHECK(read_text(path).find("rankdisplay 0\n") != std::string::npos);
+    chat.set_rank_display(MU_RANK_SHOW_BOTH);
+    chat.set_chat(0);
+  }
+
   // The Slippi version gate's comparison: numeric per part, not text.
   CHECK(slippi::version_newer("3.6.5", "3.6.4") && slippi::version_newer("3.6.10", "3.6.4") && slippi::version_newer("3.7.0", "3.6.9"));
   CHECK(slippi::version_newer("4.0", "3.9.9") && slippi::version_newer("3.6.4.1", "3.6.4"));
@@ -121,86 +576,196 @@ int main() {
   event_frame.draws[2].skinned = true;
   CHECK(gx::frame_scene_draw(event_frame) == &event_frame.draws[2]);
   event_frame.scene_major = 0x2B;
-  CHECK(!gx::frame_in_match(event_frame) && gx::frame_has_widenable_scene(event_frame));
+  CHECK(!gx::frame_in_match(event_frame));
   event_frame.scene_minor = 2;
-  CHECK(!gx::frame_in_match(event_frame) && gx::frame_has_widenable_scene(event_frame));
+  CHECK(!gx::frame_in_match(event_frame));
   event_frame.scene_minor = 1;
-  CHECK(gx::frame_in_match(event_frame) && gx::frame_has_widenable_scene(event_frame));
+  CHECK(gx::frame_in_match(event_frame));
   event_frame.scene_major = 0x0E;
   event_frame.scene_minor = 0;
-  CHECK(!gx::frame_in_match(event_frame) && gx::frame_has_widenable_scene(event_frame));
+  CHECK(!gx::frame_in_match(event_frame));
   event_frame.scene_minor = 1;
-  CHECK(gx::frame_in_match(event_frame) && gx::frame_has_widenable_scene(event_frame));
+  CHECK(gx::frame_in_match(event_frame));
   event_frame.scene_minor = 3;
-  CHECK(!gx::frame_in_match(event_frame) && gx::frame_has_widenable_scene(event_frame));
-  // Widescreen presents every scene wide (the menus too: their cameras widen), except the
-  // opening movie, a video on the 2D layer that would only be stretched.
-  event_frame.scene_major = 0x01; event_frame.scene_minor = 0;
-  CHECK(!gx::frame_in_match(event_frame) && gx::frame_has_widenable_scene(event_frame));
-  event_frame.scene_major = 0x20;   // Home-Run Contest
-  CHECK(gx::frame_has_widenable_scene(event_frame));
-  event_frame.scene_major = 0x18;
-  CHECK(!gx::frame_has_widenable_scene(event_frame));
-  // "Visual effects": only decoration drawn by the world camera is skipped. A HUD drawn in
-  // perspective by a camera of its own always draws (a mod's song title text neither tests nor
-  // writes depth, and Minimal used to remove it).
-  {
-    gx::Frame match{};
-    match.scene_major = 2; match.scene_minor = 2;
-    match.draws.resize(4);
-    const float world[6] = {3.066f, 0, 3.732f, 0, -6.1e-06f, -0.1f}, hud[6] = {2.167f, 0, 2.637f, 0, -0.00029f, -1.0f};
-    for (int i = 0; i < 3; ++i) std::memcpy(&match.draws[i].xf_regs[0x20], world, sizeof world);
-    std::memcpy(&match.draws[3].xf_regs[0x20], hud, sizeof hud);
-    match.draws[0].owner_player = 0; match.draws[0].skinned = true;                                   // a fighter: the world camera
-    match.draws[1].bp.reg[gx::BP_BLENDMODE] = 0x0429; match.draws[1].bp.reg[gx::BP_ZMODE] = 0x07;     // additive spark, depth tested
-    match.draws[2].bp.reg[gx::BP_BLENDMODE] = 0x04A9; match.draws[2].bp.reg[gx::BP_ZMODE] = 0x00;     // overlay in the world
-    match.draws[3].bp.reg[gx::BP_BLENDMODE] = 0x04A9; match.draws[3].bp.reg[gx::BP_ZMODE] = 0x00;     // HUD text
-    const gx::EffectsFilter full = gx::effects_filter(match, 0), reduced = gx::effects_filter(match, 1),
-                            minimal = gx::effects_filter(match, 2);
-    for (const auto& d : match.draws) CHECK(!gx::skip_for_effects(full, d));
-    CHECK(!gx::skip_for_effects(reduced, match.draws[0]) && gx::skip_for_effects(reduced, match.draws[1]));
-    CHECK(!gx::skip_for_effects(reduced, match.draws[2]) && !gx::skip_for_effects(reduced, match.draws[3]));
-    CHECK(!gx::skip_for_effects(minimal, match.draws[0]) && gx::skip_for_effects(minimal, match.draws[1]));
-    CHECK(gx::skip_for_effects(minimal, match.draws[2]) && !gx::skip_for_effects(minimal, match.draws[3]));
-    match.scene_minor = 0;   // character select: nothing is filtered outside a match
-    CHECK(!gx::skip_for_effects(gx::effects_filter(match, 2), match.draws[1]));
-  }
+  CHECK(!gx::frame_in_match(event_frame));
   gx::RenderOptions aspect_options;
   CHECK(aspect_options.vsync); // New installs start with synchronized presentation.
-  CHECK(aspect_options.te_options == 0x10u); // recognized TE save is enabled by default
-  aspect_options.widescreen = true;
-  CHECK(gx::presented_aspect(aspect_options, 1920, 1080) == 16.0f / 9.0f);
-  aspect_options.native_source = true;
-  CHECK(gx::presented_aspect(aspect_options, 1920, 1080) == 16.0f / 9.0f);
-  aspect_options.true_widescreen = true;
-  CHECK(gx::presented_aspect(aspect_options, 1920, 1080) == 16.0f / 9.0f);
+  CHECK(gx::selected_aspect(aspect_options, 1920, 1080) == gx::kNativeAspect);
+  CHECK(gx::native_widescreen_aspect(aspect_options, 1920, 1080) == 0.0f);
+  aspect_options.aspect = gx::AspectMode::Standard4_3;
+  CHECK(gx::selected_aspect(aspect_options, 1920, 1080) == gx::kStandardAspect);
+  CHECK(gx::native_widescreen_aspect(aspect_options, 1920, 1080) == 0.0f);
+  aspect_options.aspect = gx::AspectMode::Wide16_9;
+  CHECK(gx::native_widescreen_aspect(aspect_options, 1920, 1080) == 16.0f / 9.0f);
+  aspect_options.aspect = gx::AspectMode::Wide16_10;
+  CHECK(gx::native_widescreen_aspect(aspect_options, 1920, 1080) == 16.0f / 10.0f);
+  CHECK(gx::presented_aspect(aspect_options, 0.0f) == gx::kStandardAspect);
+  aspect_options.aspect = gx::AspectMode::Fill;
+  CHECK(gx::native_widescreen_aspect(aspect_options, 2100, 900) == 21.0f / 9.0f);
+  CHECK(gx::native_widescreen_aspect(aspect_options, 3200, 900) == gx::kMaxWideAspect);
+  CHECK(gx::native_widescreen_aspect(aspect_options, 900, 2100) == gx::kStandardAspect);
+  // A queued frame keeps the camera aspect it was drawn with while the window is resized.
+  CHECK(gx::presented_aspect(aspect_options, 16.0f / 10.0f) == 16.0f / 10.0f);
+  aspect_options.aspect = gx::AspectMode::Custom;
+  CHECK(gx::native_widescreen_aspect(aspect_options, 1920, 1080) == 21.0f / 9.0f);
 
   const fs::path path = test_dir() / "melee_unlocked_settings_load_test.ini";
+  {
+    const auto audio_path = test_dir() / "live-audio.ini";
+    std::ofstream(audio_path) << "volume 70\nmusic 80\nvsync 0\n";
+    gx::RenderOptions o;
+    o.settings_path = audio_path.string();
+    int volume = 0;
+    gx::load_pc_settings(o, volume);
+    // Match launch order: --music and --volume override the levels after the file is loaded.
+    volume = 0;
+    slippi::jukebox::set_user_volume(25);
+    gx::settings_store::begin_session(o);
+    host::audio_set_volume(volume);
+    auto poll_audio = gx::settings_store::live_audio_poll(o.settings_path);
+    const auto music_output = [] { return host::audio_music_volume(slippi::jukebox::user_volume()); };
+    poll_audio();
+    CHECK(host::audio_volume() == 0 && music_output() == 25);
+
+    const auto stamp = fs::last_write_time(audio_path);
+    const auto audio_matches = [&](int master, int music, int output) {
+      return host::audio_volume() == master && slippi::jukebox::user_volume() == music &&
+             music_output() == output;
+    };
+    const auto replace_audio = [&](const std::string& settings, bool hold_lock = false) {
+      const auto temp = test_dir() / "live-audio.tmp";
+      std::ofstream(temp) << settings;
+      fs::last_write_time(temp, stamp);
+      auto lock_path = audio_path;
+      lock_path += ".lock";
+#ifdef _WIN32
+      const HANDLE lock = CreateFileW(lock_path.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+                                      FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+      CHECK(lock != INVALID_HANDLE_VALUE);
+      if (lock == INVALID_HANDLE_VALUE) return;
+#else
+      const int lock = open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0666);
+      CHECK(lock >= 0);
+      if (lock < 0) return;
+      const int result = flock(lock, LOCK_EX | LOCK_NB);
+      CHECK(result == 0);
+      if (result != 0) { close(lock); return; }
+#endif
+      std::error_code ec;
+      fs::rename(temp, audio_path, ec);
+      CHECK(!ec && fs::last_write_time(audio_path) == stamp);
+      if (hold_lock) {
+        poll_audio();
+        CHECK(audio_matches(35, 80, 80));
+      }
+#ifdef _WIN32
+      CloseHandle(lock);
+#else
+      close(lock);
+#endif
+    };
+
+    replace_audio("volume\t31  \nmusic 40\nmusic_muted 1\nvsync 1\n");
+    CHECK(gx::settings_store::record_vulkan_probe(o, true));
+    CHECK(read_text(audio_path).find("vulkanfound 1\n") != std::string::npos);
+    poll_audio();
+    CHECK(audio_matches(31, 40, 0));
+    // A separate writer removes the probe result after the game's startup write.
+    replace_audio("volume 35\nmusic 80\nmusic_muted 0\nvsync 1\n");
+    poll_audio();
+    CHECK(audio_matches(35, 80, 80));
+    CHECK(!o.vsync);
+    o.hide_match_hud = true;
+    CHECK(retry_write(o, true));
+    const auto saved = read_text(audio_path);
+    CHECK(saved.find("volume 35\n") != std::string::npos);
+    CHECK(saved.find("music 80\n") != std::string::npos && saved.find("music 25\n") == std::string::npos);
+    CHECK(saved.find("music_muted 0\n") != std::string::npos);
+    CHECK(saved.find("vsync 1\n") != std::string::npos);
+    CHECK(saved.find("hide_match_hud 1\n") != std::string::npos);
+    CHECK(!has_key_line(saved, "vulkanfound"));
+    CHECK(audio_matches(35, 80, 80));
+
+    // Hold the same sidecar lock as a writer through a poll, then let the next poll see the edit.
+    replace_audio("volume 36\nmusic 80\nmusic_muted 1\n", true);
+    poll_audio();
+    CHECK(audio_matches(36, 80, 0));
+    o.hide_match_hud = false;
+    CHECK(retry_write(o));
+    const auto saved_while_muted = read_text(audio_path);
+    CHECK(saved_while_muted.find("volume 36\n") != std::string::npos);
+    CHECK(saved_while_muted.find("music 80\n") != std::string::npos);
+    CHECK(saved_while_muted.find("music_muted 1\n") != std::string::npos);
+
+    replace_audio("volume 55\nvolume 4oops\nmusic 90\nmusic 101\nmusic_muted 0\nmusic_muted garbage\n");
+    poll_audio();
+    CHECK(audio_matches(36, 80, 0));
+    replace_audio("volume 36\nmusic 80\n");
+    poll_audio();
+    CHECK(audio_matches(36, 80, 0));
+    replace_audio("volume 99\nmusic 99\nmusic_muted 0\n" + std::string(1024 * 1024, ' '));
+    poll_audio();
+    CHECK(audio_matches(36, 80, 0));
+    replace_audio("volume 36\nmusic 80\nmusic_muted 0\n");
+    poll_audio();
+    CHECK(audio_matches(36, 80, 80));
+
+    replace_audio("volume 35\nmusic 42\nmusic_muted 1\n");
+    gx::load_pc_settings(o, volume);
+    poll_audio = gx::settings_store::live_audio_poll(o.settings_path);
+    CHECK(music_output() == 0 && slippi::jukebox::user_volume() == 42);
+
+    // The last mute value at startup leaves the running game unmuted. Correcting it must mute.
+    replace_audio("music_muted 1\nmusic_muted garbage\n");
+    gx::load_pc_settings(o, volume);
+    host::audio_set_volume(volume);
+    poll_audio = gx::settings_store::live_audio_poll(o.settings_path);
+    CHECK(music_output() == 42);
+    replace_audio("music_muted 1\n");
+    poll_audio();
+    CHECK(audio_matches(35, 42, 0));
+
+    // An audio edit must not advance the full-file baseline. A save still restores the default
+    // fps line if another writer deletes it after the first save added it.
+    CHECK(retry_write(o, true));
+    const auto with_fps = read_text(audio_path);
+    CHECK(has_key_line(with_fps, "fps"));
+    std::istringstream lines(with_fps);
+    std::string line, without_fps;
+    while (std::getline(lines, line)) {
+      if (line.rfind("fps ", 0) != 0) without_fps += line + '\n';
+    }
+    replace_audio(without_fps);
+    CHECK(!has_key_line(read_text(audio_path), "fps"));
+    CHECK(retry_write(o, true));
+    CHECK(has_key_line(read_text(audio_path), "fps"));
+
+    host::audio_set_music_volume_override(-1);
+    slippi::jukebox::set_user_volume(100);
+    host::audio_set_volume(0);
+    gx::settings_store::panel_values().volume = 70;
+  }
   {
     std::ofstream f(path);
     // The order the game writes: the preset line sits above the controls.
     f << "fps -1\nscale 2\nvsync 0\n"
-         "custompreset 2 1 16 0 -1.000000 1\n"
          "texpackoff HD Textures Pack\n"
          "fodreflections 0\n"
-         "ssao 0.65\n"
          "discord 0\n"
          "backend d3d11\n"
          "audio_mode 1\naudio_buffer_ms 17\n"
+         // Keys of the removed in-game overlay and its looks: unknown now and skipped.
          "overlaystyle 2\nlegacymenu 1\noverlaypalette0 1\noverlaypalette2 3\noverlaypalette4 99\n"
-#ifdef GX_DLSS5
-         "dlss5intensity 10\n"
-         "dlss5detail 7.5\n"
-         "dlss5tone 10\n"
-         "dlss5skin 8\n"
-         "dlss5resolution 73\ndlss5passes 3\ndlss5downsample 2\ndlss5upsample 1\ndlss5reconstruction 1\n"
-         "dlss5tonerestore 0.75\n"
-         "dlss5intensity nan\ndlss5detail inf\ndlss5tone -inf\ndlss5skin nan\ndlss5tonerestore nan\n"
-#endif
+         // Keys of the removed path tracing, Ray Reconstruction and RTX Pack renderers: skipped.
+         "pathtracing 1\nrayreconstruction 1\nrtxlook 40\nrtxshadows 1\nrtxpreset 3\nrtxintegrator 2\n"
+         "rtxbrightness abc\nrtxmodfloors 9\n"
+         // Keys of the removed Lab view, looks, lightweight levels, effects and saved Custom preset:
+         // skipped without shifting the bindings that follow the multi-number custompreset line.
+         "labview 1\nlabskipscene 1\nlook_lab_fighters 1\nlook_lab_stage 1\nlab_colour_p1 FF0000\n"
+         "effects 2\nlightweight 3\nlowspec 1\nlook_fighter 2\ncustompreset 2 1 4 0 144 1\n"
          "key_A 88\n"
          "port0 2\nport1 18\n"
          "portname1 GRAM_Slim\n";
-    f << "mod_te_enabled 0\nmod_tmce_enabled 1\nmod_enabled abcdef0123456789 0\n";
   }
   gx::D3D12Options options;
   options.settings_path = path.string();
@@ -208,20 +773,89 @@ int main() {
   gx::load_pc_settings(options, volume);
   CHECK(!options.vsync); // Preserve an existing explicit VSync-off preference.
 
-  CHECK(options.mod_choices.at("te") == 0 && options.mod_choices.at("tmce") == 1);
-  CHECK(source_port::mods::choices() == options.mod_choices);
   // With no pack loaded the panel's skin lines and the online notice have nothing to show: no pack
   // skins, standard view off. Loading settings does not change that.
-  CHECK(source_port::mods::status().pack_skins.empty() && !source_port::mods::status().retail_view);
-  CHECK(source_port::mods::Status().pack_skins.empty() && !source_port::mods::Status().retail_view);
-  CHECK(!source_port::mods::Status::SkinNote().served && !source_port::mods::Status::SkinNote().identical);
   CHECK(gx::save_pc_settings(options, volume));
   gx::RenderOptions reloaded;
   reloaded.settings_path = path.string();
   gx::load_pc_settings(reloaded, volume);
   CHECK(!reloaded.vsync);
-  CHECK(reloaded.mod_choices == options.mod_choices);
-  CHECK(reloaded.mod_choices.at("abcdef0123456789") == 0);
+  // Omitting a replay key inherits the launch default, while an explicit Off stays saved.
+  CHECK(reloaded.replay_folder.empty() && !reloaded.replay_month_folders.has_value());
+  {
+    gx::RenderOptions replay = options;
+    replay.replay_folder = (test_dir() / fs::u8path("My r\xC3\xA9plays ")).u8string();
+    replay.replay_month_folders = false;
+    CHECK(gx::save_pc_settings(replay, volume));
+    gx::load_pc_settings(reloaded, volume);
+    CHECK(reloaded.replay_folder == replay.replay_folder && reloaded.replay_month_folders == false);
+    for (const char* invalid : {"\nSecond line", "\rSecond line"}) {
+      auto with_break = replay;
+      with_break.replay_folder += invalid;
+      gx::set_replay_folder(reloaded, with_break.replay_folder);
+      CHECK(reloaded.replay_folder.empty() && reloaded.replay_folder_warning);
+      CHECK(gx::save_pc_settings(with_break, volume));
+      CHECK(!has_key_line(read_text(path), "replay_folder"));
+      gx::load_pc_settings(reloaded, volume);
+      CHECK(reloaded.replay_folder.empty());
+    }
+    const auto settings_without_replay_folder = read_text(path);
+    for (const char* network : {R"(\\server\share\Replays)", R"(\\?\UNC\server\share\Replays)", "//server/share/Replays"}) {
+      std::ofstream(path) << settings_without_replay_folder << "\nreplay_folder " << network << '\n';
+      gx::load_pc_settings(reloaded, volume);
+      CHECK(reloaded.replay_folder.empty());
+      CHECK(reloaded.replay_folder_warning && std::string(reloaded.replay_folder_warning).find("Network") != std::string::npos);
+    }
+#ifdef _WIN32
+    const DWORD drives = GetLogicalDrives();
+    CHECK(drives != 0);
+    std::string missing_folder;
+    for (int letter = 'Z'; letter >= 'A'; --letter) {
+      if ((drives & (1u << (letter - 'A'))) == 0) {
+        missing_folder = static_cast<char>(letter) + std::string(R"(:\Melee Replays)");
+        break;
+      }
+    }
+    CHECK(!missing_folder.empty());
+    if (!missing_folder.empty()) {
+      const std::string line = "replay_folder " + missing_folder + '\n';
+      std::ofstream(path) << settings_without_replay_folder << '\n' << line;
+      gx::load_pc_settings(reloaded, volume);
+      CHECK(reloaded.replay_folder == missing_folder);
+      CHECK(reloaded.replay_folder_warning && std::string(reloaded.replay_folder_warning).find("unavailable") != std::string::npos);
+      CHECK(!gx::replay_folder_available(reloaded.replay_folder));
+      CHECK(gx::save_pc_settings(reloaded, volume));
+      CHECK(read_text(path).find('\n' + line) != std::string::npos);
+    }
+
+    wchar_t volume_root[64] = {};
+    if (GetVolumeNameForVolumeMountPointW(test_dir().root_path().c_str(), volume_root, static_cast<DWORD>(std::size(volume_root)))) {
+      const auto volume_folder = (fs::path(volume_root) / "Melee Replays").u8string();
+      std::ofstream(path) << settings_without_replay_folder << "\nreplay_folder " << volume_folder << '\n';
+      gx::load_pc_settings(reloaded, volume);
+      CHECK(reloaded.replay_folder == volume_folder && !reloaded.replay_folder_warning);
+      CHECK(gx::replay_folder_available(reloaded.replay_folder));
+    } else {
+      CHECK(false && "Could not resolve the test drive's volume GUID");
+    }
+    for (const char* malformed : {R"(1:\Replays)", R"(C:Replays)", R"(\\?\Volume{bad}\Replays)"}) {
+      gx::set_replay_folder(reloaded, malformed);
+      CHECK(reloaded.replay_folder.empty() && reloaded.replay_folder_warning);
+    }
+#endif
+    CHECK(gx::save_pc_settings(options, volume));
+    gx::load_pc_settings(reloaded, volume);
+    CHECK(reloaded.replay_folder.empty() && !reloaded.replay_month_folders.has_value());
+  }
+  {
+    // A removed feature's keys are not written back.
+    std::ifstream saved(path);
+    const std::string text((std::istreambuf_iterator<char>(saved)), std::istreambuf_iterator<char>());
+    CHECK(text.find("\npathtracing") == std::string::npos && text.find("\nrayreconstruction") == std::string::npos);
+    CHECK(text.find("\nrtx") == std::string::npos);
+    CHECK(text.find("\nlabview") == std::string::npos && text.find("\nlabskipscene") == std::string::npos);
+    CHECK(text.find("\nlook_lab_") == std::string::npos && text.find("\nlab_colour_") == std::string::npos);
+  }
   // The automatic VSync default must not erase a player's saved choice in either direction.
   for (bool enabled : {true, false}) {
     options.vsync = enabled;
@@ -258,196 +892,111 @@ int main() {
 
   CHECK(options.efb_scale == 2);
   CHECK(!options.fod_reflections);
-  CHECK(options.screen_space_ao == 0.65f);
   CHECK(options.api == gx::RenderApi::D3D11);                       // after both multi-word lines
   CHECK(options.audio_mode == 1 && options.audio_buffer_ms == 17);
   CHECK(options.audio_asio_driver.empty() && options.audio_asio_buffer == 0);   // files without the ASIO keys
-  CHECK(!options.offline_delay && !gx::RenderOptions::live_offline_delay());
-  for (bool enabled : {true, false}) {
-    options.offline_delay = enabled;
-    options.offline_delay_frames = 3;
-    slippi::online::config().delay = 5;
-    CHECK(gx::save_pc_settings(options, volume));
-    gx::load_pc_settings(reloaded, volume);
-    CHECK(reloaded.offline_delay == enabled && gx::RenderOptions::live_offline_delay() == enabled);
-    CHECK(reloaded.offline_delay_frames == 3 && gx::RenderOptions::live_offline_delay_frames() == 3);
-    CHECK(slippi::online::config().delay == 5);
-  }
+  CHECK(slippi::online::config().delay == 2);
   {
-    // Upgrade the old shared slider without changing a player's offline timing. New independent
-    // values take precedence regardless of file order, including with Auto selected online.
+    // The old manual online value wins over the offline values, regardless of order.
     const auto delay_path = path.parent_path() / "delay-migration.ini";
     const std::string cases[] = {
       "offline_delay 1\nonlinedelay 4\n",
       "onlinedelay 4\noffline_delay 1\n",
       "offline_delay_frames 3\nonlinedelay 6\noffline_delay 1\nonlinedelayauto 1\n",
       "onlinedelay 6\noffline_delay 1\nonlinedelayauto 1\noffline_delay_frames 3\n",
-      "offline_delay 0\nonlinedelay 4\n",
       "offline_delay 1\noffline_delay_frames 99\n",
-      "offline_delay 1\noffline_delay_frames -1\n"
+      "offline_delay_frames 7\nonlinedelayauto 0\nonlinedelay 1\n",
+      "onlinedelay 0\nonlinedelayauto 0\n",
+      "onlinedelay 99999999999999999999\n"
     };
-    const int expected[] = {4, 4, 3, 3, 4, 9, 1};
-    for (int i = 0; i < 7; ++i) {
+    const int expected[] = {4, 4, 2, 2, 2, 1, 2, 2};
+    for (size_t i = 0; i < std::size(cases); ++i) {
       { std::ofstream f(delay_path); f << cases[i]; }
       gx::RenderOptions migrated;
       migrated.settings_path = delay_path.string();
       gx::load_pc_settings(migrated, volume);
-      CHECK(migrated.offline_delay == (i != 4));
-      CHECK(migrated.offline_delay_frames == expected[i]);
-      CHECK(gx::RenderOptions::live_offline_delay_frames() == expected[i]);
+      CHECK(slippi::online::config().delay == expected[i]);
       CHECK(gx::save_pc_settings(migrated, volume));
       slippi::online::config().delay = 8;
       gx::load_pc_settings(migrated, volume);
-      CHECK(migrated.offline_delay_frames == expected[i]);
+      CHECK(slippi::online::config().delay == expected[i]);
     }
     fs::remove(delay_path);
     gx::load_pc_settings(reloaded, volume);
   }
-  CHECK(options.overlay_style == 2);
-  CHECK(options.legacy_menu_enabled);
-  CHECK(options.legacy_menu_style == 7); // existing preferences default to original layout
-  CHECK(options.overlay_palettes[0] == 1 && options.overlay_palettes[2] == 3);
-  CHECK(options.overlay_palettes[4] == 3);                           // invalid saved values clamp
-#ifdef GX_DLSS5
-  CHECK(options.dlss5_tuning.intensity == 10.0f);
-  CHECK(options.dlss5_tuning.detail == 7.5f);
-  CHECK(options.dlss5_tuning.tone == 10.0f);
-  CHECK(options.dlss5_tuning.skin == 8.0f);                         // non-finite later lines ignored
-  CHECK(options.dlss5_tuning.resolution_scale == 73 && options.dlss5_tuning.passes == 3);
-  CHECK(options.dlss5_tuning.downsample_filter == 2 && options.dlss5_tuning.upsample_filter == 1);
-  CHECK(options.dlss5_tuning.reconstruction == 1);
-  CHECK(options.dlss5_tuning.tone_restore == 0.75f);
-  CHECK(gx::dlss5::Tuning{}.tone_restore == 0.0f);                  // off unless asked for
-  {
-    // "Remove haze" is saved with the rest but is not part of the feature comparison: changing it
-    // must not rebuild the model.
-    gx::dlss5::Tuning a, b;
-    b.tone_restore = 1.0f;
-    CHECK(!(a != b));
-    gx::RenderOptions again;
-    again.settings_path = path.string();
-    gx::load_pc_settings(again, volume);                            // the file saved above
-    CHECK(again.dlss5_tuning.tone_restore == 0.75f);
-  }
-  {
-    // Profiles: every field round-trips, old profiles get the default processing, bounds and bad
-    // records are handled without touching the caller's tuning.
-    const auto folder = test_dir() / ("melee_dlss5_profiles_" +
-      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    gx::dlss5::profile_set_folder((folder / "settings.ini").string());
-    CHECK(gx::dlss5::profile_save("roundtrip", options.dlss5_tuning));
-    gx::dlss5::Tuning loaded;
-    CHECK(gx::dlss5::profile_load("roundtrip", loaded));
-    CHECK(!(loaded != options.dlss5_tuning));
-    CHECK(loaded.tone_restore == 0.75f);
-    { std::ofstream f(folder / "Dlss5Profiles" / "legacy.txt"); f << "# Melee Unlocked DLSS 5 profile\nintensity 0.75\nstyle 2\n"; }
-    CHECK(gx::dlss5::profile_load("legacy", loaded));
-    CHECK(loaded.intensity == 0.75f && loaded.style == 2 && loaded.passes == 1 && loaded.resolution_scale == 100);
-    CHECK(loaded.tone_restore == 0.0f);
-    { std::ofstream f(folder / "Dlss5Profiles" / "bounds.txt"); f << "resolution -20\npasses 999\ndownsample -1\nupsample 99\nreconstruction 99\ntonerestore 7\n"; }
-    CHECK(gx::dlss5::profile_load("bounds", loaded));
-    CHECK(loaded.resolution_scale == 25 && loaded.passes == 4 && loaded.downsample_filter == 0 &&
-          loaded.upsample_filter == 2 && loaded.reconstruction == 1 && loaded.tone_restore == 1.0f);
-    { std::ofstream f(folder / "Dlss5Profiles" / "invalid.txt"); f << "intensity nan\n"; }
-    const auto before_invalid = loaded;
-    CHECK(!gx::dlss5::profile_load("invalid", loaded));
-    CHECK(!(before_invalid != loaded));
-    { std::ofstream f(folder / "Dlss5Profiles" / "comments.txt");
-      f << "# Custom look\npasses 3 # repeat evaluations\n# short\nresolution 67\nfuture_key anything goes here\nupsample 1\n"; }
-    CHECK(gx::dlss5::profile_load("comments", loaded));
-    CHECK(loaded.passes == 3 && loaded.resolution_scale == 67 && loaded.upsample_filter == 1);
-    for (const char* bad : {"passes\nresolution 50\n", "passes 3junk\n", "automask maybe\n", "detail 1.5 other\n"}) {
-      { std::ofstream f(folder / "Dlss5Profiles" / "malformed.txt"); f << bad; }
-      const auto before = loaded;
-      CHECK(!gx::dlss5::profile_load("malformed", loaded));
-      CHECK(!(loaded != before));
-    }
-    loaded.detail = 1.23456776f;
-    CHECK(gx::dlss5::profile_save("precision", loaded));
-    const auto precise = loaded;
-    CHECK(gx::dlss5::profile_load("precision", loaded));
-    CHECK(!(precise != loaded));
-    for (const char* name : {"roundtrip", "legacy", "bounds", "invalid", "comments", "malformed", "precision"})
-      CHECK(gx::dlss5::profile_delete(name));
-    std::error_code ec;
-    fs::remove(folder / "Dlss5Profiles", ec); fs::remove(folder, ec);
-  }
-#endif
   CHECK(host::g_key_bindings.vk[(int)host::BindAction::A] == 88);
   CHECK(host::g_port_sources[0].kind == host::DeviceKind::XInputPad && host::g_port_sources[0].index == 0);
   CHECK(host::g_port_sources[1].kind == host::DeviceKind::HidPad && host::g_port_sources[1].index == 0);
   CHECK(host::g_port_device_names[1] == "GRAM_Slim");
-  const auto off = gx::texpack::disabled_packs();
+  const auto off = gx::texture_replacements::disabled_sources();
   CHECK(std::find(off.begin(), off.end(), "HD Textures Pack") != off.end());
 
-  for (int saved : {6, 7, -1, 99}) {
-    { std::ofstream f(path); f << "legacymenustyle " << saved << "\n"; }
-    gx::load_pc_settings(options, volume);
-    CHECK(options.legacy_menu_style == (saved == 6 ? 6 : 7));
-    CHECK(options.overlay_style == 2); // legacy choice never replaces modern selection
+  // A file from before the in-game overlay was removed: its keys load silently, the settings around
+  // them still read, and a save no longer writes them.
+  {
+    static const char* const removed[] = {"autoopenoverlay", "settingsreminder", "skin_online_notice", "legacymenu",
+                                          "legacymenustyle", "menusounds", "menucustom", "menucolor", "overlaystyle",
+                                          "settingstransparency", "overlaypalette0", "overlaypalette6"};
+    { std::ofstream f(path);
+      f << "showfps 1\nautoopenoverlay 1\nsettingsreminder 1\nskin_online_notice 0\nlegacymenu 1\n"
+           "legacymenustyle 6\nmenusounds 1\nmenucustom 1\nmenucolor 0.1 0.2 0.3\noverlaystyle 5\n"
+           "settingstransparency 40\noverlaypalette0 2\noverlaypalette6 1\nshowping 0\n"; }
+    gx::RenderOptions old;
+    old.settings_path = path.string();
+    gx::load_pc_settings(old, volume);
+    CHECK(old.show_fps && !old.show_ping);
+    CHECK(gx::save_pc_settings(old, volume));
+    const std::string written = read_text(path);
+    for (const char* key : removed) CHECK(!has_key_line(written, key));
+    CHECK(has_key_line(written, "showfps") && has_key_line(written, "showping"));
   }
 
-  { std::ofstream f(path); f << "te_options 0\nte_options2 0\n"; }
+  // A legacy Ping choice is held once a second. Either key order preserves Live and Off.
+  {
+    gx::RenderOptions ping;
+    ping.settings_path = path.string();
+    { std::ofstream f(path); f << "liveping 1\nshowping 1\n"; }
+    gx::load_pc_settings(ping, volume);
+    CHECK(ping.show_ping && ping.live_ping);
+    CHECK(gx::save_pc_settings(ping, volume));
+    ping = gx::RenderOptions{};
+    ping.settings_path = path.string();
+    gx::load_pc_settings(ping, volume);
+    CHECK(ping.show_ping && ping.live_ping);
+    { std::ofstream f(path); f << "showping 1\n"; }
+    gx::load_pc_settings(ping, volume);
+    CHECK(ping.show_ping && !ping.live_ping);
+    { std::ofstream f(path); f << "showping 0\nliveping 1\n"; }
+    gx::load_pc_settings(ping, volume);
+    CHECK(!ping.show_ping && ping.live_ping);
+  }
+
+  // Legacy emblem settings and the new Hidden mode share the same damage-percent row.
+  {
+    gx::RenderOptions damage;
+    damage.settings_path = path.string();
+    gx::set_hud_scales(120, 85, false);
+    const uint32_t scales = 120u | (85u << 8);
+    { std::ofstream f(path); f << "hide_hud_emblems 1\n"; }
+    gx::load_pc_settings(damage, volume);
+    CHECK(damage.hide_hud_emblems && !damage.hide_percents && gx::hud_scales_packed() == scales);
+    { std::ofstream f(path); f << "hide_percents 1\nhide_hud_emblems 1\n"; }
+    gx::load_pc_settings(damage, volume);
+    CHECK(!damage.hide_hud_emblems && damage.hide_percents && gx::hud_scales_packed() == (scales | (1u << 16)));
+    CHECK(gx::save_pc_settings(damage, volume));
+    gx::load_pc_settings(damage, volume);
+    CHECK(!damage.hide_hud_emblems && damage.hide_percents);
+    { std::ofstream f(path); f << "volume 50\n"; }
+    gx::load_pc_settings(damage, volume);
+    CHECK(!damage.hide_hud_emblems && !damage.hide_percents && gx::hud_scales_packed() == scales);
+    gx::set_hud_scales(100, 100, false);
+  }
+
+  { std::ofstream f(path); f << "cpu_20xx 0\n"; }
   gx::load_pc_settings(options, volume);
-  CHECK(options.te_options == 0 && gx::RenderOptions::live_te_options() == 0);
 
   std::error_code ec;
   fs::remove(path, ec);
-  // Low spec: on keeps the player's settings, off puts exactly those back.
-  {
-    gx::RenderOptions o;
-    o.api = gx::RenderApi::D3D12; o.fps_cap = 144; o.efb_scale = 3; o.ssaa = 2; o.anisotropy = 8;
-    o.effects_level = 1; o.dlss_mode = 4; o.subframe = gx::SubFrameMode::Authored;
-    const gx::RenderOptions before = o;
-    gx::apply_low_spec(o, true);
-    CHECK(o.low_spec && o.api == gx::RenderApi::D3D11 && o.fps_cap == 60 && o.efb_scale == 1 && o.ssaa == 1 &&
-          o.anisotropy == 1 && o.dlss_mode == 0 && o.subframe == gx::SubFrameMode::Off);
-    gx::restore_low_spec(o);
-    CHECK(!o.low_spec && o.api == before.api && o.fps_cap == before.fps_cap && o.efb_scale == before.efb_scale &&
-          o.ssaa == before.ssaa && o.anisotropy == before.anisotropy && o.effects_level == before.effects_level &&
-          o.dlss_mode == before.dlss_mode && o.subframe == before.subframe);
-  }
-  // ... and across a restart: the kept values come back from the settings file.
-  {
-    const fs::path low_path = test_dir() / "melee_unlocked_settings_lowspec_test.ini";
-    {
-      std::ofstream f(low_path);
-      f << "lowspec 1\nbackend d3d11\nfps 60\nscale 1\nssaa 1\nanisotropy 1\n"
-        << "lowspec_prev_backend d3d12\nlowspec_prev_fps 240\nlowspec_prev_scale 4\nlowspec_prev_ssaa 2\n"
-        << "lowspec_prev_anisotropy 16\nlowspec_prev_effects 2\nlowspec_prev_dlss 3\nlowspec_prev_subframe 2\n";
-    }
-    gx::RenderOptions o;
-    o.settings_path = low_path.string();
-    int volume = 100;
-    gx::load_pc_settings(o, volume);
-    CHECK(o.low_spec);
-    gx::restore_low_spec(o);
-    CHECK(o.api == gx::RenderApi::D3D12 && o.fps_cap == 240 && o.efb_scale == 4 && o.ssaa == 2 &&
-          o.anisotropy == 16 && o.effects_level == 2 && o.dlss_mode == 3 &&
-          o.subframe == gx::SubFrameMode::AuthoredInterpolate);
-    std::error_code ec;
-    fs::remove(low_path, ec);
-  }
-  // ... and for a Vulkan player with an FSR mode: saved and loaded, Low spec off gives Vulkan and the
-  // same FSR mode back (the file could only say d3d11 or d3d12, and modes above 10 were dropped).
-  {
-    const fs::path low_path = test_dir() / "melee_unlocked_settings_lowspec_vk_test.ini";
-    gx::RenderOptions o;
-    o.settings_path = low_path.string();
-    o.api = gx::RenderApi::Vulkan; o.dlss_mode = 12;
-    gx::apply_low_spec(o, false);
-    int vol = 100;
-    CHECK(gx::save_pc_settings(o, vol));
-    gx::RenderOptions next;
-    next.settings_path = low_path.string();
-    gx::load_pc_settings(next, vol);
-    CHECK(next.low_spec);
-    gx::restore_low_spec(next);
-    CHECK(next.api == gx::RenderApi::Vulkan && next.dlss_mode == 12);
-    std::error_code ec;
-    fs::remove(low_path, ec);
-  }
-
   // The Lossless adapter lag test arms one launch. 0.9.62's switch stayed on, so every launch after
   // it booted to an FFA character select that rumbled and turned the picture black and white on X/A.
   {
@@ -481,53 +1030,53 @@ int main() {
   // Settings audit (0.8.5): Video and Overlays were regrouped (one Display choice, one Widescreen
   // choice, an Advanced group on each) and 20XX TE's screen rumble and input display were linked with
   // ours, all with the settings file's keys unchanged. A file in 0.8.1's format loads the same values,
-  // saving writes every key it had, and the two new keys (the Advanced groups) default to closed.
+  // saving writes every key it had (but those of removed features: pathtracing, rayreconstruction,
+  // labview, labskipscene),
+  // and the two new keys (the Advanced groups) default to closed.
   {
     const fs::path old_path = test_dir() / "melee_unlocked_settings_081_test.ini";
     {
       std::ofstream f(old_path);
       f << "fps 144\nscale 3\nfullscreen 1\nexclusivefullscreen 0\nvsync 0\nwidescreen 0\n"
-           "fodreflections 0\ntruewidescreen 1\naspect 4\nwindow 1440x1080\nvolume 80\n"
-           "performance 1\nshowfps 1\nshowvram 0\nshowping 1\nreflex 1\nreflexstats 1\nreflexflash 1\n"
+           "fodreflections 0\ntruewidescreen 1\ntruewsaspect 1\naspect 4\nwindow 1440x1080\nvolume 80\n"
+           "performance 1\nshowfps 1\nshowvram 0\nshowping 1\n"
            "pathtracing 1\nrayreconstruction 1\ninputoverlay 1\ninputoverlayports 3\nlabview 1\nlabskipscene 0\n"
-           "dumptextures 1\nnoscreenshake 1\nte_options 30\nte_options2 2100\noverlaystyle 3\n";
+           "noscreenshake 1\noverlaystyle 3\n";
     }
     gx::RenderOptions o;
     o.settings_path = old_path.string();
     int vol = 0;
     gx::load_pc_settings(o, vol);
     CHECK(o.fps_cap == 144 && o.efb_scale == 3 && o.fullscreen && !o.exclusive_fullscreen && !o.vsync);
-    CHECK(!o.widescreen && o.true_widescreen && o.aspect == gx::AspectMode::Stretch && !o.fod_reflections);
+    CHECK(o.aspect == gx::AspectMode::Wide16_10 && !o.fod_reflections);
     CHECK(o.window_pinned && o.window_w == 1440 && o.window_h == 1080 && vol == 80);
-    CHECK(o.performance_overlay && o.show_fps && o.show_ping && o.reflex_mode == 1 && o.reflex_stats && o.reflex_flash);
-    CHECK(o.path_tracing == gx::RenderOptions::kPathTracingAvailable &&
-          o.ray_reconstruction == gx::RenderOptions::kPathTracingAvailable);   // loaded as before
-    CHECK(o.input_overlay && o.input_overlay_ports == 3 && o.lab_view && !o.lab_skip_scene && o.dump_textures);
-    CHECK(gecko::option_no_screen_shake && o.te_options == 0x30u && o.te_options2 == 0x2100u && o.overlay_style == 3);
+    CHECK(o.performance_overlay && o.show_fps && o.show_ping);
+    CHECK(o.input_overlay && o.input_overlay_ports == 3);
+    CHECK(gecko::option_no_screen_shake);
     CHECK(gx::save_pc_settings(o, vol));
     const std::string written = read_text(old_path);
-    for (const char* key : {"fps", "scale", "fullscreen", "exclusivefullscreen", "vsync", "widescreen", "fodreflections",
-                            "truewidescreen", "aspect", "window", "volume", "performance", "showfps", "showvram",
-                            "showping", "reflex", "reflexstats", "reflexflash", "pathtracing", "rayreconstruction",
-                            "inputoverlay", "inputoverlayports", "labview", "labskipscene", "dumptextures",
-                            "noscreenshake", "te_options", "te_options2", "overlaystyle"})
+    for (const char* key : {"fps", "scale", "fullscreen", "exclusivefullscreen", "vsync", "fodreflections",
+                            "aspect_ratio", "window", "volume", "performance", "showfps", "showvram",
+                            "showping",
+                            "inputoverlay", "inputoverlayports",
+                            "noscreenshake"})
       CHECK(has_key_line(written, key));
+    CHECK(!has_key_line(written, "overlaystyle"));   // the removed overlay's look: not written again
+    for (const char* key : {"widescreen", "truewidescreen", "truewsaspect", "aspect"})
+      CHECK(!has_key_line(written, key));
     CHECK(written.find("\nadvancedvideo 0\n") != std::string::npos);
     CHECK(written.find("\nadvancedoverlays 0\n") != std::string::npos);
     gx::RenderOptions again;
     again.settings_path = old_path.string();
     gx::load_pc_settings(again, vol);
     CHECK(again.fullscreen == o.fullscreen && again.exclusive_fullscreen == o.exclusive_fullscreen &&
-          again.widescreen == o.widescreen && again.true_widescreen == o.true_widescreen && again.aspect == o.aspect);
-    CHECK(again.reflex_flash == o.reflex_flash && again.reflex_stats == o.reflex_stats &&
-          again.dump_textures == o.dump_textures && again.lab_skip_scene == o.lab_skip_scene &&
-          again.input_overlay == o.input_overlay && again.fod_reflections == o.fod_reflections &&
-          again.te_options == o.te_options && again.te_options2 == o.te_options2);
+          again.aspect == o.aspect);
+    CHECK(again.input_overlay == o.input_overlay && again.fod_reflections == o.fod_reflections &&
+          again.hide_percents == o.hide_percents);
     std::error_code ec;
     fs::remove(old_path, ec);
   }
-  // One Display choice and one Widescreen choice: a file with both of a pair on (possible only by
-  // hand) loads as one of them, exclusive fullscreen and True 16:9.
+  // A file with both legacy choices on still loads as exclusive fullscreen and native 16:9.
   {
     const fs::path pair_path = test_dir() / "melee_unlocked_settings_pairs_test.ini";
     { std::ofstream f(pair_path); f << "fullscreen 1\nexclusivefullscreen 1\nwidescreen 1\ntruewidescreen 1\n"; }
@@ -536,8 +1085,8 @@ int main() {
     int vol = 0;
     gx::load_pc_settings(o, vol);
     CHECK(o.exclusive_fullscreen && !o.fullscreen);
-    CHECK(!o.widescreen && o.true_widescreen && o.true_aspect == gx::TrueAspect::Wide16_9);
-    CHECK(gx::presented_aspect(o, 1920, 1080) == 16.0f / 9.0f);
+    CHECK(o.aspect == gx::AspectMode::Wide16_9);
+    CHECK(gx::selected_aspect(o, 1920, 1080) == 16.0f / 9.0f);
     std::error_code ec;
     fs::remove(pair_path, ec);
   }
@@ -574,19 +1123,20 @@ int main() {
     std::error_code ec;
     fs::remove(display_path, ec);
   }
-  // Widescreen is True widescreen only (0.9.63): a saved Slippi code choice loads as True 16:9 and
-  // is saved that way, so a player who had it keeps a wide picture.
+  // A saved Slippi switch migrates to the native 16:9 choice.
   {
     const fs::path ws_path = test_dir() / "melee_unlocked_settings_slippi_ws_test.ini";
-    { std::ofstream f(ws_path); f << "widescreen 1\ntruewidescreen 0\ntruewsaspect 1\n"; }
+    { std::ofstream f(ws_path); f << "widescreen 1\ntruewidescreen 0\ntruewsaspect 1\ntruewsfit 1\n"; }
     gx::RenderOptions o;
     o.settings_path = ws_path.string();
     int vol = 0;
     gx::load_pc_settings(o, vol);
-    CHECK(!o.widescreen && o.true_widescreen && o.true_aspect == gx::TrueAspect::Wide16_9);
+    CHECK(o.aspect == gx::AspectMode::Wide16_9);
     CHECK(gx::save_pc_settings(o, vol));
     const std::string saved = read_text(ws_path);
-    CHECK(saved.find("\nwidescreen 0\n") != std::string::npos && saved.find("\ntruewidescreen 1\n") != std::string::npos);
+    CHECK(saved.find("\naspect_ratio 2\n") != std::string::npos);
+    for (const char* key : {"widescreen", "truewidescreen", "truewsaspect", "truewsfit"})
+      CHECK(!has_key_line(saved, key));
     std::error_code ec;
     fs::remove(ws_path, ec);
   }
@@ -620,12 +1170,12 @@ int main() {
     int volume = 0;
     for (int i = 0; i < 4; ++i) {
       gx::load_pc_settings(o, volume);
-      CHECK(gx::texpack::disabled_packs() == std::vector<std::string>{"HD Textures"});
+      CHECK(gx::texture_replacements::disabled_sources() == std::vector<std::string>{"HD Textures"});
       CHECK(gx::save_pc_settings(o, volume));
     }
     { std::ofstream out(path); out << "volume 0\n"; }
     gx::load_pc_settings(o, volume);
-    CHECK(gx::texpack::disabled_packs().empty());
+    CHECK(gx::texture_replacements::disabled_sources().empty());
     std::error_code ec;
     fs::remove(path, ec);
   }
@@ -725,6 +1275,37 @@ int main() {
     std::error_code ec;
     fs::remove(level_path, ec);
   }
+  // HID axis choices and stick inversion survive a settings round trip.
+  {
+    const fs::path invert_path = test_dir() / "melee_unlocked_settings_hid_invert_test.ini";
+    { std::ofstream f(invert_path); f << "hid2_axes -1 -1 3 -1 2 5\nhid2_invert 5\n"; }
+    gx::RenderOptions o;
+    o.settings_path = invert_path.string();
+    int vol = 0;
+    gx::load_pc_settings(o, vol);
+    auto roles = host::kHidAutomaticAxes;
+    roles[host::HID_ROLE_CSTICK_X] = 3;
+    roles[host::HID_ROLE_TRIGGER_L] = 2;
+    roles[host::HID_ROLE_TRIGGER_R] = 5;
+    CHECK(host::hidpad_axis_roles(2) == roles);
+    CHECK(host::g_hid_stick_invert[2].load() == 5);
+    CHECK(gx::save_pc_settings(o, vol));
+    const std::string saved = read_text(invert_path);
+    CHECK(saved.find("\nhid2_invert 5\n") != std::string::npos);
+    CHECK(saved.find("\nhid2_axes -1 -1 3 -1 2 5\n") != std::string::npos);
+    host::hidpad_set_axis_roles(2, host::kHidAutomaticAxes);
+    host::g_hid_stick_invert[2].store(0);
+    gx::RenderOptions again;
+    again.settings_path = invert_path.string();
+    gx::load_pc_settings(again, vol);
+    CHECK(host::hidpad_axis_roles(2) == roles && host::hidpad_axis_roles(0) == host::kHidAutomaticAxes);
+    CHECK(host::g_hid_stick_invert[2].load() == 5 && host::g_hid_stick_invert[0].load() == 0);
+    { std::ofstream f(invert_path); f << "volume 50\n"; }
+    gx::load_pc_settings(again, vol);
+    CHECK(host::hidpad_axis_roles(2) == host::kHidAutomaticAxes && host::g_hid_stick_invert[2].load() == 0);
+    std::error_code ec;
+    fs::remove(invert_path, ec);
+  }
   // Audio mode 3 (ASIO) with its driver name (spaces) and buffer round-trips; out-of-range modes clamp.
   {
     const fs::path asio_path = test_dir() / "melee_unlocked_settings_asio_test.ini";
@@ -792,47 +1373,6 @@ int main() {
     fs::remove(path, ec);
   }
 
-  // Old flash keys keep their behavior; the explicit chooser is independent of file key order.
-  {
-    const fs::path flash_path = test_dir() / "melee_unlocked_lcancel_flash_test.ini";
-    int vol = 0;
-    for (int mode = 0; mode < 7; ++mode) for (int color = 0; color < 3; ++color) {
-      for (int order = 0; order < 2; ++order) {
-        const std::string legacy = "te_options2 40200\nlcancelindicator 1\n";
-        const std::string explicit_choice = "lcancel_flash_mode " + std::to_string(mode) +
-                                           "\nlcancel_success_flash " + std::to_string(color) + "\n";
-        { std::ofstream f(flash_path); f << (order ? legacy + explicit_choice : explicit_choice + legacy); }
-        gx::RenderOptions o;
-        o.settings_path = flash_path.string();
-        gx::load_pc_settings(o, vol);
-        CHECK(mu_lcancel_flash_mode(o.te_options2, lcancel::flash_mode()) == mode);
-        CHECK(mu_lcancel_success_color(o.te_options2) == color);
-        CHECK((o.te_options2 & 0x40000u) != 0);   // the stored lock is not discarded at load
-        CHECK(lcancel::indicator_enabled() == !!mu_lcancel_renderer_mode(mode));
-        CHECK(gx::save_pc_settings(o, vol));
-        gx::RenderOptions again;
-        again.settings_path = flash_path.string();
-        gx::load_pc_settings(again, vol);
-        CHECK(again.te_options2 == o.te_options2);
-        CHECK(mu_lcancel_flash_mode(again.te_options2, lcancel::flash_mode()) == mode);
-      }
-    }
-    { std::ofstream f(flash_path); f << "te_options2 200\nlcancelindicator 1\n"; }
-    gx::RenderOptions legacy_te;
-    legacy_te.settings_path = flash_path.string();
-    gx::load_pc_settings(legacy_te, vol);
-    CHECK(legacy_te.te_options2 == 0x200u && !lcancel::indicator_enabled());
-    CHECK(mu_lcancel_flash_mode(legacy_te.te_options2, 0) == MU_LCFLASH_TE_BOTH);
-    CHECK(mu_lcancel_success_color(legacy_te.te_options2) == MU_LCFLASH_SUCCESS_WHITE);
-    { std::ofstream f(flash_path); f << "lcancelindicator 1\n"; }
-    gx::RenderOptions legacy_mu;
-    legacy_mu.settings_path = flash_path.string();
-    gx::load_pc_settings(legacy_mu, vol);
-    CHECK(lcancel::indicator_enabled() && legacy_mu.te_options2 == 0);
-    std::error_code ec;
-    fs::remove(flash_path, ec);
-  }
-
   // "20XX CPUs" (Game tab) round-trips as cpu_20xx on both the option and the host's atomic, a file
   // without the key reads as off, and a file from when it was 20XX TE's word 2 bit 0x800000 turns the
   // option on once: the bit itself is cleared, not saved again, and the other TE bits stay.
@@ -843,35 +1383,29 @@ int main() {
     o.settings_path = cpu_path.string();
     { std::ofstream f(cpu_path); f << "cpu_20xx 1\n"; }
     gx::load_pc_settings(o, vol);
-    CHECK(o.cpu_20xx && gx::RenderOptions::live_cpu_20xx() && host::g_cpu_20xx.load());
+    CHECK(o.cpu_20xx && gx::RenderOptions::live_cpu_20xx());
     CHECK(gx::save_pc_settings(o, vol));
     CHECK(read_text(cpu_path).find("\ncpu_20xx 1\n") != std::string::npos);
     gx::RenderOptions again;
     again.settings_path = cpu_path.string();
     gx::load_pc_settings(again, vol);
-    CHECK(again.cpu_20xx && again.te_options2 == 0);
+    CHECK(again.cpu_20xx);
     { std::ofstream f(cpu_path); f << "volume 50\n"; }
     gx::load_pc_settings(o, vol);
-    CHECK(!o.cpu_20xx && !gx::RenderOptions::live_cpu_20xx() && !host::g_cpu_20xx.load());
-    { std::ofstream f(cpu_path); f << "te_options2 800100\n"; }
+    CHECK(!o.cpu_20xx && !gx::RenderOptions::live_cpu_20xx());
+    { std::ofstream f(cpu_path); f << "cpu_20xx 1\n"; }
     gx::load_pc_settings(o, vol);
-    CHECK(o.cpu_20xx && host::g_cpu_20xx.load());
-    CHECK(o.te_options2 == 0x100u && gx::RenderOptions::live_te_options2() == 0x100u);
+    CHECK(o.cpu_20xx && gx::RenderOptions::live_cpu_20xx());
     CHECK(gx::save_pc_settings(o, vol));
     const std::string written = read_text(cpu_path);
-    CHECK(written.find("\nte_options2 100\n") != std::string::npos && written.find("800100") == std::string::npos);
     CHECK(written.find("\ncpu_20xx 1\n") != std::string::npos);
     gx::RenderOptions migrated;
     migrated.settings_path = cpu_path.string();
     gx::load_pc_settings(migrated, vol);
-    CHECK(migrated.cpu_20xx && migrated.te_options2 == 0x100u);
-    // An explicit "cpu_20xx 0" beside a stale bit: the migration still turns it on, once, and the next
-    // save settles it (the file then has no bit left to migrate).
-    { std::ofstream f(cpu_path); f << "cpu_20xx 0\nte_options2 800000\n"; }
+    CHECK(migrated.cpu_20xx);
+    { std::ofstream f(cpu_path); f << "cpu_20xx 0\n"; }
     gx::load_pc_settings(o, vol);
-    CHECK(o.cpu_20xx && o.te_options2 == 0);
-    CHECK(gx::save_pc_settings(o, vol));
-    CHECK(read_text(cpu_path).find("te_options2 8") == std::string::npos);
+    CHECK(!o.cpu_20xx && !gx::RenderOptions::live_cpu_20xx());
     std::error_code ec;
     fs::remove(cpu_path, ec);
   }
@@ -891,31 +1425,160 @@ int main() {
   }
 
   // Restrictions are not settings. Saving volume/video in a vanilla listing must keep
-  // the profile, training choices and input assist for the next normal launch.
+  // the training choices and input assist for the next normal launch.
   {
     const auto vanilla_path = test_dir() / "mu_settings_vanilla_listing_test.ini";
     {
       std::ofstream f(vanilla_path);
-      f << "mod_profile My ACE Profile\nmod_tmce_enabled 1\nmod_te_enabled 1\n"
-           "te_options 30\nte_options2 100\ncpu_20xx 1\ncpu_tech 5\nautolcancel 1\n";
+      f << "cpu_20xx 1\ncpu_tech 5\nautolcancel 1\n";
     }
     gx::RenderOptions o; o.settings_path = vanilla_path.string(); int vol = 70;
     host::gameplay::vanilla_only_session = true;
     gx::load_pc_settings(o, vol);
     CHECK(!gx::RenderOptions::mod_features_available());
-    CHECK(o.mod_profile == "My ACE Profile" && o.mod_choices.at("tmce") == 1);
     CHECK(o.cpu_20xx && o.cpu_tech == 5 && lcancel::automatic_enabled());
     CHECK(gx::save_pc_settings(o, 35));
     gx::load_pc_settings(o, vol);
     CHECK(host::gameplay::vanilla_only() && !gx::RenderOptions::mod_features_available());
-    CHECK(o.mod_profile == "My ACE Profile" && o.mod_choices.at("te") == 1);
     host::gameplay::vanilla_only_session = false;
     gx::load_pc_settings(o, vol);
     CHECK(gx::RenderOptions::mod_features_available() && vol == 35);
-    CHECK(o.mod_profile == "My ACE Profile" && o.mod_choices.at("tmce") == 1);
-    CHECK(o.cpu_20xx && o.cpu_tech == 5 && o.te_options == 0x30u && o.te_options2 == 0x100u);
+    CHECK(o.cpu_20xx && o.cpu_tech == 5);
     CHECK(lcancel::automatic_enabled());
     fs::remove(vanilla_path);
+  }
+  {
+    // A file saved while the retired named-player AI played: the Practice CPU on with a pro preset
+    // (0x80 | pro), a slot holding the replay takeover's 0xFF, and the "Stronger Pro AI" key. It loads
+    // as the default preset (still on, the Training tools kept), and the next save drops the old key.
+    const auto pro_path = test_dir() / "pro-preset.ini";
+    MuPcConfig pro;
+    mu_pc_defaults(&pro);
+    pro.enabled = 1;
+    pro.preset = 0x82;
+    pro.aggression = 3;
+    pro.tools = MU_PC_TOOL_DPAD;
+    MuPcConfig takeover = pro;
+    takeover.preset = 0xFF;
+    {
+      std::ofstream f(pro_path);
+      f << "practicecpu " << practice_cpu::to_text(pro) << "\npracticecpuslot1 " << practice_cpu::to_text(takeover)
+        << "\nproaistronger 1\n";
+    }
+    gx::RenderOptions o; o.settings_path = pro_path.string(); int vol = 70;
+    gx::load_pc_settings(o, vol);
+    MuPcConfig balanced;
+    mu_pc_preset(0, &balanced);
+    const MuPcConfig now = practice_cpu::config();
+    CHECK(now.preset == 1 && now.enabled == 1 && now.tools == MU_PC_TOOL_DPAD);
+    CHECK(now.aggression == balanced.aggression);
+    MuPcConfig slot{};
+    CHECK(practice_cpu::slot(0, slot) && slot.preset == 1 && slot.enabled == 1);
+    CHECK(gx::save_pc_settings(o, vol));
+    const std::string saved = read_text(pro_path);
+    CHECK(!has_key_line(saved, "proaistronger"));
+    CHECK(saved.find("practicecpu " + practice_cpu::to_text(now)) != std::string::npos);
+    fs::remove(pro_path);
+  }
+  {
+    using Json = nlohmann::ordered_json;
+    using gx::settings_interface::edit_window;
+    using gx::settings_interface::window_description;
+    const auto path = test_dir() / "window-round-trip.ini";
+    std::ofstream(path) << "future_preference keep this value\n";
+    gx::RenderOptions options;
+    options.settings_path = path.string();
+    int volume = 70;
+    gx::load_pc_settings(options, volume);
+    const std::vector<std::pair<std::string, Json>> edits = {
+      {"vsync", true}, {"aspect_ratio", 5}, {"truewscustomw", 23}, {"volume", 43},
+      {"shield_colorp1", "#3388FF"},
+      {"rumble2", true}, {"stick_modifier_percent", 61},
+      {"blockcode1", "TEST#123"},
+    };
+    std::string error;
+    for (const auto& [id, value] : edits) CHECK(edit_window(options, id, value, error));
+    CHECK(error.empty());
+    CHECK(retry_write(options));
+    CHECK(read_text(path).find("future_preference keep this value") != std::string::npos);
+
+    gx::RenderOptions reopened;
+    reopened.settings_path = path.string();
+    gx::load_pc_settings(reopened, volume);
+    const Json view = window_description(reopened);
+    for (const auto& [id, value] : edits) {
+      const auto& rows = view["settings"];
+      const auto row = std::find_if(rows.begin(), rows.end(), [&](const Json& entry) { return entry["id"] == id; });
+      CHECK(row != rows.end() && (*row)["value"] == value);
+    }
+    CHECK(edit_window(reopened, "stick_modifier_percent", 50, error));
+    CHECK(retry_write(reopened));
+    gx::RenderOptions cleared;
+    cleared.settings_path = path.string();
+    gx::load_pc_settings(cleared, volume);
+    CHECK(host::g_stick_modifier_percent == 50);
+  }
+  {
+    const auto path = test_dir() / "shield-color-round-trip.ini";
+    std::ofstream(path) << "shield_colorp1 4DE6E6\nshield_colorp2 -\n"
+                          "shield_colorp3 12aB03\nshield_color_online PORT\n";
+    gx::RenderOptions options;
+    options.settings_path = path.string();
+    int volume = 70;
+    gx::load_pc_settings(options, volume);
+    CHECK(options.shield_color[0] == 0x14DE6E6u);
+    CHECK(options.shield_color[1] == 0);
+    CHECK(options.shield_color[2] == 0x112AB03u);
+    CHECK(options.shield_color[3] == 0);
+    CHECK(options.shield_color_online == gx::kShieldPortColor);
+
+    gx::set_shield_colors(options.shield_color, options.shield_color_online);
+    CHECK(gx::settings_store::css_shield_color(2, UINT32_MAX) == 0x112AB03u);
+    CHECK(gx::settings_store::css_shield_color(1, 0x1000000u) == 0x1000000u);
+    CHECK(gx::settings_store::css_shield_color(4, 0x101FF80u) == 0x101FF80u);
+    CHECK(gx::settings_store::collect_game_changes(options));
+    CHECK(retry_write(options));
+    const std::string saved = read_text(path);
+    CHECK(saved.find("shield_colorp2 000000\n") != std::string::npos);
+    CHECK(saved.find("shield_color_online 01FF80\n") != std::string::npos);
+
+    gx::RenderOptions reopened;
+    reopened.settings_path = path.string();
+    gx::load_pc_settings(reopened, volume);
+    CHECK(reopened.shield_color[0] == 0x14DE6E6u);
+    CHECK(reopened.shield_color[1] == 0x1000000u);
+    CHECK(reopened.shield_color[2] == 0x112AB03u);
+    CHECK(reopened.shield_color_online == 0x101FF80u);
+
+    // Choosing Default online must override the legacy fallback to P1, even after restart.
+    gx::set_shield_colors(reopened.shield_color, 0);
+    CHECK(gx::settings_store::css_shield_color(4, UINT32_MAX) == 0x14DE6E6u);
+    CHECK(gx::settings_store::css_shield_color(4, 0) == 0);
+    CHECK(gx::settings_store::collect_game_changes(reopened));
+    CHECK(retry_write(reopened));
+    CHECK(read_text(path).find("shield_color_online PORT\n") != std::string::npos);
+    CHECK(gx::settings_store::css_shield_color(0, UINT32_MAX) == 0x14DE6E6u);
+  }
+  {
+    gx::RenderOptions options;
+    options.settings_path = (test_dir() / "color-overlays.ini").string();
+    { std::ofstream old(options.settings_path); old << "volume 70\n"; }
+    int volume = 70;
+    gx::load_pc_settings(options, volume);
+    const int landing = MU_OVERLAY_SETTING_BASE + MU_OVERLAY_LCANCEL_SUCCESS;
+    const int actionable = MU_OVERLAY_SETTING_BASE + MU_OVERLAY_ACTIONABLE;
+    CHECK(gx::settings_store::display_menu_option(landing, -1) == 0);
+    CHECK(gx::settings_store::display_menu_option(landing, 2) == 2);
+    CHECK(gx::settings_store::display_menu_option(actionable, 6) == 6);
+    CHECK(gx::settings_store::display_menu_option(actionable, 0, true) == 0);
+    CHECK(gx::settings_store::display_menu_option(landing, MU_OVERLAY_COLOR_COUNT) == 2);
+    CHECK(gx::settings_store::collect_game_changes(options));
+    CHECK(gx::settings_store::write(options, true));
+    gx::RenderOptions::live_color_overlays().store(0);
+    gx::load_pc_settings(options, volume);
+    CHECK(gx::settings_store::display_menu_option(landing, -1) == 2);
+    CHECK(gx::settings_store::display_menu_option(actionable, -1) == 6);
+    gx::RenderOptions::live_color_overlays().store(0);
   }
   if (g_failures == 0) std::printf("settings load: all checks passed\n");
   { std::error_code ec; fs::remove_all(test_dir(), ec); }

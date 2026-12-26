@@ -1,14 +1,12 @@
-// The PC settings panel on its own, with no game behind it.
+// The settings window: the PC settings on their own, with no game behind it, and the only place
+// settings are changed (the game window draws no settings overlay).
 //
-// The launcher's Settings button used to start melee_port with --pc-settings-open, which opened the
-// real panel but booted the whole game to do it: a disc read, the pipeline prewarm and a match
-// engine, to change a frame rate. The panel itself needs none of that. It is ImGui drawn onto a
-// swapchain, so this gives it a window and a device of its own and runs it directly.
+// The settings are ImGui drawn onto a swapchain, so this gives them a window and a device of their
+// own and runs them directly, with no disc read, pipeline prewarm or match engine.
 //
 // Both backends are here, chosen by the one the game is configured for, so the panel is exercised on
 // whichever renderer the player actually uses and a machine that can only create one of the two
-// still gets its settings. The panel body is the same settings_frame the game runs either way, so
-// none of this can drift from what the game shows.
+// still gets its settings. The panel body is settings_frame either way.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #define NOMINMAX
 #include "test_env.h"
@@ -20,7 +18,11 @@
 #include "render_options.h"
 #include "pc_settings.h"
 #include "window.h"
-#include "host.h"
+#include "product_identity.h"
+#include "host_input.h"
+#include "host_log.h"
+#include "settings_window_instance.h"
+#include "settings_runtime.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -46,6 +48,7 @@ int run_settings_d3d12(gx::RenderOptions& options, void* hwnd);
 // drawn frame publishes the same routed per-port state the game would, so the display, the port
 // assignment section and the live "what is this device pressing" lines all work here too.
 static void poll_pads_for_panel() {
+  gx::settings_runtime::poll_panel();
   host::PadState pads[4];
   host::input_poll(pads);
 }
@@ -55,19 +58,23 @@ static void poll_pads_for_panel() {
 // on the click took about a second, with a black window first.
 static unsigned long g_standby_parent = 0;
 static std::function<void()> g_standby_reload;
+static bool g_keep_hidden = false;
+static bool g_game_started = false;   // --settings-game-parent: a game's F1 started this window
+static HANDLE g_standby_show = nullptr, g_standby_quit = nullptr, g_launcher = nullptr;
+static host::SettingsWindowInstance* g_instance = nullptr;
 
 // Waits hidden until the launcher asks for the window. False: the launcher asked it to quit, or is gone.
 static bool standby_wait(void* hwnd) {
   if (!g_standby_parent) return true;
   wchar_t name[96];
   swprintf_s(name, L"Local\\MeleeUnlockedSettingsShow-%lu", g_standby_parent);
-  HANDLE show = CreateEventW(nullptr, FALSE, FALSE, name);
+  g_standby_show = CreateEventW(nullptr, FALSE, FALSE, name);
   swprintf_s(name, L"Local\\MeleeUnlockedSettingsQuit-%lu", g_standby_parent);
-  HANDLE quit = CreateEventW(nullptr, FALSE, FALSE, name);
-  HANDLE parent = OpenProcess(SYNCHRONIZE, FALSE, g_standby_parent);
+  g_standby_quit = CreateEventW(nullptr, FALSE, FALSE, name);
+  g_launcher = OpenProcess(SYNCHRONIZE, FALSE, g_standby_parent);
   bool shown = false;
-  if (show && quit && parent) {
-    HANDLE waits[3] = {show, quit, parent};
+  if (g_standby_show && g_standby_quit && g_launcher) {
+    HANDLE waits[3] = {g_standby_show, g_standby_quit, g_launcher};
     for (;;) {
       const DWORD r = MsgWaitForMultipleObjects(3, waits, FALSE, INFINITE, QS_ALLINPUT);
       if (r == WAIT_OBJECT_0) { shown = true; break; }
@@ -76,20 +83,33 @@ static bool standby_wait(void* hwnd) {
       if (host::window_closed()) break;
     }
   }
-  if (show) CloseHandle(show);
-  if (quit) CloseHandle(quit);
-  if (parent) CloseHandle(parent);
   if (!shown) return false;
+  if (!g_instance->acquire()) return false;
+  g_instance->attach(hwnd);
   if (g_standby_reload) g_standby_reload();   // what the game or an earlier panel saved meanwhile
-  ShowWindow((HWND)hwnd, SW_SHOW);
-  SetForegroundWindow((HWND)hwnd);
+  if (!g_keep_hidden) host::show_settings_window(hwnd);
   return true;
 }
 
-// The window is 620 by 700 at 96 DPI and the panel is drawn in those units. On a scaled display both
-// grow by dpi/96: the window was 620 by 700 pixels whatever the scaling, so at 250 percent on a 4K
-// monitor it came out at 40 percent of the size of the launcher that opened it, with text to match.
-constexpr int kBaseWidth = 620, kBaseHeight = 700;
+static void poll_window_requests(HWND hwnd) {
+  if (g_standby_show && WaitForSingleObject(g_standby_show, 0) == WAIT_OBJECT_0 && !g_keep_hidden)
+    host::show_settings_window(hwnd);
+  // A window a game's F1 started closes with the game it shows: that one, or the one whose F1 last
+  // brought it forward. One the launcher opened stays open and shows "No readings" (settings_runtime).
+  static unsigned long ended = 0;
+  const unsigned long game = g_game_started ? gx::settings_runtime::followed_game() : 0;
+  const bool game_ended = game && game != ended && !host::settings_process_alive(game);
+  if (game_ended) ended = game;
+  const bool launcher_ended = g_launcher && WaitForSingleObject(g_launcher, 0) == WAIT_OBJECT_0;
+  if (launcher_ended) { CloseHandle(g_launcher); g_launcher = nullptr; }
+  if ((g_standby_quit && WaitForSingleObject(g_standby_quit, 0) == WAIT_OBJECT_0) || launcher_ended || game_ended)
+    gx::settings_request_close();
+}
+
+// The window and panel use 860 by 700 units at 96 DPI. They scale by dpi/96,
+// with the window kept inside the monitor work area.
+constexpr int kBaseWidth = 860, kBaseHeight = 700;
+static int g_width = kBaseWidth, g_height = kBaseHeight;
 
 // MELEE_TEST_UI_DPI=<dpi> (tests): the window behaves as if its monitor reported that DPI, so the
 // scaled layout can be captured on a display that is not scaled. 192 is 200 percent.
@@ -118,8 +138,14 @@ static void size_window_for_dpi(HWND hwnd, int dpi) {
   const int frame_w = (int)(window.right - window.left) - (int)client.right;
   const int frame_h = (int)(window.bottom - window.top) - (int)client.bottom;
   const RECT& work = monitor.rcWork;
-  const int w = std::min(MulDiv(kBaseWidth, dpi, 96) + frame_w, (int)(work.right - work.left));
-  const int h = std::min(MulDiv(kBaseHeight, dpi, 96) + frame_h, (int)(work.bottom - work.top));
+  const int requested_w = MulDiv(g_width, dpi, 96) + frame_w;
+  const int requested_h = MulDiv(g_height, dpi, 96) + frame_h;
+  if (!g_test_shot.empty()) {
+    SetWindowPos(hwnd, nullptr, 0, 0, requested_w, requested_h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE);
+    return;
+  }
+  const int w = std::min(requested_w, (int)(work.right - work.left));
+  const int h = std::min(requested_h, (int)(work.bottom - work.top));
   const int x = std::clamp((int)window.left, (int)work.left, (int)work.right - w);
   const int y = std::clamp((int)window.top, (int)work.top, (int)work.bottom - h);
   SetWindowPos(hwnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -161,24 +187,40 @@ static void save_test_shot(ID3D11Device* device, ID3D11DeviceContext* context, I
   host::log("settings: test shot %ux%u written to %s", desc.Width, desc.Height, g_test_shot.c_str());
 }
 
-int run_settings_window(gx::RenderOptions& options, unsigned long standby_parent, std::function<void()> reload) {
+int run_settings_window(gx::RenderOptions& options, unsigned long standby_parent, unsigned long game_parent,
+                        std::function<void()> reload, bool hidden) {
   g_standby_parent = standby_parent;
+  g_game_started = game_parent != 0;
   g_standby_reload = std::move(reload);
+  host::SettingsWindowInstance instance(options.settings_path, game_parent);
+  if (!standby_parent && !instance.acquire()) return 0;
+  g_instance = &instance;
   if (const char* dpi = host::test_env::getenv("MELEE_TEST_UI_DPI")) g_test_dpi = std::clamp(std::atoi(dpi), 96, 384);
   if (const char* shot = host::test_env::getenv("MELEE_TEST_SETTINGS_SHOT")) g_test_shot = shot;
+  g_keep_hidden = hidden || !g_test_shot.empty();
+  if (const char* size = host::test_env::getenv("MELEE_TEST_SETTINGS_SIZE")) {
+    int w = 0, h = 0;
+    if (std::sscanf(size, "%dx%d", &w, &h) == 2) {
+      g_width = std::clamp(w, 450, 2000);
+      g_height = std::clamp(h, 320, 1600);
+    }
+  }
   // This window scales itself, so the process says so before the window exists: nothing else
   // declares this executable DPI aware, and an unaware process is told 96 DPI and has its picture
   // stretched by Windows instead. The call fails harmlessly when the awareness is already set. The
   // game does not come this way and is not changed.
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   gx::settings_fill_window(true);   // the panel IS this window, not a box floating inside it
+  // Escape here is the panel's own: it cancels a key being captured on the Controls page, and
+  // otherwise closes this window (settings_frame). In the game window it closes the game.
+  host::window_set_escape_closes(false);
   // Created hidden, sized for its monitor, then shown, so it never appears at the wrong size.
-  const bool visible = standby_parent == 0 && g_test_shot.empty();
-  void* hwnd = host::window_create(kBaseWidth, kBaseHeight, L"Melee Unlocked settings", false);
+  const bool visible = !g_keep_hidden && standby_parent == 0;
+  void* hwnd = host::window_create(kBaseWidth, kBaseHeight, L"Nucleus Unlocked Settings", false);
   if (!hwnd) { host::log("settings: cannot create a window"); return 1; }
-  // At 96 DPI the window and the panel are left exactly as they were created.
-  if (const int dpi = window_dpi((HWND)hwnd); dpi != 96) {
-    size_window_for_dpi((HWND)hwnd, dpi);
+  const int dpi = window_dpi((HWND)hwnd);
+  size_window_for_dpi((HWND)hwnd, dpi);
+  if (dpi != 96) {
     gx::settings_set_window_scale(dpi / 96.0f);
     host::log("settings: window scaled for %d DPI", dpi);
   }
@@ -186,20 +228,23 @@ int run_settings_window(gx::RenderOptions& options, unsigned long standby_parent
   // suggests for it there.
   host::window_set_dpi_callback([](int dpi) { if (!g_test_dpi) gx::settings_set_window_scale(dpi / 96.0f); });
   if (visible) ShowWindow((HWND)hwnd, SW_SHOW);
+  if (!standby_parent) instance.attach(hwnd);
   if (!g_test_shot.empty()) {
     const int rc = run_settings_d3d11(options, hwnd);
     host::window_set_dpi_callback({});
+    for (HANDLE handle : {g_standby_show, g_standby_quit, g_launcher}) if (handle) CloseHandle(handle);
     return rc == 2 ? 1 : rc;
   }
   // The backend the game is set to, so the panel runs on the renderer this machine will use. If it
   // cannot be created the other one still opens the settings rather than leaving no way in.
-  const bool prefer_d3d12 = options.api == gx::RenderApi::D3D12;
+  const bool prefer_d3d12 = options.api != gx::RenderApi::D3D11;   // the panel has no Vulkan host
   int rc = prefer_d3d12 ? run_settings_d3d12(options, hwnd) : run_settings_d3d11(options, hwnd);
   if (rc == 2) {
     host::log("settings: falling back to the other graphics API");
     rc = prefer_d3d12 ? run_settings_d3d11(options, hwnd) : run_settings_d3d12(options, hwnd);
   }
   host::window_set_dpi_callback({});
+  for (HANDLE handle : {g_standby_show, g_standby_quit, g_launcher}) if (handle) CloseHandle(handle);
   return rc;
 }
 
@@ -271,10 +316,11 @@ int run_settings_d3d11(gx::RenderOptions& options, void* hwnd) {
     swapchain->Present(1, 0);   // vsync: this window has nothing to race
     drawing = false;
   };
-  host::window_set_resize_callback([&](int, int) { draw_frame(); });
   if (!standby_wait(hwnd)) return 0;
+  host::window_set_resize_callback([&](int, int) { draw_frame(); });
   while (!host::window_closed()) {
     host::window_pump();
+    poll_window_requests((HWND)hwnd);
     poll_pads_for_panel();
     draw_frame();
     if (g_test_shot_frames >= kTestShotFrame) break;   // MELEE_TEST_SETTINGS_SHOT: one picture, then out
@@ -389,10 +435,11 @@ int run_settings_d3d12(gx::RenderOptions& options, void* hwnd) {
       wait_gpu();
       drawing = false;
     };
+    if (!standby_wait(hwnd)) { CloseHandle(fence_event); return 0; }
     host::window_set_resize_callback([&](int, int) { draw_frame(); });
-    if (!standby_wait(hwnd)) return 0;
     while (!host::window_closed()) {
       host::window_pump();
+      poll_window_requests((HWND)hwnd);
       poll_pads_for_panel();
       draw_frame();
       if (GetForegroundWindow() != (HWND)hwnd) Sleep(120);

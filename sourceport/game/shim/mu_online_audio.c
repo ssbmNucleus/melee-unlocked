@@ -3,7 +3,7 @@
  * Audio lives outside rollback snapshots, as on the console: a load leaves every voice playing.
  * So a re-executed frame must not start its sounds a second time, and the sounds the replaced
  * timeline started that the new one does not must be stopped. This file keeps, per engine frame
- * (unk_8 for Slippi, pause-safe unk_0 for console), the sounds the last execution of that frame started ("stable") and the
+ * (unk_8), the sounds the last execution of that frame started ("stable") and the
  * ones the running execution starts ("pending"): a re-executed start adopts the matching stable
  * voice and its instance id, and the frame end stops every stable voice nobody adopted. It is
  * the native form of the online code's PreventDuplicateSounds, AssignSoundInstanceId, the sound
@@ -13,15 +13,19 @@
  * unchanged. All of this state is excluded from snapshots (mu_online_audio_state_address).
  */
 #include <string.h>
+#include <melee/ft/types.h>
 #include <melee/gm/types.h>
+#include <melee/gm/gmmain_lib.h>
+#include <melee/lb/lbaudio_ax.h>
 #include <sysdolphin/baselib/axdriver.h>
 #include <sysdolphin/baselib/rumble.h>
+#include <mu_costume_voice.h>
 #include <mu_native.h>
+#include <mu_test_env.h>
 
 struct gm_80479D58_t* mu_gm_engine_state(void);
 void mu_online_abi_log(const char* text);
 int snprintf(char* buffer, __SIZE_TYPE__ size, const char* format, ...);
-char* getenv(const char* name);
 extern HSD_RumbleData HSD_Rumble_804C22E0[4];
 
 enum {
@@ -35,6 +39,8 @@ typedef struct SfxEntry {
     int sound_id;
     int track;
     int instance;   /* -1 while the start has not got a voice */
+    int port, kind;
+    u32 spawn;
 } SfxEntry;
 
 typedef struct SfxFrame {
@@ -48,6 +54,7 @@ typedef struct SfxFrame {
 typedef struct MuOnlineAudio {
     int latest;                         /* newest frame whose body ended, -1 at match start */
     int in_body;                        /* between mu_online_audio_frame_begin and _end */
+    const Fighter* emitter;             /* scoped to a synchronous fighter sound request */
     SfxFrame f[SFX_RING];
     unsigned int started, adopted, stopped, bypassed, overflow, beyond_ring, failed, gaps;
     /* A disc stream start or stop requested inside a re-simulation, done at the rollback end. */
@@ -59,16 +66,25 @@ typedef struct MuOnlineAudio {
     /* Rumble of the local player's port, sent to the physical port its pad is read from. */
     int local_index, input_source;
     int motor_want, motor_on;
-    int console_finished;
 } MuOnlineAudio;
 
 static MuOnlineAudio audio;
 static int trace = -1;
 
+int mu_fighter_play_voice(const Fighter* fp, int id, int vol, int pan, int track)
+{
+    audio.emitter = fp;
+    mu_ax_voice_request(mu_port_costume_voice(fp));
+    int voice = lbAudioAx_80023870(id, vol, pan, track);
+    mu_ax_voice_request(0);
+    audio.emitter = NULL;
+    return voice;
+}
+
 static int tracing(void)
 {
     if (trace < 0) {
-        const char* text = getenv("MELEE_TRACE_ONLINE_SFX");
+        const char* text = mu_test_getenv("MELEE_TRACE_ONLINE_SFX");
         trace = text != NULL && text[0] != '\0' && text[0] != '0';
     }
     return trace;
@@ -83,15 +99,14 @@ static void logf_(const char* fmt, int a, int b, int c, int d, int e, int f)
 
 static int engine_frame(void)
 {
-    return (int) (mu_console_rollback_active() ? mu_gm_engine_state()->unk_0 :
-                                                 mu_gm_engine_state()->unk_8);
+    return (int) mu_gm_engine_state()->unk_8;
 }
 
 /* The patches' short-circuit (online match, scene not being left), plus: inside an engine body.
  * A sound an event handler starts between bodies belongs to no frame a re-simulation repeats. */
 static int sfx_hooks_on(void)
 {
-    return (mu_online_active() || mu_console_rollback_active()) && (mu_gm_engine_state()->unk_C == 0 || mu_console_rollback_active()) && audio.in_body;
+    return mu_online_active() && mu_gm_engine_state()->unk_C == 0 && audio.in_body;
 }
 
 /* What the ring holds for a frame that can no longer be rolled back, sorted, for comparing runs. */
@@ -143,13 +158,11 @@ static SfxFrame* sfx_slot(int frame)
     return s;
 }
 
-static int sfx_push(SfxFrame* s, int sound_id, int track, int instance)
+static int sfx_push(SfxFrame* s, SfxEntry entry)
 {
-    SfxEntry* e = &s->pending[s->pending_count];
-    e->sound_id = sound_id;
-    e->track = track;
-    e->instance = instance;
-    return s->pending_count++;
+    const int index = s->pending_count++;
+    s->pending[index] = entry;
+    return index;
 }
 
 static void trace_start(int frame, int sound_id, int track, const char* result, int instance)
@@ -176,14 +189,14 @@ void mu_online_audio_match_start(int local_index, int input_source)
 
 void mu_online_audio_frame_begin(void)
 {
-    if ((mu_online_active() || mu_console_rollback_active()) && (mu_gm_engine_state()->unk_C == 0 || mu_console_rollback_active())) {
+    if (mu_online_active() && mu_gm_engine_state()->unk_C == 0) {
         audio.in_body = 1;
     }
 }
 
 /* PreventDuplicateSounds (8038D0B0): a re-executed frame gets the voice its previous execution
- * started, still playing because audio is outside the snapshot. Matched on (sound, track), each
- * stable voice adopted once. Otherwise the start is recorded and gets a ticket for its id. */
+ * started, still playing because audio is outside the snapshot. A stable voice can be adopted
+ * once by the same sound, track and fighter. A new start gets a ticket for its id. */
 int mu_online_sfx_begin(int sound_id, int track, int* adopted_id)
 {
     SfxFrame* s;
@@ -198,13 +211,21 @@ int mu_online_sfx_begin(int sound_id, int track, int* adopted_id)
         return MU_SFX_NO_TICKET;
     }
     s = sfx_slot(frame);
+    const Fighter* fp = audio.emitter;
+    const SfxEntry request = {
+        .sound_id = sound_id, .track = track, .instance = -1,
+        .port = fp ? fp->player_idx : -1, .kind = fp ? (int) fp->kind : -1,
+        .spawn = fp ? (u32) fp->x8_spawnNum : 0,
+    };
     if (frame <= audio.latest) {
         for (i = 0; i < s->stable_count; i++) {
             SfxEntry* e = &s->stable[i];
-            if (!(s->consumed & (1u << i)) && e->sound_id == sound_id && e->track == track) {
+            if (!(s->consumed & (1u << i)) && e->sound_id == sound_id && e->track == track &&
+                e->port == request.port && e->kind == request.kind && e->spawn == request.spawn)
+            {
                 s->consumed |= 1u << i;
                 if (s->pending_count < SFX_PER_FRAME) {
-                    sfx_push(s, e->sound_id, e->track, e->instance);
+                    sfx_push(s, *e);
                 } else {
                     audio.overflow++;   /* adopted now, but a later rollback will not see it */
                 }
@@ -220,7 +241,7 @@ int mu_online_sfx_begin(int sound_id, int track, int* adopted_id)
         trace_start(frame, sound_id, track, "overflow", -1);
         return MU_SFX_NO_TICKET;
     }
-    return (frame << 8) | sfx_push(s, sound_id, track, -1);
+    return (frame << 8) | sfx_push(s, request);
 }
 
 /* AssignSoundInstanceId (8038D224): the id the start got, for a later execution to adopt. */
@@ -272,7 +293,7 @@ void mu_online_audio_frame_end(void)
 {
     SfxFrame* s;
     int current, i, n = 0;
-    if (!(mu_online_active() || mu_console_rollback_active()) || (mu_gm_engine_state()->unk_C != 0 && !mu_console_rollback_active())) {
+    if (!mu_online_active() || mu_gm_engine_state()->unk_C != 0) {
         return;
     }
     audio.in_body = 0;
@@ -319,9 +340,9 @@ void mu_online_audio_frame_end(void)
  * request wins (a switch is a stop then a start) and is done when the rollback ends. */
 int mu_online_music_defer(int op, const char* path, int volume, int track)
 {
-    if (!(mu_online_active() || mu_console_rollback_active()) ||
-        (!mu_online_resim_active() && !(mu_console_rollback_active() && audio.in_body)) ||
-        (mu_gm_engine_state()->unk_C != 0 && !mu_console_rollback_active())) {
+    if (!mu_online_active() ||
+        !mu_online_resim_active() ||
+        mu_gm_engine_state()->unk_C != 0) {
         return 0;
     }
     audio.music_op = op;
@@ -347,22 +368,54 @@ static void music_flush(void)
     }
 }
 
+/* Melee's own Rumble option (Options > Rumble, one per controller port, kept on the memory card).
+ * Offline the match start copies it into each player (gm_LoadRumbleEnabled) and a player who has
+ * it off never asks for a motor. The online match block switches it on for every player, as
+ * Slippi's does, and both machines must agree on that block, so it cannot carry this player's
+ * choice: it is read here instead, for the port the local player's pad is read from, and decides
+ * only whether a motor command leaves the game. The rumble the match keeps (HSD_Rumble_804C22E0)
+ * runs as before, so nothing either side simulates changes. */
+static int local_rumble_allowed(void)
+{
+    /* Automated runs only (mu_test_getenv): MELEE_TEST_GAME_RUMBLE=0 answers as a card with Options >
+     * Rumble off would, without writing the card. */
+    static int test_off = -1;
+    if (test_off < 0) {
+        const char* v = mu_test_getenv("MELEE_TEST_GAME_RUMBLE");
+        test_off = v != NULL && v[0] == '0';
+    }
+    if (test_off) {
+        return 0;
+    }
+    return audio.input_source >= 0 && audio.input_source < 4 && GetRumbleSettingOfPort(audio.input_source) != 0;
+}
+
 /* HandleRumble (8034DED8): only the local player's in-game port rumbles, on the physical port its
  * pad is read from. Commands of a re-simulation are dropped; the rollback end reconciles. */
 int mu_online_motor_port(int chan, unsigned int command)
 {
-    if (!(mu_online_active() || mu_console_rollback_active())) {
+    int allowed;
+    if (!mu_online_active()) {
         return chan;
     }
     if (chan != audio.local_index) {
         return -1;
     }
-    audio.motor_want = command == 1;
+    allowed = local_rumble_allowed();
+    audio.motor_want = command == 1 && allowed;
     if (tracing()) {
-        logf_("[online-motor] frame=%d want=%d on=%d resim=%d", engine_frame(), audio.motor_want,
-              audio.motor_on, mu_online_resim_active(), 0, 0);
+        logf_("[online-motor] frame=%d want=%d on=%d resim=%d asked=%d option=%d", engine_frame(), audio.motor_want,
+              audio.motor_on, mu_online_resim_active(), command == 1, allowed);
     }
     if (mu_online_resim_active()) {
+        return -1;
+    }
+    if (command == 1 && !allowed) {
+        /* The caller would send "on": stop a motor still running instead, else send nothing. */
+        if (audio.motor_on) {
+            audio.motor_on = 0;
+            mu_pad_motor(audio.input_source, 0);
+        }
         return -1;
     }
     audio.motor_on = audio.motor_want;
@@ -373,45 +426,16 @@ int mu_online_motor_port(int chan, unsigned int command)
  * issued no rumble edge of its own. */
 static void motor_reconcile(void)
 {
-    int on = HSD_Rumble_804C22E0[audio.local_index].last_status == 2;
+    int on = HSD_Rumble_804C22E0[audio.local_index].last_status == 2 && local_rumble_allowed();
     if (on != audio.motor_on) {
         audio.motor_on = on;
         mu_pad_motor(audio.input_source, on);
     }
 }
 
-/* A new replay replaces deferred requests from the abandoned replay. The hardware voices stay
- * live until their own bodies adopt or retire them. Rumble follows restored HSD state at catch-up. */
-void mu_online_audio_console_restore(int body)
-{
-    (void) body;
-    if (!mu_console_rollback_active()) return;
-    audio.music_op = 0;
-    audio.in_body = 0;
-}
-
-/* An earlier corrected exit never visits the abandoned future bodies to retire their voices. */
-void mu_online_audio_console_commit(int body)
-{
-    int f, i;
-    if (!mu_console_rollback_active()) return;
-    for (f = 0; f < SFX_RING; ++f) {
-        SfxFrame* s = &audio.f[f];
-        if (s->frame <= body) continue;
-        for (i = 0; i < s->stable_count; ++i) {
-            HSD_AudioSFXKeyOff(s->stable[i].instance);
-            audio.stopped++;
-        }
-        s->frame = -1;
-        s->stable_count = s->pending_count = 0;
-        s->consumed = 0;
-    }
-    audio.latest = body;
-}
-
 void mu_online_audio_rollback_end(void)
 {
-    if (!(mu_online_active() || mu_console_rollback_active())) {
+    if (!mu_online_active()) {
         return;
     }
     if (audio.music_op != 0) {
@@ -423,12 +447,8 @@ void mu_online_audio_rollback_end(void)
 void mu_online_audio_match_exit(void)
 {
     int i;
-    if (!(mu_online_active() || mu_console_rollback_active())) {
+    if (!mu_online_active()) {
         return;
-    }
-    if (mu_console_rollback_active()) {
-        if (audio.console_finished) return;
-        audio.console_finished = 1;
     }
     audio.in_body = 0;
     /* The exit path stops the music itself; a request deferred by an unfinished rollback is moot. */

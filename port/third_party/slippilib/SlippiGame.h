@@ -152,6 +152,8 @@ namespace Slippi {
     FrameData* GetFrameAt(uint32_t pos);
     int32_t GetLastFinalizedFrame();
     int32_t GetLatestIndex();
+    // The end of the contiguous range whose inputs can be played from a growing file.
+    int32_t GetLatestPlayableIndex();
     GameSettings* GetSettings();
     uint8_t GetGameEndMethod();
     bool DoesPlayerExist(int8_t port);
@@ -166,6 +168,7 @@ namespace Slippi {
     bool shouldResetSplitMessageBuf = false;
 
     bool isProcessingComplete = false;
+    int32_t latestPlayable = GAME_FIRST_FRAME - 1;
     void processData();
   };
 }

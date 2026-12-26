@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Wrap squares of repeated expressions in MU_P(...) so GCC rounds them before any sum.
 
-Measured against the retail code (tools/fma_exact/retail_ops.py, the function-level census): the
+Measured against the retail code: the
 console compiler did not fuse a square whose operand is a value loaded from memory or a compound
 expression (a dereferenced value it stored earlier in the function stays in a register and fuses), `v->x * v->x`, `m[i][j] * m[i][j]`, `SQ(px - ax)`, and did fuse squares of locals and
 local struct members, `x * x`, `d1.x * d1.x`, `SQ(dx)`, like any other product (mpCheckFloor's

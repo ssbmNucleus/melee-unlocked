@@ -7,9 +7,7 @@
 #endif
 #include "pc_settings.h"
 #include "pc_settings_shared.h"
-#include "arena_panel.h"
-#include "coming_soon_overlay.h"
-#include "host.h"
+#include "host_log.h"
 #include "imgui.h"
 #include "backends/imgui_impl_win32.h"
 #include <windows.h>
@@ -233,17 +231,12 @@ struct PcSettingsUID3D11::Impl {
 
 PcSettingsUID3D11::PcSettingsUID3D11(void* window, ID3D11Device* device, ID3D11DeviceContext* context, const RenderOptions& options)
     : impl_(std::make_unique<Impl>()) {
-  const bool open = options.settings_open || settings_fills_window();
-  impl_->state.open = open;
-  impl_->state.panel_anim_target_open = open;
-  impl_->state.panel_anim_initialized = true;
-  impl_->state.panel_anim_frame = open ? 17.0f : 12.0f;
-  impl_->state.panel_slide_x = open ? 0.0f : -720.0f;
-  impl_->state.panel_slide_start_x = impl_->state.panel_slide_x;
+  (void)options;
+  impl_->state.open = settings_fills_window();   // the panel shows only in the settings window
   impl_->state.running_d3d11 = true;   // so the panel can say a backend change needs a restart
   impl_->renderer.device = device;
   impl_->renderer.context = context;
-  settings_context_create(window, options.settings_open);
+  settings_context_create(window);
   auto& io = ImGui::GetIO();
   io.BackendRendererName = "melee_d3d11";
   io.BackendFlags |= ImGuiBackendFlags_RendererHasVtxOffset | ImGuiBackendFlags_RendererHasTextures;
@@ -275,18 +268,5 @@ void PcSettingsUID3D11::draw() {
   render_draw_data(impl_->renderer, ImGui::GetDrawData());
 }
 
-void PcSettingsUID3D11::draw_picture_overlay(uint32_t w, uint32_t h) {
-  if (!impl_->ready || !ImGui::GetCurrentContext()) return;
-  ImDrawData data;
-  if (coming_soon_overlay::picture_draw_data(&data, (float)w, (float)h)) render_draw_data(impl_->renderer, &data);
-}
-
-bool PcSettingsUID3D11::draw_under_hand(float x, float y, float w, float h, float target_w, float target_h) {
-  if (!impl_->ready || !ImGui::GetCurrentContext()) return false;
-  ImDrawData data;
-  if (!arena_panel::under_hand_draw_data(&data, x, y, w, h, target_w, target_h)) return false;
-  render_draw_data(impl_->renderer, &data, true);
-  return true;
-}
 
 }  // namespace gx

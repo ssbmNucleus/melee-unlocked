@@ -43,16 +43,17 @@ int main() {
     float viewport[] = {320, -240, 16777215, 662, 582, 16777215};
     std::memcpy(&camera.xf_regs[0x1A], viewport, sizeof viewport);
     float original[16], widened[16], reflection[16];
-    gx::set_true_widescreen(false);
     gx::build_projection(camera, original);
-    gx::set_true_widescreen(true);
+    p[0] *= 219.0f / 320.0f;   // the projection arrives already widened by the game
+    std::memcpy(&camera.xf_regs[0x20], p, sizeof p);
     gx::build_projection(camera, widened);
-    check(near(widened[0], original[0] * 219.0f / 320.0f), "main camera widens");
+    check(widened[0] == p[0] && widened[5] == p[2], "renderer keeps the game's wide projection");
+    p[0] = original[0];
+    std::memcpy(&camera.xf_regs[0x20], p, sizeof p);
     viewport[0] = 40; viewport[1] = -30; viewport[3] = 382; viewport[4] = 372;
     std::memcpy(&camera.xf_regs[0x1A], viewport, sizeof viewport);
     gx::build_projection(camera, reflection);
     check(std::memcmp(original, reflection, sizeof original) == 0, "FoD reflection keeps authored projective mapping");
-    gx::set_true_widescreen(false);
   }
   gx::DrawCall shader_draw{};
   auto uid = gx::make_vs_uid(shader_draw);

@@ -14,6 +14,7 @@ std::map<uint32_t, uint8_t> memory;
 float red = 1, green = 1, amount = 0;
 int network_mode = -1;
 int local_slot = 0;
+bool agreed_auto = false;
 void native_view(MuLcancelView* out) { *out = view; }
 void put32(uint32_t address, uint32_t value) {
   for (int i = 0; i < 4; ++i) memory[address + i] = uint8_t(value >> (24 - i * 8));
@@ -31,9 +32,9 @@ void log(const char*, ...) {}
 }
 namespace slippi::online {
 int session_mode() { return network_mode; }
-int session_mode_or_parked() { return network_mode; }   // no warm-up in this test: the same
 int local_player_index() { return local_slot; }
 bool in_online_menus() { return false; }
+bool match_auto_lcancel() { return agreed_auto; }
 }
 namespace gx {
 void set_owner_tracking(bool) {}
@@ -93,23 +94,37 @@ int main() {
   ++tick; lcancel::apply(pads); CHECK(pads[0].trig_l == 0 && lcancel::automatic_enabled());
   lcancel::apply(pads); CHECK(pads[0].trig_l == 0);
   host::gameplay::vanilla_only_session = false;
-  // A native CPU bracket keeps the saved automatic setting, but never injects, including
-  // a repeated read in a retrace that had cached an ordinary offline injection.
+  // Watched replay ports retain their input even when a previous read cached an injection.
   view.port[0].present = 0; ++tick; lcancel::apply(pads);
   view.port[0].present = 1; std::memset(pads, 0, sizeof pads);
   ++tick; lcancel::apply(pads); CHECK(pads[0].trig_l > 0);
   std::memset(pads, 0, sizeof pads); std::memcpy(original, pads, sizeof pads);
-  lcancel::apply(pads, false); CHECK(std::memcmp(original, pads, sizeof pads) == 0);
+  lcancel::apply(pads, 0); CHECK(std::memcmp(original, pads, sizeof pads) == 0);
+  view.port[1] = view.port[0];
+  ++tick; lcancel::apply(pads, 1u << 1);
+  CHECK(pads[0].trig_l == 0 && pads[1].trig_l > 0);
+  view.port[1].present = 0;
+  std::memcpy(pads, original, sizeof pads);
   lcancel::set_flash_mode(MU_LCFLASH_MU_BOTH);
   for (uint32_t since : {6u, 7u}) {
     view.port[0].motion_id = 65; view.port[0].ground_or_air = 1;
-    ++tick; lcancel::apply(pads, false);
-    lcancel::apply(pads, false); CHECK(std::memcmp(original, pads, sizeof pads) == 0);
+    ++tick; lcancel::apply(pads, 0);
+    lcancel::apply(pads, 0); CHECK(std::memcmp(original, pads, sizeof pads) == 0);
     view.port[0].motion_id = 70; view.port[0].ground_or_air = 0;
     view.port[0].frames_since_trigger = since;
-    ++tick; lcancel::apply(pads, false);
+    ++tick; lcancel::apply(pads, 0);
     CHECK(amount > 0 && (since < 7 ? green > .9f && red < .2f : red > .9f && green < .1f));
     CHECK(std::memcmp(original, pads, sizeof pads) == 0 && lcancel::automatic_enabled());
   }
+  // Direct takes the agreed match rule independently of the Game-page toggle.
+  network_mode = 2;
+  view.port[0].motion_id = 65;
+  view.port[0].ground_or_air = 1;
+  ++tick; lcancel::apply(pads);
+  CHECK(pads[0].trig_l == 0 && lcancel::automatic_enabled());
+  lcancel::set_automatic(false);
+  agreed_auto = true;
+  ++tick; lcancel::apply(pads);
+  CHECK(pads[0].trig_l > 0 && !lcancel::automatic_enabled());
   std::puts("native and Static feedback, vanilla and tournament input policies, unchanged saved choices passed");
 }

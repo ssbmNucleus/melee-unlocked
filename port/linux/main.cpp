@@ -1,6 +1,8 @@
-// Native Linux entry point for Melee Unlocked's source game.
+// Native Linux entry point for Nucleus Unlocked's source game.
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "host_services.h"
+#include "test_env.h"
+#include "user_data.h"
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -16,10 +18,10 @@
 #include "renderer_presenter.h"
 #include <SDL.h>
 #endif
-
 namespace {
 #ifdef MELEE_LINUX_GRAPHICS
 std::filesystem::path shader_cache() {
+  if (host::test_env::agent_copy()) return host::user_data::agent_dir() / "shadercache";
   if (const char* cache = std::getenv("XDG_CACHE_HOME"); cache && *cache && std::filesystem::path(cache).is_absolute())
     return std::filesystem::path(cache) / "melee-unlocked/shaders";
   if (const char* home = std::getenv("HOME"); home && *home)
@@ -43,7 +45,7 @@ struct Presentation {
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 5);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
-    window = SDL_CreateWindow("Melee Unlocked " MELEE_PORT_VERSION " - Linux",
+    window = SDL_CreateWindow("SSBM Nucleus Unlocked " MELEE_PORT_VERSION " - Linux",
        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 960, 720,
        SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | (hidden ? SDL_WINDOW_HIDDEN : 0));
     if (!window) throw std::runtime_error(SDL_GetError());
@@ -68,7 +70,7 @@ uint64_t number(const char* value, const char* name) {
   return result;
 }
 void usage() {
-  std::puts("Melee Unlocked native Linux\n"
+  std::puts("Nucleus Unlocked native Linux\n"
             "  melee_linux --iso <Melee NTSC 1.02.iso> [--frames N] [--headless] [--fast]\n"
             "              [--game-library path] [--log-file path] [--state-digest path]\n"
             "              [--fps 60..1000] [--card-dir path] [--no-gc-adapter]\n"
@@ -102,12 +104,18 @@ bool cpu_has_baseline() {
 
 int main(int argc, char** argv) {
   if (!cpu_has_baseline()) {
-    std::fprintf(stderr, "Melee Unlocked needs a CPU with %s%s. This CPU does not support it.\n",
+    std::fprintf(stderr, "Nucleus Unlocked needs a CPU with %s%s. This CPU does not support it.\n",
                  MELEE_LINUX_CPU_BASELINE, std::strcmp(MELEE_LINUX_CPU_BASELINE, "AVX2") ? "" :
                  " (Intel Haswell 2013 or newer, AMD Ryzen or newer)");
     return 3;
   }
   try {
+    using host::user_data::require_agent_path;
+    if (host::test_env::agent_copy()) {
+      require_agent_path(std::filesystem::current_path(), "the launch directory");
+      host::user_data::check_agent_environment_paths();
+      host::user_data::clean_stale_agent_dirs();
+    }
     linux_host::Config config;
     std::string digest_path, graphics_capture, capture_path;
     double display_fps = 120;
@@ -117,6 +125,7 @@ int main(int argc, char** argv) {
     if (!path_error) config.game_path = (binary.parent_path() / "melee_game.so").string();
     if (!std::getenv("MELEE_DSP_COEF") && !path_error) {
       const auto coefficients = binary.parent_path() / "Sys/GC/dsp_coef.bin";
+      require_agent_path(coefficients, "the DSP coefficient file");
       if (std::filesystem::is_regular_file(coefficients)) setenv("MELEE_DSP_COEF", coefficients.c_str(), 0);
     }
     for (int index = 1; index < argc; ++index) {
@@ -127,9 +136,12 @@ int main(int argc, char** argv) {
       };
       if (arg == "--help" || arg == "-h") { usage(); return 0; }
       if (arg == "--version") { std::puts(MELEE_PORT_VERSION); return 0; }
+      if (arg == "--no-remember-iso") continue;
       if (arg == "--host-self-test") {
         std::string error;
-        if (!linux_host::service_self_test(next(), &error)) throw std::runtime_error(error);
+        const auto folder = next();
+        require_agent_path(folder, "--host-self-test");
+        if (!linux_host::service_self_test(folder, &error)) throw std::runtime_error(error);
         std::puts("native Linux machine services: PASS");
         return 0;
       }
@@ -178,6 +190,9 @@ int main(int argc, char** argv) {
       }
       else throw std::runtime_error("unknown option: " + arg);
     }
+    require_agent_path(capture_path, "--capture");
+    require_agent_path(digest_path, "--state-digest");
+    require_agent_path(graphics_capture, "--graphics-self-test");
 #ifdef MELEE_LINUX_GRAPHICS
     if (presenter_test) {
       Presentation presentation;
@@ -237,8 +252,12 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(stats.audio_blocks));
     linux_host::shutdown();
     return result;
+  } catch (const host::user_data::AgentPathError& error) {
+    std::fprintf(stderr, "%s\n", error.what());
+    linux_host::shutdown();
+    return 2;
   } catch (const std::exception& error) {
-    std::fprintf(stderr, "Melee Unlocked Linux: %s\n", error.what());
+    std::fprintf(stderr, "Nucleus Unlocked Linux: %s\n", error.what());
     linux_host::shutdown();
     return 1;
   }

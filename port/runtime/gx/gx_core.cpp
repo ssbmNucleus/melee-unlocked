@@ -1,30 +1,26 @@
+#include "host_state_observers.h"
 #include <chrono>
 #include <string>
 #include "test_env.h"
-#include "render_observer.h"
 // GX command processor: FIFO -> register state -> captured frames.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "gx_core.h"
-#include "gx_retro.h"
+#include "frame_record.h"
+#include "texture_snapshot_source.h"
 #include "render_options.h"   // clean_replay_active() reads its live switch, Linux too
 #ifdef _WIN32
 #include "pc_settings_shared.h"
 #else
-namespace gx { void settings_guest_options_frame(uint8_t menu, uint16_t selection, uint32_t buttons); }
 #endif
 #include "host.h"
 #include "sim_work.h"
 #include "audio.h"
 #include "native_pose_bridge.h"
 #include "replay_control.h"
-#include "yougame_parity.h"   // yg {"match":1|0} for the app, with or without Slippi
 #include "rtx_semantics.h"
 #include "../abi/mu_rtx_tokens.h"
-#ifdef MELEE_NO_SLIPPI
-#include "netplay_state.h"   // the same names, answered from the neutral netplay state
-#else
+#include "../abi/mu_shield_palette.h"
 #include "slippi_online.h"
-#endif
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -93,97 +89,11 @@ uint64_t g_frame_sequence = 0;
 bool g_discontinuity = false;   // simulation thread only, like the rest of this file's state
 bool g_hard_cut = false;        // the pending discontinuity includes one that was not an online rollback
 std::atomic<int> g_stock_hud_scale{100}, g_damage_hud_scale{100};
+std::atomic<bool> g_hide_percents{false};
 std::atomic<bool> g_pal_stock_hud{false};
-std::atomic<bool> g_low_poly_fighters{false};
 std::atomic<bool> g_player_tags_always{false};
 std::array<HudPlayerSnapshot, 4> g_native_hud{};   // the native game's players (set_native_hud_player)
 
-bool guest_object(uint32_t address, uint32_t bytes) {
-  // All of guest RAM: a heap can sit above the console's 24 MB (a mod disc, or the extra heap space).
-  return address >= ppc::RAM_BASE && bytes <= ppc::RAM_SIZE && address - ppc::RAM_BASE <= ppc::RAM_SIZE - bytes;
-}
-float guest_float(uint32_t address) {
-  const uint32_t bits = host::rd32(address);
-  float value;
-  std::memcpy(&value, &bits, sizeof value);
-  return value;
-}
-void write_guest_float(uint32_t address, float value) {
-  uint32_t bits;
-  std::memcpy(&bits, &value, sizeof bits);
-  host::wr32(address, bits);
-}
-struct HudRootScale { uint32_t root = 0; float base_x = 1, base_y = 1; };
-std::array<HudRootScale, 4> g_stock_roots{}, g_damage_roots{};
-
-void scale_hud_root(uint32_t gobj, int percent, HudRootScale& cached) {
-  if (!guest_object(gobj, 0x2C)) { cached = {}; return; }
-  const uint32_t root = host::rd32(gobj + 0x28);
-  if (!guest_object(root, 0x44)) { cached = {}; return; }
-  if (cached.root != root) {
-    cached = {root, guest_float(root + 0x2C), guest_float(root + 0x30)};
-    if (!std::isfinite(cached.base_x) || !std::isfinite(cached.base_y) ||
-        cached.base_x <= 0.0f || cached.base_y <= 0.0f) { cached = {}; return; }
-  }
-  const float factor = std::clamp(percent, 75, 175) / 100.0f;
-  const float x = cached.base_x * factor, y = cached.base_y * factor;
-  if (guest_float(root + 0x2C) == x && guest_float(root + 0x30) == y) return;
-  write_guest_float(root + 0x2C, x);
-  write_guest_float(root + 0x30, y);
-  host::wr32(root + 0x14, host::rd32(root + 0x14) | (1u << 6)); // JOBJ_MTX_DIRTY
-}
-
-void capture_match_hud(Frame& frame) {
-  if (!frame_in_match(frame)) { g_stock_roots = {}; g_damage_roots = {}; return; }
-  frame.player_names = slippi::online::player_names_for_overlay();
-  for (int slot = 0; slot < 4; ++slot) {
-    auto& out = frame.hud_players[slot];
-    const uint32_t status = 0x804A10C8u + slot * 0x64u; // HudIndex.players[slot]
-    const uint32_t stock = 0x804A1378u + 8u + slot * 0x50u;
-    const uint32_t damage_gobj = host::rd32(status);
-    const uint32_t stock_gobj = host::rd32(stock);
-    const int damage = (int16_t)host::rd16(status + 0x0A);
-    const int stocks = (int32_t)host::rd32(stock + 0x4C);
-    out.present = guest_object(damage_gobj, 0x2C) && guest_object(stock_gobj, 0x2C) &&
-                  damage >= 0 && damage <= 999 && stocks >= 0 && stocks <= 99;
-    if (out.present) { out.damage = damage; out.stocks = stocks; }
-    const uint32_t tag_gobj = host::rd32(0x804A1EE0u + slot * 4u);
-    if (guest_object(tag_gobj, 0x2C)) {
-      const uint32_t tag_root = host::rd32(tag_gobj + 0x28);
-      if (guest_object(tag_root, 0x44)) {
-        out.tag_x = guest_float(tag_root + 0x38);
-        out.tag_y = -guest_float(tag_root + 0x3C);
-        const uint32_t child = host::rd32(tag_root + 0x10);
-        out.tag_visible = guest_object(child, 0x18) && !(host::rd32(child + 0x14) & 0x10) &&
-                          std::isfinite(out.tag_x) && std::isfinite(out.tag_y) &&
-                          out.tag_x >= 0 && out.tag_x <= 640 && out.tag_y >= 0 && out.tag_y <= 480;
-      }
-    }
-    // The combo link (Fighter x2094) of this player's fighter, and the linked player's slot and percent:
-    // StaticPlayer 0x80453080 + 0xE90 * slot, its entity at +0xB0 (the transformed one by +0x0C).
-    // Fighter +0x10 action, +0x1830 percent, +0x195C hitlag frames, +0x2094 the combo link.
-    out.combo_link = -1; out.percent = 0; out.stunned = false;
-    {
-      const uint32_t player = 0x80453080u + slot * 0xE90u;
-      const uint32_t gobj = host::rd32(player + 0xB0u + 4u * (host::rd8(player + 0x0Cu) & 1u));
-      const uint32_t fp = guest_object(gobj, 0x30) ? host::rd32(gobj + 0x2C) : 0u;
-      if (guest_object(fp, 0x2098)) {
-        out.percent = guest_float(fp + 0x1830);
-        if (!std::isfinite(out.percent)) out.percent = 0;
-        out.stunned = guest_float(fp + 0x195C) > 0.0f || combo_stun_action(host::rd32(fp + 0x10));
-        const uint32_t link = host::rd32(fp + 0x2094);
-        const uint32_t vfp = guest_object(link, 0x30) ? host::rd32(link + 0x2C) : 0u;
-        const int victim = guest_object(vfp, 0x10) ? host::rd8(vfp + 0x0C) : -1;
-        if (victim >= 0 && victim < 4 && victim != slot) out.combo_link = victim;
-      }
-    }
-    if (out.present) {
-      if (!g_pal_stock_hud.load(std::memory_order_relaxed))
-        scale_hud_root(stock_gobj, g_stock_hud_scale.load(std::memory_order_relaxed), g_stock_roots[slot]);
-      scale_hud_root(damage_gobj, g_damage_hud_scale.load(std::memory_order_relaxed), g_damage_roots[slot]);
-    }
-  }
-}
 std::vector<uint8_t> g_buf;
 size_t g_buf_pos = 0;   // parsed prefix of g_buf
 // Bytes the pending (incomplete) command at g_buf_pos needs before it can parse. The game writes the
@@ -209,19 +119,19 @@ std::unordered_map<uint32_t, bool> g_native_pose_skinned_scopes;
 std::vector<uint32_t> g_native_pose_scope_ids;
 // The native game names the joint and the PObj each draw scope belongs to (token 0xF0). A draw in a
 // named scope is identified by its PObj, that PObj's ordinal among its scopes this frame (a model
-// drawn twice, as a reflection) and the draw's ordinal in the scope; the joint is its object, as
-// the translated build's observer names a draw by the object it saw allocated. Display list and
+// drawn twice, as a reflection) and the draw's ordinal in the scope. The joint identifies the object.
+// Display list and
 // call order alone shift when a menu drops or adds draws, and the incoming menu panels then paired
 // with the outgoing ones and flew in between two frames.
 struct NativeDrawScope { uint32_t object, piece, ordinal, draws; };
 std::vector<NativeDrawScope> g_native_draw_scopes;
 FrameTable<uint32_t, uint32_t> g_native_object_scopes = frame_table<FrameTable<uint32_t, uint32_t>>(g_frame_table_pool);   // PObj -> scopes begun this frame
 NativePoseBridgeStats g_native_pose_stats{};
-// Native game: draw owners arrive in the stream (token 0xF1), not from the render observer.
-bool g_native_owner_source = false;
+// Draw owners arrive in the GX stream (token 0xF1).
 uint8_t g_native_owner = 0xFF;
 uint8_t g_native_stage_map = 0xFF;
 bool g_native_skinned = false;   // token 0xF2: the current native PObj is an envelope draw
+uint32_t g_native_fighter_tint = 0;
 // Render semantics (tokens 0xF3-0xF6, rtx_semantics.h): the material, light set, camera and pass the
 // draws recorded now belong to. Indices into g_frame.rtx, so it is reset whenever a frame is handed on.
 RtxDecodeState g_rtx_state;
@@ -671,10 +581,7 @@ void snapshot_textures(DrawCall& dc) {
       uint32_t lo = 1, hi = total;
       while (lo < hi) { uint32_t mid = lo + (hi - lo + 1) / 2; if (host::try_ptr(t.addr, mid)) lo = mid; else hi = mid - 1; }
       readable = lo;
-      static thread_local std::vector<uint8_t> padded;
-      padded.assign(total, 0);
-      std::memcpy(padded.data(), host::try_ptr(t.addr, readable), readable);
-      texels = padded.data();
+      texels = host::try_ptr(t.addr, readable);
       static bool logged = false;
       if (!logged) { logged = true; host::log("gx: texture %08X+%X runs past RAM; the last %X bytes read as zero", t.addr, total, total - readable); }
     }
@@ -684,14 +591,21 @@ void snapshot_textures(DrawCall& dc) {
     // see them. The native game cannot run while one FIFO batch is parsed, though, so the batch
     // number is a valid version: a texture drawn again in the same batch skips the texel compare
     // (that compare, repeated for every draw, was most of the native build's texsnap cost).
-    const uint64_t source_version = host::game_image ? g_fifo_batch : ppc::watch_ram_range(t.addr & 0x3FFFFFFFu, readable);
-    t.data = g_texture_snapshots.capture(texels, total, g_tmem + t.tlut_addr,
-                                         palette_bytes, source_version,
-                                         palette_bytes ? g_tmem_generation : 0);
+    const uint8_t* palette = g_tmem + t.tlut_addr;
+    const uint64_t palette_version = palette_bytes ? g_tmem_generation : 0;
+    if (readable < total) {
+      t.data = capture_padded_texture(g_texture_snapshots, texels, readable, total,
+                                      palette, palette_bytes, palette_version);
+    } else {
+      const uint64_t source_version = host::game_image ? g_fifo_batch : ppc::watch_ram_range(t.addr & 0x3FFFFFFFu, total);
+      t.data = g_texture_snapshots.capture(texels, total, palette, palette_bytes, source_version, palette_version);
+    }
     // MELEE_TEST_TEXSNAP_VERIFY=1 (tests): the snapshot a draw uses must equal the texels in memory.
     // A difference means memory changed without a write version (a host write that was not marked).
     static const bool verify = [] { const char* v = host::test_env::getenv("MELEE_TEST_TEXSNAP_VERIFY"); return v && *v == '1'; }();
-    if (verify && t.data && (t.data->image.size() != total || std::memcmp(t.data->image.data(), texels, total) != 0)) {
+    if (verify && t.data && (t.data->image.size() != total || std::memcmp(t.data->image.data(), texels, readable) != 0 ||
+                            !std::all_of(t.data->image.begin() + readable, t.data->image.end(),
+                                         [](uint8_t byte) { return byte == 0; }))) {
       static uint32_t reported = 0;
       static uint64_t stale = 0;
       ++stale;
@@ -803,28 +717,29 @@ void record_draw(uint32_t primitive, uint32_t first, uint32_t count, uint32_t co
     dc.identity = hash_bytes(&k, 8) ^ ((uint64_t)ordinal << 44) ^ 2;
   }
   { host::SimCostScope cost(host::SIM_OBSERVE);
-    dc.identity = observed_draw_identity(dc.identity, dc.object_generation);
-    if (!dc.object_generation && !g_native_draw_scopes.empty() && g_native_draw_scopes.back().object &&
+    dc.object_generation = 0;
+    if (!g_native_draw_scopes.empty() && g_native_draw_scopes.back().object &&
         g_native_draw_scopes.back().piece) {
       NativeDrawScope& scope = g_native_draw_scopes.back();
       const uint64_t key[] = {scope.piece, scope.ordinal, scope.draws++};
       dc.object_generation = scope.object;
       dc.identity = hash_bytes(key, sizeof key) ^ 3;
     }
-    dc.owner_player = g_native_owner_source ? g_native_owner : observed_owner();   // SkipInit above means this has to be written every draw
-    dc.stage_map = g_native_owner_source ? g_native_stage_map : observed_stage_map();
+    dc.owner_player = g_native_owner;   // SkipInit above means this has to be written every draw
+    dc.stage_map = g_native_stage_map;
     if (native_pose_capture_enabled()) {
       dc.skinned = active_native_scope_is_skinned();
       dc.authored_pose = active_native_authored_pose();
     } else {
-      dc.skinned = g_native_owner_source ? g_native_skinned : observed_skinned();
-      dc.authored_pose = capture_authored_pose();
+      dc.skinned = g_native_skinned;
+      dc.authored_pose.reset();
     }
     if (dc.skinned) ++authored_stats().skinned_draws;
     if (dc.authored_pose) {
       ++authored_stats().posed_draws;
       if (dc.authored_pose->envelope) ++authored_stats().posed_draws_envelope;
     } }
+  dc.fighter_tint = g_native_fighter_tint;
   dc.frustum_backdrop = frustum_backdrop(dc, g_frame);   // SkipInit: written every draw
   dc.rtx = rtx_draw_info(g_rtx_state);
   g_frame.draws.push_back(std::move(dc));
@@ -856,11 +771,10 @@ void bp_write(uint32_t value) {
     case BP_SETDRAWDONE:
       // The game learns the GPU is done and may then rewrite vertex data: every queued draw is
       // decoded first, as the console's GPU had read it.
-      if (masked & 2) { g_vertex_decoder.join(); host::set_pe_finish_pending(); }
+      if (masked & 2) g_vertex_decoder.join();
       break;
     case BP_PE_TOKEN_INT_ID:
       g_vertex_decoder.join();   // as for draw done: past the token the game may reuse vertex data
-      host::set_pe_token_pending((uint16_t)masked);
       break;
     case BP_LOADTLUT1: {
       uint32_t tmem_addr = (masked & 0x3FF) << 9;
@@ -912,41 +826,32 @@ void bp_write(uint32_t value) {
           g_frame.scene_major = (uint8_t)major; g_frame.scene_minor = (uint8_t)minor;
           g_frame.source_retrace = host::retrace_count();
           g_frame.source_match_frame = match_frame; }
-        // The HUD objects and the guest Settings menu row are read and written at their console
-        // addresses, which only the recompiled build keeps in guest RAM: the native game holds
-        // them in its own image with its own layout, so it skips both.
-        if (host::game_image) {
-          // The native game reports its players each drawn frame (set_native_hud_player).
-          if (frame_in_match(g_frame)) {
-            g_frame.hud_players = g_native_hud;
-            g_frame.player_names = slippi::online::player_names_for_overlay();
-          } else {
-            g_native_hud = {};
-          }
+        g_frame.source_replay_frame = frame_in_match(g_frame) ? replay_control::input_frame() : replay_control::kNoFrame;
+        static float previous_aspect = 0.0f;
+        g_frame.widescreen_aspect = host::native_draw_aspect ? host::native_draw_aspect() : 0.0f;
+        if (g_frame.widescreen_aspect != previous_aspect) {
+          mark_discontinuity();
+          previous_aspect = g_frame.widescreen_aspect;
         }
-        if (!host::game_image) {
-          capture_match_hud(g_frame);
-          const uint8_t options_menu = host::rd8(0x804A04F0);
-          const uint16_t options_selection = host::rd16(0x804A04F2);
-          const uint32_t options_buttons = host::rd32(0x804A04FC);
-          gx::settings_guest_options_frame(options_menu, options_selection, options_buttons);
-          if (options_menu == 4 && options_selection == 3 && (options_buttons & 0x10))
-            host::wr8(0x804A0501, 0); // no guest submenu owns the PC Settings row
+        if (frame_in_match(g_frame)) {
+          g_frame.hud_players = g_native_hud;
+          g_frame.player_names = slippi::online::player_names_for_overlay();
+        } else {
+          g_native_hud = {};
         }
         {
           static uint16_t last_scene = 0xFFFF;
           const uint16_t scene = (uint16_t)(g_frame.scene_major << 8 | g_frame.scene_minor);
-          if (scene != last_scene) { host::log("scene: major %02X minor %02X (frame %llu)", g_frame.scene_major, g_frame.scene_minor, (unsigned long long)g_frame.sequence); host::note_scene_memory(); last_scene = scene; }
-          static int last_match = -1;
-          const int in_match = frame_in_app_match(g_frame) ? 1 : 0;
-          if (in_match != last_match) {
-            last_match = in_match;
-            const int sent = yougame::parity::signals.sync_match(in_match);
-            if (sent >= 0) host::log("yougame: match %d", sent);
+          if (scene != last_scene) {
+            host::log("scene: major %02X minor %02X (frame %llu)", g_frame.scene_major, g_frame.scene_minor,
+                      (unsigned long long)g_frame.sequence);
+            last_scene = scene;
           }
         }
         g_frame.time = host::now_seconds(); // completed snapshot availability anchors presentation
         g_frame.tick = host::tick_timing();
+        g_frame.replay_period = frame_in_match(g_frame) ? replay_control::presentation_period() : 0.0;
+        if (g_frame.replay_period > 0.0) g_frame.tick.target = replay_control::frame_release_time();
         g_frame.discontinuous = g_discontinuity;
         g_frame.hard_cut = g_hard_cut;
         g_discontinuity = false;
@@ -955,18 +860,23 @@ void bp_write(uint32_t value) {
         // A replay viewer on the way to a jump's target simulates frames nobody sees: they are not
         // handed to the renderer, and the next frame that is shown is not the last shown one's neighbour.
         note_rtx_semantics_frame(g_frame);
-        const bool unseen = replay_control::skip_render();
+        const int32_t replay_frame = g_frame.source_replay_frame;
+        const bool synchronous = replay_control::synchronous_launch();
+        const bool unseen = replay_control::skip_render() ||
+                            (synchronous && frame_in_match(g_frame) && replay_control::before_launch_start(replay_frame));
         g_vertex_decoder.join();   // the frame's vertices are complete before anyone else sees them
         if (g_backend && !unseen) {
+          frame_record::observe(g_frame);
           host::perf::Scope submit_cost(host::perf::Stage::Submit);
           g_backend->submit_and_recycle(g_frame);
+          replay_control::note_drawn_frame(replay_frame);
+          if (synchronous && replay_control::launch_end_frame(replay_frame)) host::request_exit(0);
         }   // hands over the buffers, returns recycled ones
         else g_frame.clear();
         if (unseen) g_discontinuity = g_hard_cut = true;
         g_texture_snapshots.end_frame();
-        g_dl_calls.clear(); g_immediate_draws.clear(); g_native_object_scopes.clear(); g_native_draw_scopes.clear(); native_pose_bridge_frame_reset(); finish_observed_frame();
+        g_dl_calls.clear(); g_immediate_draws.clear(); g_native_object_scopes.clear(); g_native_draw_scopes.clear(); native_pose_bridge_frame_reset();
         g_rtx_state.reset();   // its indices pointed into the frame just handed on
-        host::note_frame_submitted();   // the game now only waits for the retrace (audio pacing, host.cpp)
       }
       break;
     }
@@ -994,6 +904,16 @@ void xf_indexed_load(uint32_t op, uint32_t value) {
 size_t parse_command(const uint8_t* d, size_t len);
 
 void run_display_list(uint32_t addr, uint32_t size) {
+  // A list that calls itself, or a chain of calls, would recurse until the stack runs out. The
+  // console's command processor does not run a call inside a list at all (Dolphin skips one as a
+  // recursive display list); here a few levels run and the rest are skipped, logged once.
+  static int depth = 0;
+  if (depth >= 8) {
+    static bool reported = false;
+    if (!reported) { reported = true; host::log("gx: display list %08X called 8 lists deep; the call is skipped", addr); }
+    return;
+  }
+  struct Depth { Depth() { ++depth; } ~Depth() { --depth; } } level;
   const uint8_t* p = host::try_ptr(addr, size);
   if (!p) { host::log("gx: display list outside RAM %08X+%X (parent %08X, vcd %08X/%08X)", addr, size, g_dl_addr, g_cp.reg[0x50], g_cp.reg[0x60]); return; }
   uint32_t saved_addr = g_dl_addr, saved_draw = g_dl_draw_ordinal, saved_call = g_dl_call_ordinal;
@@ -1129,12 +1049,10 @@ static size_t parse_command_inner(const uint8_t* d, size_t len) {
     g_native_stage_map = d[1];
     return 2;
   }
-  // Private token from the native online character select's camera (mncharsel.c), sent after the
-  // background, icons and panels (GX links 0 and 1) and before the coins and hands: the first one of
-  // a frame marks that place (Frame::under_hand_command).
   if (op == 0xF8) {
-    if (g_frame.under_hand_command < 0) g_frame.under_hand_command = (int32_t)g_frame.commands.size();
-    return 1;
+    if (len < 5) return incomplete(5);
+    g_native_fighter_tint = be32(d + 1);
+    return 5;
   }
   // Private token from native HSD_PObjDisp while owners are tracked: the PObj is an envelope draw.
   if (op == 0xF2) {
@@ -1222,37 +1140,7 @@ void set_hud_scales(int stocks_percent, int damage_percent, bool pal_stocks) {
   g_pal_stock_hud.store(pal_stocks, std::memory_order_relaxed);
 }
 
-void set_low_poly_fighters(bool on) { g_low_poly_fighters.store(on, std::memory_order_relaxed); }
-// Lightweight level 1 and up includes the low poly fighters.
-bool low_poly_fighters_active() {
-  // An exact look shows its disc's fighters as that disc does: Crystal's costumes are the full models
-  // with their face and outfit textures, so the low poly swap stays off for it.
-  const LookLive& look = look_live();
-  if (look.exact.load(std::memory_order_relaxed) && !look.exact_low_poly.load(std::memory_order_relaxed))
-    return g_low_poly_fighters.load(std::memory_order_relaxed);
-  // A look that keeps the full models (Silhouettes): the Lightweight level's low poly swap stays off.
-  if (look.full_models.load(std::memory_order_relaxed))
-    return g_low_poly_fighters.load(std::memory_order_relaxed) || retro_textures_active();
-  return g_low_poly_fighters.load(std::memory_order_relaxed) || lightweight_level() >= 1 || retro_textures_active();
-}
-
-static std::atomic<int> g_lightweight_level{0};
-static std::atomic<uint32_t> g_lw_drawn{0}, g_lw_skipped{0}, g_lw_last_drawn{0}, g_lw_last_skipped{0};
-void set_lightweight_level(int level) {
-  g_lightweight_level.store(std::clamp(level, 0, kLightweightLevels - 1), std::memory_order_relaxed);
-  look_live().lightweight.store((uint8_t)std::clamp(level, 0, kLightweightLevels - 1), std::memory_order_relaxed);
-}
-int lightweight_level() { return g_lightweight_level.load(std::memory_order_relaxed); }
-void lightweight_count(bool skipped) { (skipped ? g_lw_skipped : g_lw_drawn).fetch_add(1, std::memory_order_relaxed); }
-// Called once per submitted frame (lightweight_filter): the counts of the frame before become the
-// "last" ones, unless that frame drew nothing at all (a menu), so the hint keeps the last match's.
-void lightweight_publish_counts() {
-  const uint32_t drawn = g_lw_drawn.exchange(0, std::memory_order_relaxed), skipped = g_lw_skipped.exchange(0, std::memory_order_relaxed);
-  if (drawn + skipped == 0) return;
-  g_lw_last_drawn.store(drawn, std::memory_order_relaxed);
-  g_lw_last_skipped.store(skipped, std::memory_order_relaxed);
-}
-void arcade_debug(const Frame& f, const LightweightFilter& e) {
+void arcade_debug(const Frame& f, const MatchSceneFilter& e) {
   static const bool on = [] { const char* v = host::test_env::getenv("MELEE_TEST_ARCADE_LOG"); return v && *v == '1'; }();
   static uint32_t n = 0;
   if (!on || ++n != 200) return;
@@ -1267,45 +1155,15 @@ void arcade_debug(const Frame& f, const LightweightFilter& e) {
               d.skinned ? 1 : 0, d.owner_player, d.frustum_backdrop ? 1 : 0, vp[0], vp[1]);
   }
 }
-void lightweight_debug(const Frame& f, const LightweightFilter& e) {
-  static const bool on = [] { const char* v = host::test_env::getenv("MELEE_TEST_LIGHTWEIGHT_LOG"); return v && *v == '1'; }();
-  static const bool detail = [] { const char* v = host::test_env::getenv("MELEE_TEST_LIGHTWEIGHT_LOG"); return v && *v == '2'; }();
-  static uint32_t n = 0;
-  if ((!on && !detail) || e.level < 2 || (n++ % 600) != 0) return;
-  uint32_t world = 0, skinned = 0, owned = 0, other_camera = 0;
-  float zmin = 1e30f, zmax = -1e30f;
-  for (const auto& d : f.draws) {
-    if (!lightweight_world_draw(e, d)) { ++other_camera; continue; }
-    ++world;
-    if (d.skinned) { ++skinned; continue; }
-    if (d.owner_player != 0xFF) { ++owned; continue; }
-    if (d.first_vertex + (size_t)d.vertex_count > f.vertices.size()) continue;
-    float back = 1e30f, front = -1e30f;
-    for (uint32_t i = 0; i < d.vertex_count; ++i) {
-      const float z = lightweight_view_z(d, f.vertices[d.first_vertex + i]);
-      back = std::min(back, z); front = std::max(front, z);
-    }
-    zmin = std::min(zmin, back); zmax = std::max(zmax, front);
-    if (detail && !lightweight_background(e, f, d))   // MELEE_TEST_LIGHTWEIGHT_LOG=2: every stage piece that stays
-      host::log("lightweight: kept draw %zu, %u vertices, z %.1f..%.1f, stage map %d%s", (size_t)(&d - f.draws.data()), d.vertex_count,
-                back, front, d.stage_map == 0xFF ? -1 : (int)(d.stage_map & 0x3F), (d.stage_map != 0xFF && (d.stage_map & 0x80)) ? " scenery" : "");
-  }
-  host::log("lightweight: draws %zu, world %u (skinned %u, owned %u), other cameras %u, fighters %s at z %.1f, stage z %.1f..%.1f",
-            f.draws.size(), world, skinned, owned, other_camera, e.have_fighters ? "found" : "none", e.fighter_far, zmin, zmax);
-}
-int8_t& lightweight_skip_slot(const Frame& f, size_t index, int level) {
+int8_t& arcade_backdrop_skip_slot(const Frame& f, size_t index) {
   static const Frame* frame = nullptr;
   static uint64_t sequence = ~0ull;
-  static int at_level = -1;
   static std::vector<int8_t> slots;
-  if (frame != &f || sequence != f.sequence || at_level != level || slots.size() != f.draws.size()) {
-    frame = &f; sequence = f.sequence; at_level = level;
+  if (frame != &f || sequence != f.sequence || slots.size() != f.draws.size()) {
+    frame = &f; sequence = f.sequence;
     slots.assign(f.draws.size(), (int8_t)-1);
   }
   return slots[index];
-}
-LightweightCounts lightweight_last_counts() {
-  return {g_lw_last_drawn.load(std::memory_order_relaxed), g_lw_last_skipped.load(std::memory_order_relaxed)};
 }
 std::atomic<bool> g_fod_reflections{true};
 void set_fod_reflections(bool on) { g_fod_reflections.store(on, std::memory_order_relaxed); }
@@ -1315,26 +1173,36 @@ void set_css_background_free(bool on) { g_css_background_free.store(on, std::mem
 bool css_background_free_active() { return g_css_background_free.load(std::memory_order_relaxed); }
 void set_player_tags_always(bool on) { g_player_tags_always.store(on, std::memory_order_relaxed); }
 bool player_tags_always_active() { return g_player_tags_always.load(std::memory_order_relaxed); }
+#define SHIELD_RGB(name, r, g, b) {r, g, b},
 const uint8_t kShieldColorRgb[kShieldColorCount][3] = {
-    {0xF2, 0x59, 0x59}, {0x66, 0x66, 0xFF}, {0xFF, 0xBF, 0x40}, {0x4D, 0xE6, 0x4D}, {0x4D, 0xE6, 0xE6},
-    {0xF2, 0x59, 0xF2}, {0xFF, 0x9C, 0x00}, {0xAF, 0xFF, 0x25}, {0xFF, 0x76, 0xFA}, {0xA0, 0x49, 0xE2},
+    MU_CSS_SHIELD_PALETTE(SHIELD_RGB)
+    {0xFF, 0x9C, 0x00}, {0xAF, 0xFF, 0x25}, {0xFF, 0x76, 0xFA}, {0xA0, 0x49, 0xE2},
     {0x5E, 0x1C, 0xF2}, {0x65, 0x00, 0x00}, {0x18, 0x44, 0x18}, {0x14, 0x23, 0x94}, {0x50, 0x37, 0x06},
     {0xDD, 0xDD, 0xDD}, {0x33, 0x33, 0x33}, {0x80, 0x80, 0x80},
 };
+#undef SHIELD_RGB
+#define SHIELD_NAME(name, r, g, b) name,
 const char* const kShieldColorNames[kShieldColorCount] = {
-    "Red", "Blue", "Yellow", "Green", "Cyan", "Magenta", "Orange", "Lime", "Pink",
+    MU_CSS_SHIELD_PALETTE(SHIELD_NAME)
+    "Orange", "Lime", "Pink",
     "Purple", "Indigo", "Dark red", "Dark green", "Dark blue", "Brown", "White", "Dark gray", "Gray",
 };
+#undef SHIELD_NAME
 std::atomic<uint32_t> g_shield_colors[5] = {};   // P1 to P4, then the online one
 void set_shield_colors(const uint32_t ports[4], uint32_t online) {
   for (int i = 0; i < 4; ++i) g_shield_colors[i].store(ports[i] & 0x1FFFFFFu, std::memory_order_relaxed);
-  g_shield_colors[4].store(online & 0x1FFFFFFu, std::memory_order_relaxed);
+  g_shield_colors[4].store(online, std::memory_order_relaxed);
 }
-// Online, "Online (you)" is the player's colour; left empty, the P1 colour (the port a player uses in
-// Training) is theirs online too. A player who set only that one saw the plain red shield online.
+uint32_t shield_color_preference(int profile) {
+  return g_shield_colors[profile].load(std::memory_order_relaxed);
+}
+bool set_shield_color_preference(int profile, uint32_t color) {
+  return g_shield_colors[profile].exchange(color, std::memory_order_relaxed) != color;
+}
 uint32_t shield_color_online() {
-  const uint32_t online = g_shield_colors[4].load(std::memory_order_relaxed);
-  return (online & 0x1000000u) ? online : g_shield_colors[0].load(std::memory_order_relaxed);
+  const uint32_t online = shield_color_preference(4);
+  if (online == kShieldPortColor) return 0;
+  return online ? online : shield_color_preference(0);
 }
 uint32_t shield_color(int slot) {
   if (slot < 0 || slot >= 4) return 0;
@@ -1342,7 +1210,7 @@ uint32_t shield_color(int slot) {
     if (slot == slippi::online::local_player_slot()) return shield_color_online();
     return slippi::online::remote_shield_color(slot);
   }
-  return g_shield_colors[slot].load(std::memory_order_relaxed);
+  return shield_color_preference(slot);
 }
 std::atomic<uint32_t> g_arcade_display[(int)ArcadeSource::Count] = {};
 void set_arcade_display(ArcadeSource source, uint32_t bits) {
@@ -1379,14 +1247,6 @@ void set_native_hud_extras(int slot, int nana_damage, int team) {
   out.team = team >= 0 && team <= 3 ? team : -1;
 }
 
-void set_native_hud_pro_tag(int slot, float dx, float width) {
-  if (slot < 0 || slot >= 4) return;
-  auto& out = g_native_hud[slot];
-  const bool ok = std::isfinite(dx) && std::isfinite(width) && width > 0 && width < 60 && dx >= 0 && dx < 80;
-  out.pro_icon_dx = ok ? dx : 0;
-  out.pro_icon_width = ok ? width : 0;
-}
-
 void set_native_hud_combo(int slot, int link, float percent, bool stunned) {
   if (slot < 0 || slot >= 4) return;
   auto& out = g_native_hud[slot];
@@ -1398,8 +1258,10 @@ void set_native_hud_combo(int slot, int link, float percent, bool stunned) {
 uint32_t hud_scales_packed() {
   const auto clamp_percent = [](int p) { return (uint32_t)std::clamp(p, 75, 175); };
   return clamp_percent(g_stock_hud_scale.load(std::memory_order_relaxed)) |
-         clamp_percent(g_damage_hud_scale.load(std::memory_order_relaxed)) << 8;
+         clamp_percent(g_damage_hud_scale.load(std::memory_order_relaxed)) << 8 |
+         (g_hide_percents.load(std::memory_order_relaxed) ? 1u << 16 : 0u);
 }
+void set_hide_percents(bool on) { g_hide_percents.store(on, std::memory_order_relaxed); }
 
 bool supports_game_reset() { return !g_backend || g_backend->supports_game_reset(); }
 
@@ -1423,10 +1285,10 @@ std::function<void()> capture_boot_state() {
     g_bp_mask = mask; g_buf = fifo; g_buf_pos = pos; g_parse_need = need;
     g_tmem_generation = tmem_generation; g_fifo_batch = fifo_batch; g_frame_sequence = sequence;
     g_frame = frame; g_texture_snapshots.clear();
-    g_stock_roots = {}; g_damage_roots = {}; g_native_hud = {};
+    g_native_hud = {};
     g_native_pose_scopes.clear(); g_native_pose_skinned_scopes.clear(); g_native_pose_scope_ids.clear();
     g_native_draw_scopes.clear(); g_native_object_scopes.clear();
-    g_native_owner = 0xFF; g_native_skinned = false;
+    g_native_owner = 0xFF; g_native_skinned = false; g_native_fighter_tint = 0;
     g_native_draw_audit.reset(false);
     mark_discontinuity();
   };
@@ -1506,12 +1368,18 @@ void set_native_pose_capture_enabled(bool enabled) {
     g_native_pose_scope_ids.clear();
   }
 }
-void set_native_owner_source(bool native) { g_native_owner_source = native; g_native_owner = 0xFF; g_native_stage_map = 0xFF; g_native_skinned = false; }
+void reset_native_render_owners() {
+  g_native_owner = 0xFF;
+  g_native_stage_map = 0xFF;
+  g_native_skinned = false;
+  g_native_fighter_tint = 0;
+}
 static std::atomic<bool> g_authored_capture_wanted{true};
 void set_authored_capture_wanted(bool wanted) { g_authored_capture_wanted.store(wanted, std::memory_order_relaxed); }
 bool authored_capture_wanted() { return g_authored_capture_wanted.load(std::memory_order_relaxed); }
 bool native_pose_capture_enabled() {
-  return g_native_pose_capture_enabled.load(std::memory_order_relaxed) && authored_capture_wanted();
+  return (g_native_pose_capture_enabled.load(std::memory_order_relaxed) && authored_capture_wanted()) ||
+         replay_control::presentation_period() > 0.0;
 }
 void native_pose_snapshot(const MuNativePoseSnapshot* snapshot) {
   if (!snapshot || !native_pose_capture_enabled()) return;

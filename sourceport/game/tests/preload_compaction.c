@@ -40,6 +40,8 @@ void mu_addr32_failed(const void* p, const char* file, int line)
     (void) p; (void) file; (void) line;
     __builtin_trap();
 }
+/* The data-block ring (shim/mu_data_guard.c) is not part of this fixture. */
+void mu_archive_note_block(const void* data, mu_u32 size) { (void) data; (void) size; }
 int HSD_DevComRequest(int a, uintptr_t b, uintptr_t c, size_t d, int e,
                      int f, HSD_DevComCallback g, uintptr_t h)
 {

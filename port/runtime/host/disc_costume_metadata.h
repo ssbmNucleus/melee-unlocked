@@ -1,5 +1,4 @@
-// Read-only costume and portrait metadata from m-ex archives. No mod code is executed.
-// Layouts: akaneia/mexTool Core/MEX.cs and Ploaj/HSDLib HSDRaw/MEX.
+// Read-only archive validation for installed cosmetic assets.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include <algorithm>
@@ -35,6 +34,15 @@ public:
     if (it == symbols.end()) return false;
     *target = it->second;
     return true;
+  }
+  // The root whose name ends with `suffix` ("_Share_joint", "DataTable"), the first in name order.
+  bool root_ending(const std::string& suffix, uint32_t* target) const {
+    for (const auto& [name, at] : symbols)
+      if (name.size() >= suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
+        *target = at;
+        return true;
+      }
+    return false;
   }
   bool string(uint32_t at, std::string* out) const {
     out->clear();
@@ -73,99 +81,5 @@ public:
     return true;
   }
 };
-
-struct MexCostume {
-  std::string family;
-  uint32_t external = 0, costume = 0;
-  uint32_t internal = 0;   // m-ex internal fighter id (its stock icon column)
-  std::string joint, matanim;
-  uint32_t visibility = 0;
-};
-using MexCostumes = std::map<std::string, MexCostume>;  // lower-case file name -> explicit costume row
-
-inline bool mex_costumes(const std::vector<uint8_t>& bytes, MexCostumes* out) {
-  out->clear();
-  Archive dat(bytes);
-  uint32_t root, meta, fighter, mapping, info, files;
-  if (!dat.parse() || !dat.root("mexData", &root) || !dat.bounds(root, 12) ||
-      !dat.pointer(root, &meta) || !dat.bounds(meta, 12) || dat.byte(meta) != 1 ||
-      !dat.pointer(root + 8, &fighter) || !dat.bounds(fighter, 24) ||
-      !dat.pointer(fighter + 12, &mapping) || !dat.pointer(fighter + 16, &info) ||
-      !dat.pointer(fighter + 20, &files)) return false;
-  const uint32_t internal_count = dat.word(meta + 4), external_count = dat.word(meta + 8);
-  if (!internal_count || internal_count > 512 || !external_count || external_count > 512 ||
-      !dat.bounds(mapping, uint64_t(external_count) * 3) || !dat.bounds(info, uint64_t(external_count) * 4) ||
-      !dat.bounds(files, uint64_t(internal_count) * 4)) return false;
-  // m-ex external IDs include Sheik at 19; the retail portrait animation omits her column.
-  static constexpr const char* codes[] = {"Ca", "Dk", "Fx", "Gw", "Kb", "Kp", "Lk", "Lg", "Mr", "Ms", "Mt", "Ns", "Pe",
-                                        "Pk", "Pp", "Pr", "Ss", "Ys", "Zd", "Sk", "Fc", "Cl", "Dr", "Fe", "Pc", "Gn"};
-  static constexpr uint8_t kinds[] = {2, 3, 1, 24, 4, 5, 6, 17, 0, 18, 16, 8, 9, 12, 10, 15, 13, 14, 19, 7, 22, 20, 21, 26, 23, 25};
-  MexCostumes found;
-  std::set<std::string> ambiguous;
-  for (uint32_t ext = 0; ext < external_count && ext < 26; ++ext) {
-    const uint32_t kind = dat.byte(mapping + ext * 3), count = dat.byte(info + ext * 4);
-    if (kind != kinds[ext] || kind >= internal_count || !count) continue;  // added/replaced fighters need their own code
-    uint32_t list;
-    if (count > 64 || !dat.pointer(files + kind * 4, &list) || !dat.bounds(list, uint64_t(count) * 16)) return false;
-    for (uint32_t costume = 0; costume < count; ++costume) {
-      uint32_t name;
-      std::string file;
-      if (!dat.pointer(list + costume * 16, &name) || !dat.string(name, &file)) return false;
-      // Names select a file already found in this pack; never open a path supplied by the archive.
-      if (file.size() < 7 || file.find_first_of("/\\:") != std::string::npos || file.find("..") != std::string::npos) continue;
-      for (char& c : file) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-      MexCostume row{codes[ext], ext, costume};
-      row.internal = kind;
-      row.visibility = dat.word(list + costume * 16 + 12);
-      for (const auto field : {std::make_pair(4u, &row.joint), std::make_pair(8u, &row.matanim)}) {
-        uint32_t symbol;
-        if (dat.pointer(list + costume * 16 + field.first, &symbol) && !dat.string(symbol, field.second)) return false;
-      }
-      const auto inserted = found.emplace(file, std::move(row));
-      if (!inserted.second && (inserted.first->second.external != ext || inserted.first->second.costume != costume)) ambiguous.insert(file);
-    }
-  }
-  for (const auto& file : ambiguous) found.erase(file);
-  *out = std::move(found);
-  return true;
-}
-
-// Only the archive's exported names change. Data, model objects, relocations and external
-// references keep their original values; the source ISO is never modified.
-inline bool alias_roots(const std::vector<uint8_t>& bytes, const std::map<std::string, std::string>& aliases,
-                        std::vector<uint8_t>* out) {
-  out->clear();
-  Archive dat(bytes);
-  if (aliases.empty() || aliases.size() > 2 || !dat.parse()) return false;
-  auto raw = [&](size_t at) {
-    const uint8_t* p = bytes.data() + at;
-    return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
-  };
-  const uint64_t roots = raw(12), references = raw(16);
-  const uint64_t table = 32ull + raw(4) + uint64_t(raw(8)) * 4, names = table + (roots + references) * 8;
-  std::vector<uint8_t> rewritten(bytes.begin(), bytes.begin() + size_t(names));
-  auto put = [&](size_t at, uint32_t value) {
-    for (int i = 0; i < 4; ++i) rewritten[at + i] = uint8_t(value >> (24 - i * 8));
-  };
-  std::set<std::string> exports, used;
-  for (uint64_t i = 0; i < roots + references; ++i) {
-    const uint64_t at = names + raw(size_t(table + i * 8 + 4));
-    if (at >= bytes.size()) return false;
-    const char* name = reinterpret_cast<const char*>(bytes.data() + at);
-    const size_t length = strnlen(name, bytes.size() - size_t(at));
-    if (!length || length > 255 || length == bytes.size() - at) return false;
-    std::string symbol(name, length);
-    const auto alias = aliases.find(symbol);
-    if (i < roots && alias != aliases.end()) { used.insert(symbol); symbol = alias->second; }
-    if (symbol.empty() || symbol.size() > 255 || (i < roots && !exports.insert(symbol).second)) return false;
-    for (unsigned char c : symbol) if (c < 32 || c > 126) return false;
-    put(size_t(table + i * 8 + 4), uint32_t(rewritten.size() - names));
-    rewritten.insert(rewritten.end(), symbol.begin(), symbol.end()); rewritten.push_back(0);
-  }
-  if (used.size() != aliases.size() || rewritten.size() > 64ull * 1024 * 1024) return false;
-  put(0, uint32_t(rewritten.size()));
-  *out = std::move(rewritten);
-  return true;
-}
 
 }  // namespace host::cosmetics::disc_metadata

@@ -1,6 +1,5 @@
 // Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026)
 #pragma once
-#if MU_SQUAD
 #include "../abi/mu_host.h"
 #include <algorithm>
 #include <cstdio>
@@ -92,4 +91,3 @@ inline void write(FILE* file, const Row& row) {
   std::fprintf(file, ",%08X,%08X\n", state.scene_major, state.match_frame);
 }
 } // namespace host::squad_digest
-#endif

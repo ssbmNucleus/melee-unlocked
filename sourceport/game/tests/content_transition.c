@@ -3,6 +3,10 @@
  * the callback sequence into a test that would still pass if the real major boundary moved. */
 #include <melee/gm/types.h>
 #include <melee/lb/lbdvd.h>
+#include <mu_archive_scope.h>
+#include <mu_commands.h>
+#include <mu_match_content.h>
+#include <mu_stage_select_extension.h>
 #include <mu_tmce_event.h>
 #include <placeholder.h>
 #include <stdio.h>
@@ -20,17 +24,17 @@ struct stateMachine {
 static struct stateMachine state_machine;
 struct gmMainLib_8046B0F0_t gmMainLib_8046B0F0;
 
-static int host_view, next_view = -1, releases, resets, unload_done, failures;
-static int active_mode;
+static int failures;
 static char callbacks[128];
 static int callback_count;
-static int skin_commands, skin_reloads;
+static int match_commands, archive_reloads, archive_commands, variant_result, variant_sound;
+static const char* stage_path = "GrNBa.dat";
 int Stage_8022519C(int stage) { return stage; }
-const char* mu_ground_stage_file(int stage) { (void)stage; return "GrNBa.dat"; }
+const char* mu_ground_stage_file(int stage) { (void)stage; return stage_path; }
 size_t lbFileGetSize(const char* name) { (void)name; return 4096; }
 int gm_801641CC(void) { return 31; }
-void lbDvd_8001823C(void) { ++skin_reloads; }
-extern void mu_stage_skin_match(int stage);
+void lbDvd_8001823C(void) { ++archive_reloads; }
+void lbAudioAx_80024030(int sound) { variant_sound = sound; }
 
 static void check(int ok, const char* what)
 {
@@ -45,53 +49,60 @@ static void note(char event)
 int mu_online_abi_command(unsigned int command, const unsigned char* payload, unsigned int size,
                           unsigned char* response, unsigned int capacity, unsigned int* response_size)
 {
-    if (command == 0xFD) {
-        check(size == 10 && strcmp((const char*)payload,"GrNBa.dat")==0, "stage match command names the selected stage");
-        ++skin_commands; response[0]=1; *response_size=1; return 0;
+    if (command == MU_CMD_NAMED_ARCHIVE_SCOPE) {
+        static const char path[] = "Fixture.dat";
+        check(capacity == 4096 && size == sizeof path &&
+              payload[0] == (archive_commands ? MU_NAMED_ARCHIVE_END : MU_NAMED_ARCHIVE_BEGIN) &&
+              memcmp(payload + 1, path, sizeof path - 1) == 0, "scope sends one op and path without a NUL");
+        ++archive_commands;
+        *response_size = 0;
+        return 0;
     }
-    check(command == 0xF5 && size == 1 && capacity >= 1, "content command ABI");
-    if (*payload != 0xFE) host_view = *payload != 0xFF;
-    response[0] = (unsigned char) host_view;
-    *response_size = 1;
-    return 0;
+    if (command == MU_CMD_STAGE_VARIANT) {
+        check(size == 10 && *payload == 1 && memcmp(payload + 1, "GrNBa.dat", 9) == 0,
+              "stage select sends a direction and archive path");
+        response[0] = (unsigned char) variant_result;
+        *response_size = 1;
+        return 0;
+    }
+    if (command == MU_CMD_MATCH_CONTENT) {
+        if (payload[0] == MU_MATCH_CONTENT_QUERY) {
+            note('Q');
+            response[0] = response[1] = response[2] = 0;
+            response[3] = 17;
+            *response_size = 4;
+        } else {
+            if (payload[0] == MU_MATCH_CONTENT_BEGIN) {
+                const char* path = *stage_path == '/' ? stage_path + 1 : stage_path;
+                check(size == 3 + strlen(path) && payload[1] == 0 && payload[2] == 31 &&
+                      memcmp(payload + 3, path, strlen(path)) == 0, "match request names the selected stage");
+                ++match_commands;
+            } else if (payload[0] == MU_MATCH_CONTENT_END) {
+                note('E');
+            }
+            response[0] = payload[0] == MU_MATCH_CONTENT_BEGIN;
+            *response_size = 1;
+        }
+        return 0;
+    }
+    check(0, "unexpected content command");
+    return -1;
 }
 void OSReport(char* fmt, ...) { (void) fmt; }
-void lbDvd_80018CF4(int heaps)
-{
-    check(heaps == 0, "all preload heaps are released");
-    check(unload_done, "release runs after the previous major unload");
-    ++releases;
-    note('D');
-}
-void lbDvd_80018F68(void)
-{
-    check(releases == resets + 1, "release precedes metadata reset exactly once");
-    ++resets;
-    note('R');
-}
 void lbDvd_80018F58(bool preloaded) { (void) preloaded; }
-void mu_practice_enter_mode(int mode) { active_mode = mode; }
+void mu_practice_enter_mode(int mode) { (void)mode; }
+void mu_training_queue_begin_major(int mode) { (void)mode; }
 int mu_practice_resolve_pending_mode(int requested) { return requested; }
-void mu_mex_boot(void)
-{
-    if (active_mode == GM_MENU) {
-        check(host_view == 0, "menu uses the offline view before m-ex registry load");
-    }
-}
+void mu_mex_boot(void) {}
+void mu_audio_follow_view(void) { note('S'); }
 void mu_tmce_boot(void) {}
 int mu_tmce_active(void) { return 0; }
 void mu_tmce_ev_scene_lists(int active) { (void) active; }
-int mu_css_origin_resume(int bit) { (void) bit; return 0; }
 
-static void old_load(void) { unload_done = 0; note('A'); }
-static void new_load(void) { unload_done = 0; note('B'); }
-static void menu_load(void)
-{
-    check(host_view == 0, "menu's first load sees the offline view");
-    unload_done = 0; note('M');
-    mu_content_mode(-1); /* The real menu prep's later, now-idempotent return-from-online call. */
-}
-static void major_unload(void) { unload_done = 1; note('U'); }
+static void old_load(void) { note('A'); }
+static void new_load(void) { note('B'); }
+static void menu_load(void) { note('M'); }
+static void major_unload(void) { note('U'); }
 static GameMode old_mode = { .kind = GM_TRAINING, .on_load = old_load, .on_unload = major_unload };
 static GameMode new_mode = { .kind = GM_HANYU_CSS, .on_load = new_load, .on_unload = major_unload };
 static GameMode menu_mode = { .kind = GM_MENU, .on_load = menu_load, .on_unload = major_unload };
@@ -102,67 +113,47 @@ static GameMode* findMode(u8 kind)
 }
 static void gm_801A4014(GameMode* mode)
 {
-    if (next_view >= 0) {
-        int before = releases;
-        mu_content_mode(next_view ? 1 : -1);
-        check(releases == before, "requesting a view leaves the active major's preloads intact");
-        next_view = -1;
-    }
     state_machine.routing.pending_mode = mode->kind == GM_TRAINING ? GM_HANYU_CSS : GM_TRAINING;
     state_machine.pending_mode_change = true;
 }
 
 #include "content_major_runner.h"
 
+void mu_preload_retire_entry(int entry)
+{
+    check(entry == 17, "the leased entry is retired before the lease ends");
+    note('R');
+}
+
 int main(void)
 {
-    u8 next;
-    next_view = 1;
-    next = runGameMode(GM_TRAINING);
-    check(next == GM_HANYU_CSS && releases == 0 && resets == 0,
-          "initial view and in-major request do not release archives");
+    const u8 next = runGameMode(GM_TRAINING);
+    check(next == GM_HANYU_CSS, "the training major requests the next mode");
     runGameMode(next);
-    check(releases == 1 && resets == 1 && strcmp(callbacks, "AUDRBU") == 0,
-          "old unload, full release/reset, new load callback order");
-
-    callbacks[0] = '\0'; callback_count = 0;
-    runGameMode(GM_HANYU_CSS);
-    check(releases == 1 && resets == 1 && strcmp(callbacks, "BU") == 0,
-          "another major with the same view does not reset archives");
-
-    callbacks[0] = '\0'; callback_count = 0;
-    next_view = 0;
-    next = runGameMode(GM_HANYU_CSS);
-    runGameMode(next);
-    check(releases == 2 && resets == 2 && strcmp(callbacks, "BUDRAU") == 0,
-          "returning to the mod view resets once after the online major unload");
-
-    callbacks[0] = '\0'; callback_count = 0;
-    mu_content_begin_major(GM_TRAINING);
-    mu_content_begin_major(GM_TRAINING);
-    check(releases == 2 && resets == 2 && callback_count == 0,
-          "repeated queries of the applied view are inert");
-
-    callbacks[0] = '\0'; callback_count = 0;
-    next_view = 1;
-    runGameMode(GM_TRAINING);
-    runGameMode(GM_HANYU_CSS);
-    check(releases == 3 && resets == 3 && host_view == 1,
-          "another online handoff establishes the retail preload lifetime");
-    callbacks[0] = '\0'; callback_count = 0;
     runGameMode(GM_MENU);
-    check(releases == 4 && resets == 4 && strcmp(callbacks, "DRMU") == 0 && host_view == 0,
-          "online-to-menu return selects mod view and resets before any menu load");
-
-    callbacks[0] = '\0'; callback_count = 0;
-    next_view = 1;
-    runGameMode(GM_TRAINING);
-    runGameMode(GM_DEBUG_VS);
-    check(releases == 5 && resets == 5 && host_view == 1,
-          "online DebugVS harness retains its explicitly requested retail view");
-    mu_stage_skin_match(-1); mu_stage_skin_match(0x148);
-    check(skin_commands==0 && skin_reloads==0,"invalid stages cannot request a skin reload");
-    mu_stage_skin_match(31);
-    check(skin_commands==1 && skin_reloads==1,"new match applies stage skin before the DVD preload");
+    check(strcmp(callbacks, "QRESAUQRESBUQRESMU") == 0,
+          "after unload, retire and end the previous stage lease, refresh banks and load the new major");
+    mu_match_content_begin(-1); mu_match_content_begin(0x148);
+    check(match_commands==0 && archive_reloads==0,"invalid stages cannot request a reload");
+    mu_match_content_begin(31);
+    check(match_commands==1 && archive_reloads==1,"the new entry invalidates the DVD cache before preload");
+    check(!mu_stage_select_cycle_variant(31, 1) && !variant_sound && archive_reloads == 1,
+          "an absent provider leaves stage-select input alone");
+    variant_result = MU_STAGE_VARIANT_UNCHANGED;
+    check(mu_stage_select_cycle_variant(31, 1) && variant_sound == 3 && archive_reloads == 1,
+          "a refused variant keeps the old archive and plays the error sound");
+    variant_result = MU_STAGE_VARIANT_CHANGED;
+    check(mu_stage_select_cycle_variant(31, 1) && variant_sound == 2 && archive_reloads == 2,
+          "a new variant invalidates the cache before playing the success sound");
+    stage_path = "/stage-archive-fixture/alternate/GrNBa.dat";
+    mu_match_content_begin(31);
+    check(match_commands == 2 && archive_reloads == 3, "long paths can still select a local appearance");
+    mu_content_begin_archive(NULL);
+    mu_content_begin_archive("");
+    mu_content_begin_archive("a234567890123456789012345678901234");
+    check(archive_commands == 0, "invalid path lengths send no scope command");
+    mu_content_begin_archive("Fixture.dat");
+    mu_content_end_archive("Fixture.dat");
+    check(archive_commands == 2, "native helper brackets the archive load");
     return failures ? 1 : 0;
 }

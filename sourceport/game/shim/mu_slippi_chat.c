@@ -8,13 +8,14 @@
  * the CSS data table's MSRB), the chat-window byte and the sounds; and the module's Zelda/Sheik
  * selector (slpCSS sheik_selector joint under the CSS portrait). Constants, orderings and object
  * setups follow the module's disassembly (GObj classes, links, priorities, frame counts, positions,
- * colours, the SIS string it builds for a bubble). Rank display (E3/E4) is not ported: Melee
- * Unlocked has no Ranked play.
+ * colors, the SIS string it builds for a bubble).
  *
  * mncharsel.c calls mu_slippi_chat_enter at the end of mnCharSel_Scene_OnEnter and
  * mu_slippi_chat_frame at the end of mnCharSel_Scene_OnFrame. Nothing runs unless
  * mu_slippi_menus_enabled() and the online CSS predicate hold.
  */
+#include "mu_slippi_character_select.h"
+#include "mu_slippi_chat.h"
 #include <string.h>
 #include <melee/gm/gm_1601.h>
 #include <melee/gm/gmtoulib.h>
@@ -37,33 +38,32 @@
 #include <sysdolphin/baselib/mobj.h>
 #include <sysdolphin/baselib/sislib.h>
 #include <mu_native.h>
-
+#include <mu_commands.h>
+#include <mu_wire.gen.h>   /* the channel's layouts, generated from mu_wire.toml */
+#include <mu_wire_calls.h>
+#include <mu_css_selector.h>
+#include <mu_display_menu.h>
+#include <mu_slippi_css_data.h>
+#include <mu_chat_settings.h>
+#include "mu_test_env.h"
 enum {
-    CMD_GET_PLAYER_SETTINGS = 0xC3,
     CHAT_PLAYERS = 4,
-    CHAT_MESSAGES = 16,
-    CHAT_MESSAGE_LEN = 51,
+    CHAT_MESSAGES = MU_CHAT_SLOTS,
+    CHAT_MESSAGE_LEN = MU_CHAT_TEXT_BYTES,
     CHAT_WINDOW_FRAMES = 150,          /* 2.5 s without input closes the window */
     CHAT_ALLOW_COMMAND_FRAMES = 12,    /* 0.2 s between two sends */
     CHAT_FRAMES = 20,                  /* bubble show/hide animation length */
     NOTIFICATION_SET_LENGTH = 10,
     CHAT_MAX_PLAYER_MESSAGES = 4,
     CHAT_MESSAGE_ID_DISABLED = 0x10,
+    CHAT_OVERLAY_LINK = 3,             /* above the CSS hand on this link at priority 0x80 */
+    CHAT_OVERLAY_PRIORITY = 0x81,
     SND_OPEN_WINDOW = 2,               /* common sounds */
     SND_BLOCK_MESSAGE = 3,
     SND_NEW_MESSAGE = 0xB7,            /* global sound id */
     SYSTEXT_SIZE = 400,
     CHAR_MAP_SIZE = 287,
     /* MSRB (console layout, MuMatchState.raw) */
-    MSRB_MM_STATE = 0,
-    MSRB_LOCAL_IDX = 3,
-    MSRB_USR_CHAT = 10,
-    MSRB_OPP_CHAT = 11,
-    MSRB_CHAT_PLAYER = 12,
-    MSRB_LOCAL_NAME = 15,
-    MSRB_P1_NAME = 46,
-    MSRB_NAME_LEN = 31,
-    MSRB_SIZE = 1030,   /* MuMatchState.raw: Slippi 3.7.0's MSRB */
     MM_CONNECTION_SUCCESS = 4,
 };
 
@@ -78,32 +78,16 @@ enum {
     SIS_COMMON_CHAR = 0x20,
 };
 
-/* slpCSS symbol: chat_select is a struct whose first word is the window joint; chat_msg is a
- * joint set (joint, anims, matanims, shapeanims). */
-typedef struct ChatWindowDesc {
-    DISC_PTR(HSD_Joint) joint;
-} DISC_STRUCT ChatWindowDesc;
-
-typedef struct SlpCssChat {
-    DISC_PTR(ChatWindowDesc) chat_window;
-    DISC_PTR(DynamicModelDesc) chat_message;
-    DISC_PTR(void) mode;
-    DISC_PTR(void) connect_help;
-    DISC_PTR(void) rank_icons;
-    DISC_PTR(HSD_Joint) sheik_selector;
-} DISC_STRUCT SlpCssChat;
-
 typedef struct ChatWindowData {
     HSD_Text* text;
-    SlpCssChat* slpcss;
     int group_id;
     int frames_left;
     int delayed_frames;
+    unsigned ticket_revision;   /* the phrase table the window's text was built from */
 } ChatWindowData;
 
 typedef struct NotificationMessage {
     DynamicModelDesc* jobj_set;
-    int type;
     int state;
     u8* text_data;   /* SIS string the bubble text points into */
     HSD_Text* text;
@@ -114,8 +98,11 @@ typedef struct NotificationMessage {
     int message_id;
 } NotificationMessage;
 
-/* ExiSlippi_GetPlayerSettings_Response. The module allocates it per CSS load. */
+/* ExiSlippi_GetPlayerSettings_Response. The module allocates it per CSS load; here it is also read
+ * again whenever the match ticket changes (refresh_player_settings). */
 static u8 player_settings[CHAT_PLAYERS][CHAT_MESSAGES][CHAT_MESSAGE_LEN];
+static unsigned player_settings_revision;
+static int player_settings_loaded;
 
 static HSD_GObj* notifications_gobj;
 static HSD_GObj* chat_notifications_gobj;
@@ -125,6 +112,7 @@ static int notification_set[NOTIFICATION_SET_LENGTH];
 static int last_notification_id = -1;
 static int chat_local_count;
 static int chat_remote_count;
+static NotificationMessage* local_chat_notice;
 
 /* SysText's character tables as the module has them: CHAR_MAP (code points) and HEX_MAP
  * (Shift-JIS). Index i becomes the SIS "common character" i. */
@@ -192,9 +180,9 @@ static const char* const header_strings[4] = { "Page: Up", "Page: Left", "Page: 
 
 /* ---- shared state ---- */
 
-static SlpCssChat* slpcss(void)
+static SlpCss* slpcss(void)
 {
-    return (SlpCssChat*) mu_slippi_css_slpcss();
+    return (SlpCss*) mu_slippi_css_slpcss();
 }
 
 /* GetSlpCSSDT()->msrb: the CSS data table's copy, refreshed by FetchMatchInfo. */
@@ -206,7 +194,7 @@ static const u8* msrb(void)
 /* strlen on the console buffer: bounded by the end of the MSRB copy. */
 static int msrb_strlen(const u8* s)
 {
-    const u8* end = msrb() + MSRB_SIZE;
+    const u8* end = msrb() + MUW_MATCH_STATE_RX_SIZE;
     int n = 0;
     while (s + n < end && s[n] != 0) {
         n++;
@@ -216,7 +204,7 @@ static int msrb_strlen(const u8* s)
 
 static int msrb_strcmp(const u8* a, const u8* b)
 {
-    const u8* end = msrb() + MSRB_SIZE;
+    const u8* end = msrb() + MUW_MATCH_STATE_RX_SIZE;
     while (a < end && b < end && *a != 0 && *a == *b) {
         a++;
         b++;
@@ -227,14 +215,33 @@ static int msrb_strcmp(const u8* a, const u8* b)
     return (int) *a - (int) *b;
 }
 
-static int is_widescreen(void)
-{
-    return 0;   /* r13-0x5020: only Slippi's widescreen code sets it; the port never does */
-}
-
 static int is_connected(void)
 {
-    return msrb()[MSRB_MM_STATE] == MM_CONNECTION_SUCCESS;
+    return muw_match_state_rx_connection_state(msrb()) == MM_CONNECTION_SUCCESS;
+}
+
+static int chat_policy(void)
+{
+    u8 request[MUW_ONLINE_OPTION_TX_SIZE];
+    u8 reply[MUW_ONLINE_OPTION_RX_SIZE];
+    unsigned got = 0;
+    muw_online_option_tx_set_option(request, MUW_ONLINE_OPTION_OP_CHAT);
+    muw_online_option_tx_set_value(request, 0xFF);
+    if (mu_slippi_cmd(MU_CMD_ONLINE_OPTION, request, sizeof request, reply, sizeof reply, &got) != 0 ||
+        got < MUW_ONLINE_OPTION_RX_MIN_SIZE) {
+        return -1;
+    }
+    return muw_online_option_rx_value(reply);
+}
+
+static int chat_allowed(int policy)
+{
+    return mu_chat_allowed(policy, mu_slippi_state()->mode == MU_SLP_MODE_DIRECT);
+}
+
+int mu_slippi_chat_enabled(void)
+{
+    return chat_allowed(chat_policy());
 }
 
 /* GetRemotePlayerCount: names that are set and are not the local name. */
@@ -243,8 +250,8 @@ static int remote_player_count(void)
     const u8* m = msrb();
     int i, n = 0;
     for (i = 0; i < 4; i++) {
-        const u8* name = m + MSRB_P1_NAME + i * MSRB_NAME_LEN;
-        if (msrb_strlen(name) > 0 && msrb_strcmp(name, m + MSRB_LOCAL_NAME) != 0) {
+        const u8* name = muw_match_state_rx_player_name(m, i);
+        if (msrb_strlen(name) > 0 && msrb_strcmp(name, muw_match_state_rx_local_name(m)) != 0) {
             n++;
         }
     }
@@ -265,25 +272,45 @@ static int group_index(int group_id)
     }
 }
 
-/* GetChatText: the settings string of a group's message (by D-pad bit, or by 1-based index). */
-static const u8* chat_text(int group_id, int message_id, int player_idx, int use_message_index)
+/* Both nibbles in a received message are Slippi's original D-pad masks. */
+static const int direction_bits[] = {HSD_PAD_DPADUP, HSD_PAD_DPADLEFT, HSD_PAD_DPADRIGHT, HSD_PAD_DPADDOWN};
+
+/* A Direct ticket arrives while the CSS is up, so the table is not only read on entering it: the
+ * lists come from the ticket once there is one, and a bubble or the chat window must not use the
+ * profile's list for a seat the ticket gives other words. */
+static unsigned chat_ticket_revision(void)
 {
-    int index = message_id;
-    int slot;
-    if (!use_message_index) {
-        switch (message_id) {
-        case HSD_PAD_DPADUP: index = 1; break;
-        case HSD_PAD_DPADLEFT: index = 2; break;
-        case HSD_PAD_DPADRIGHT: index = 3; break;
-        case HSD_PAD_DPADDOWN: index = 4; break;
-        default: break;
-        }
+    unsigned char reply[MUW_CHAT_TICKET_RX_SIZE];
+    if (muw_call_chat_ticket(reply) != 0) return 0;
+    return muw_chat_ticket_rx_revision(reply);
+}
+
+static void refresh_player_settings(void)
+{
+    const unsigned revision = chat_ticket_revision();
+    unsigned got = 0;
+    if (player_settings_loaded && revision == player_settings_revision) return;
+    player_settings_loaded = 1;
+    player_settings_revision = revision;
+    if (mu_slippi_cmd(MU_CMD_GET_PLAYER_SETTINGS, NULL, 0, player_settings, sizeof player_settings, &got) != 0 ||
+        got != sizeof player_settings)
+    {
+        memset(player_settings, 0, sizeof player_settings);
+        return;
     }
-    slot = group_index(group_id) * 4 + (index - 1);
-    if (player_idx < 0 || player_idx >= CHAT_PLAYERS || slot < 0 || slot >= CHAT_MESSAGES) {
-        return (const u8*) "";   /* out of the console's table: never reached by valid ids */
+#ifndef NUCLEUS_PUBLIC_BUILD
+    if (revision != 0 && mu_test_getenv("MELEE_TEST_CHAT_TRACE")) {
+        OSReport("[chat] loaded ticket %u\n", revision);
     }
-    return player_settings[player_idx][slot];
+#endif
+}
+
+static const u8* chat_text(int group_id, int message_id, int player_idx)
+{
+    const int group = group_index(group_id);
+    const int index = group_index(message_id);
+    if (player_idx < 0 || player_idx >= CHAT_PLAYERS || group < 0 || index < 0) return (const u8*) "";
+    return player_settings[player_idx][group * MU_CHAT_DIRECTIONS + index];
 }
 
 /* FG_CreateSubtext without outlines. The module passes the string as the format; "%s" keeps a
@@ -302,18 +329,25 @@ static int create_subtext(HSD_Text* t, const GXColor* color, const char* s, f32 
 static HSD_Text* create_chat_window_text(int group_id)
 {
     const u8* m = msrb();
-    HSD_Text* text = HSD_SisLib_803A6754(0, 0);
+    sislib_UnkAlloc3* canvas = HSD_SisLib_804D797C;
+    const u8 link = canvas->xE, priority = canvas->xF;
+    HSD_Text* text;
     f32 x, label_x;
     int i, gi;
     char title[30];
 
+    canvas->xE = CHAT_OVERLAY_LINK;
+    canvas->xF = CHAT_OVERLAY_PRIORITY + 1;
+    text = HSD_SisLib_803A6754(0, 0);
+    canvas->xE = link;
+    canvas->xF = priority;
     text->default_kerning = 1;
     text->default_alignment = 0;
     text->pos_z = 0.0f;
     text->font_size.x = 0.1f;
     text->font_size.y = 0.1f;
 
-    x = is_widescreen() ? -452.0f : -300.0f;
+    x = -300.0f;   /* the port's menu camera uses the authored 4:3 frame */
     label_x = x + 15.0f;
 
     gi = group_index(group_id);
@@ -321,9 +355,9 @@ static HSD_Text* create_chat_window_text(int group_id)
     create_subtext(text, is_connected() ? &color_window : &color_window_idle, title, 0.45f, x,
                    79.0f);
 
-    for (i = 1; i <= 4; i++) {
-        f32 y = 79.0f + 25.0f * (f32) (i + 1);
-        const u8* label = chat_text(group_id, i, m[MSRB_LOCAL_IDX], 1);
+    for (i = 0; gi >= 0 && i < MU_CHAT_DIRECTIONS; i++) {
+        f32 y = 79.0f + 25.0f * (f32) (i + 2);
+        const u8* label = player_settings[muw_match_state_rx_local_player_index(m) & 3][gi * MU_CHAT_DIRECTIONS + i];
         char buf[CHAT_MESSAGE_LEN + 1];
         memcpy(buf, label, CHAT_MESSAGE_LEN);
         buf[CHAT_MESSAGE_LEN] = 0;
@@ -386,7 +420,7 @@ static void st_text(SysText* st, const u8* s, int len, int is_sjis)
 /* BuildChatTextData: "<LEFT><KERN><COLOR player>name:<S><COLOR white>message", or the
  * "has chat disabled" line. */
 static u8* build_chat_text_data(const u8* player_name, int player_name_len, int player_index,
-                                int group_id, int message_id)
+                                int group_id, int message_id, const char* disabled)
 {
     SysText st;
     st.chars = HSD_MemAlloc(SYSTEXT_SIZE);
@@ -395,15 +429,14 @@ static u8* build_chat_text_data(const u8* player_name, int player_name_len, int 
 
     st_push(&st, SIS_LEFT);
     st_push(&st, SIS_KERN);
-    if (message_id == CHAT_MESSAGE_ID_DISABLED) {
-        static const char disabled[] = "has chat disabled";
+    if (disabled != NULL) {
         st_color(&st, 0, 178, 2);
         st_text(&st, player_name, player_name_len, 1);
         st_push(&st, SIS_SPACE);
         st_color(&st, 255, 255, 255);
-        st_text(&st, (const u8*) disabled, (int) sizeof disabled - 1, 0);
+        st_text(&st, (const u8*) disabled, (int) strlen(disabled), 0);
     } else {
-        const u8* message = chat_text(group_id, message_id, player_index, 0);
+        const u8* message = chat_text(group_id, message_id, player_index);
         int message_len = 0;
         while (message_len < CHAT_MESSAGE_LEN && message[message_len] != 0) {
             message_len++;
@@ -424,36 +457,71 @@ static u8* build_chat_text_data(const u8* player_name, int player_name_len, int 
     return st.chars;
 }
 
+#ifndef NUCLEUS_PUBLIC_BUILD
+/* SIS calls this only when it draws a visible string. Log the actual glyphs and name color once. */
+static void trace_chat_draw(void* object)
+{
+    HSD_GObj* gobj = object;
+    HSD_Text* text = gobj->user_data;
+    const u8* s = text->sis_buffer;
+    const u8* name_color = s + 3;   /* LEFT, KERN, COLOR, then RGB */
+    char line[SYSTEXT_SIZE];
+    int length = 0;
+
+    while (*s != 0) {
+        if (*s == SIS_COLOR) {
+            s += 4;
+        } else if (*s >= SIS_COMMON_CHAR) {
+            unsigned glyph = ((s[0] - SIS_COMMON_CHAR) << 8) | s[1];
+            unsigned ch = glyph < CHAR_MAP_SIZE ? char_map[glyph] : '?';
+            line[length++] = ch < 128 ? (char) ch : '?';
+            s += 2;
+        } else {
+            if (*s == SIS_SPACE) line[length++] = ' ';
+            s++;
+        }
+    }
+    line[length] = 0;
+    OSReport("[chat] drawn %02x%02x%02x: %s\n", name_color[0], name_color[1], name_color[2], line);
+    text->render_callback = NULL;
+}
+#endif
+
 /* CreateChatMessageTextFromLocalSysText */
-static HSD_Text* create_chat_message_text(NotificationMessage* msg)
+static HSD_Text* create_chat_message_text(NotificationMessage* msg, const char* local_status)
 {
     const u8* m = msrb();
-    int is_local = msg->player_index == m[MSRB_LOCAL_IDX];
+    int is_local = msg->player_index == muw_match_state_rx_local_player_index(m);
     int group_id = msg->message_id >> 4;
     int message_id = (group_id << 4) ^ msg->message_id;
     const u8* name;
     HSD_Text* text;
     f32 x, y;
 
-    if (msg->message_id == CHAT_MESSAGE_ID_DISABLED) {
-        message_id = msg->message_id;
+    if (local_status != NULL) {
+        msg->text_data = build_chat_text_data((const u8*) "Chat", 4, 0, 0, 0, local_status);
+    } else {
+        const char* disabled = msg->message_id == CHAT_MESSAGE_ID_DISABLED ? "has chat disabled" : NULL;
+        name = is_local ? muw_match_state_rx_local_name(m) : muw_match_state_rx_player_name(m, msg->player_index);
+        msg->text_data = build_chat_text_data(name, msrb_strlen(name), msg->player_index,
+                                             group_id, message_id, disabled);
     }
-    name = is_local ? m + MSRB_LOCAL_NAME : m + MSRB_P1_NAME + msg->player_index * MSRB_NAME_LEN;
-    msg->text_data = build_chat_text_data(name, msrb_strlen(name), msg->player_index,
-                                          group_id & 0xFF, message_id & 0x1F);
 
-    x = is_widescreen() ? -44.5f : -29.5f;
+    x = -29.5f;
     y = -23.25f + (f32) msg->id * 3.2f;
 
     /* The text object's GObj takes the first canvas entry's link and priority. */
-    HSD_SisLib_804D797C->xE = 3;
-    HSD_SisLib_804D797C->xF = 0x81;
+    HSD_SisLib_804D797C->xE = CHAT_OVERLAY_LINK;
+    HSD_SisLib_804D797C->xF = CHAT_OVERLAY_PRIORITY;
     text = HSD_SisLib_803A5ACC(0, 0, x, y, 5.0f, 20.0f, 20.0f);
     text->hidden = 1;
     text->x34.x = 0.04f;
     text->x34.y = 0.04f;
     HSD_SisLib_803A6368(text, 0);
     text->sis_buffer = msg->text_data;
+#ifndef NUCLEUS_PUBLIC_BUILD
+    if (mu_test_getenv("MELEE_TEST_CHAT_TRACE")) text->render_callback = trace_chat_draw;
+#endif
     HSD_SisLib_804D797C->xE = 1;
     HSD_SisLib_804D797C->xF = 0x80;
     return text;
@@ -523,16 +591,20 @@ static int next_notification_id(void)
 }
 
 /* FreeChatMessage + DestroyNotificationMessage */
-static void free_chat_message(void* ptr)
+static void free_notification_message(void* ptr)
 {
     NotificationMessage* msg = ptr;
     if (msg == NULL) {
         return;
     }
-    if (msg->player_index == msrb()[MSRB_LOCAL_IDX]) {
-        chat_local_count--;
-    } else {
-        chat_remote_count--;
+    if (msg == local_chat_notice) {
+        local_chat_notice = NULL;
+    } else if (msg->id >= 0) {
+        if (msg->player_index == muw_match_state_rx_local_player_index(msrb())) {
+            chat_local_count--;
+        } else {
+            chat_remote_count--;
+        }
     }
     msg->jobj_set = NULL;
     if (msg->text_data != NULL) {
@@ -553,7 +625,9 @@ static void update_notification_message(HSD_GObj* gobj)
     int frames_left = msg->frames_left--;
     int i;
 
-    HSD_JObjAnimAll(jobj);
+    if (jobj != NULL) {
+        HSD_JObjAnimAll(jobj);
+    }
     if (frames_left > 0) {
         return;
     }
@@ -566,6 +640,10 @@ static void update_notification_message(HSD_GObj* gobj)
         }
         break;
     case STATE_IDLE:
+        if (jobj == NULL) {
+            HSD_GObjFree(gobj);
+            break;
+        }
         msg->state = STATE_CLEANUP;
         msg->frames_left = msg->animation_frames;
         if (msg->text != NULL) {
@@ -591,35 +669,42 @@ static void update_notification_message(HSD_GObj* gobj)
 
 /* CreateAndAddNotificationMessage. The console stalls when no slot is free; natively the message
  * is dropped instead of hanging the game. */
-static int add_notification_message(SlpCssChat* css, NotificationMessage* msg)
+static int add_notification_message(SlpCss* css, NotificationMessage* msg)
 {
-    DynamicModelDesc* set = DP(css->chat_message);
-    HSD_GObj* gobj = GObj_Create(4, 5, 0x80);
-    HSD_JObj* jobj = HSD_JObjLoadJoint(DP(set->joint));
-    int id = -1;
+    HSD_GObj* gobj;
+    msg->id = -1;
+    if (css != NULL) {
+        msg->id = can_add_new_message() ? next_notification_id() : -1;
+        if (msg->id < 0) {
+            return -1;
+        }
+    }
 
-    if (can_add_new_message()) {
-        id = next_notification_id();
+    gobj = GObj_Create(4, 5, 0x80);
+    if (css != NULL) {
+        DynamicModelDesc* set = DP(css->chat_message);
+        HSD_JObj* jobj = HSD_JObjLoadJoint(DP(set->joint));
+        msg->jobj_set = set;
+        jobj->translate.y = -((f32) msg->id * 3.2f);
+        gm_8016895C(jobj, set, 0);
+        HSD_JObjReqAnimAll(jobj, 0.0f);
+        HSD_GObjObject_80390A70(gobj, 4, jobj);
+        GObj_SetupGXLink(gobj, HSD_GObj_JObjCallback, CHAT_OVERLAY_LINK, CHAT_OVERLAY_PRIORITY);
     }
-    if (id < 0) {
-        HSD_JObjRemoveAll(jobj);
-        HSD_GObjFree(gobj);
-        return -1;
-    }
-    msg->id = id;
-    msg->jobj_set = set;
-    if (is_widescreen()) {
-        jobj->translate.x = -14.0f;
-    }
-    jobj->translate.y = -((f32) msg->id * 3.2f);
-    gm_8016895C(jobj, set, 0);
-    HSD_JObjReqAnimAll(jobj, 0.0f);
-
-    GObj_InitUserData(gobj, 4, free_chat_message, msg);
-    HSD_GObjObject_80390A70(gobj, 4, jobj);
-    GObj_SetupGXLink(gobj, HSD_GObj_JObjCallback, 3, 0x81);
+    GObj_InitUserData(gobj, 4, free_notification_message, msg);
     HSD_GObj_SetupProc(gobj, update_notification_message, 4);
     return 0;
+}
+
+/* Text already on a menu's canvas enters the same lifecycle at its visible phase. */
+void mu_slippi_show_timed_text(HSD_Text* text, int frames)
+{
+    NotificationMessage* msg = HSD_MemAlloc(sizeof *msg);
+    memset(msg, 0, sizeof *msg);
+    msg->state = STATE_IDLE;
+    msg->frames_left = frames;
+    msg->text = text;
+    add_notification_message(NULL, msg);
 }
 
 /* ---- chat notifications (Core/Notifications/Chat) ---- */
@@ -641,9 +726,9 @@ static int can_add_new_chat_message(void)
 }
 
 /* CreateAndAddChatMessage */
-static void add_chat_message(SlpCssChat* css, int player_index, int message_id)
+static void add_chat_message(SlpCss* css, int player_index, int message_id, const char* local_status)
 {
-    int is_local = player_index == msrb()[MSRB_LOCAL_IDX];
+    int is_local = player_index == muw_match_state_rx_local_player_index(msrb());
     NotificationMessage* msg;
 
     if (chat_remote_count + chat_local_count >= NOTIFICATION_SET_LENGTH) {
@@ -651,7 +736,6 @@ static void add_chat_message(SlpCssChat* css, int player_index, int message_id)
     }
     msg = HSD_MemAlloc(sizeof *msg);
     memset(msg, 0, sizeof *msg);
-    msg->type = 1;   /* SLP_NOT_CHAT */
     msg->state = STATE_STARTING;
     msg->frames_left = CHAT_FRAMES;
     msg->animation_frames = CHAT_FRAMES;
@@ -661,9 +745,11 @@ static void add_chat_message(SlpCssChat* css, int player_index, int message_id)
         HSD_Free(msg);
         return;
     }
-    msg->text = create_chat_message_text(msg);
+    msg->text = create_chat_message_text(msg, local_status);
     Ground_801C53EC(SND_NEW_MESSAGE);
-    if (is_local) {
+    if (local_status != NULL) {
+        local_chat_notice = msg;
+    } else if (is_local) {
         chat_local_count++;
     } else {
         chat_remote_count++;
@@ -681,13 +767,13 @@ static int valid_group_bit(int v)
 static void update_chat_notifications(HSD_GObj* gobj)
 {
     const u8* m = msrb();
-    SlpCssChat* css = slpcss();
-    int message_id = m[MSRB_USR_CHAT];
-    int player_index = m[MSRB_CHAT_PLAYER];
+    SlpCss* css = slpcss();
+    int message_id = muw_match_state_rx_sent_chat_id(m);
+    int player_index = muw_match_state_rx_chat_player_index(m);
     (void) gobj;
 
     if (message_id == 0) {
-        message_id = m[MSRB_OPP_CHAT];
+        message_id = muw_match_state_rx_chat_id(m);
     }
     if (message_id <= 0 || player_index > 3 || css == NULL) {
         return;
@@ -697,7 +783,15 @@ static void update_chat_notifications(HSD_GObj* gobj)
     {
         return;
     }
-    add_chat_message(css, player_index, message_id);
+    refresh_player_settings();
+#ifndef NUCLEUS_PUBLIC_BUILD
+    if (mu_test_getenv("MELEE_TEST_CHAT_TRACE")) {
+        const char* message = message_id == CHAT_MESSAGE_ID_DISABLED ? "Chat disabled" :
+                              (const char*)chat_text(message_id >> 4, message_id & 0xF, player_index);
+        OSReport("[chat] %s %02x: %.50s\n", muw_match_state_rx_sent_chat_id(m) ? "sent" : "received", message_id, message);
+    }
+#endif
+    add_chat_message(css, player_index, message_id, NULL);
 }
 
 static void listen_for_chat_notifications(void)
@@ -718,8 +812,6 @@ static void listen_for_chat_notifications(void)
  * the window is open. Returns -1 without input. */
 static int chat_input(int check_for_commands)
 {
-    static const u32 normal_inputs[4] = { HSD_PAD_DPADUP, HSD_PAD_DPADLEFT, HSD_PAD_DPADRIGHT,
-                                          HSD_PAD_DPADDOWN };
     int port = mu_slippi_css_port();
     u32 down;
     int i;
@@ -727,9 +819,9 @@ static int chat_input(int check_for_commands)
         return -1;
     }
     down = HSD_PadGameStatus[port].trigger;
-    for (i = 0; i < 4; i++) {
-        if (down & normal_inputs[i]) {
-            return (int) normal_inputs[i];
+    for (i = 0; i < MU_CHAT_DIRECTIONS; i++) {
+        if (down & direction_bits[i]) {
+            return direction_bits[i];
         }
     }
     if (check_for_commands && (down & HSD_PAD_B)) {
@@ -775,10 +867,18 @@ static void update_chat_window(HSD_GObj* gobj)
     HSD_JObj* jobj = gobj->hsd_obj;
     int input;
 
+    if (!mu_slippi_chat_enabled()) {
+        close_chat_window(jobj, data);
+        return;
+    }
     data->delayed_frames++;
-    if (data->text == NULL) {
-        gobj->render_priority = 0x80;
+    refresh_player_settings();
+    if (data->text == NULL || data->ticket_revision != player_settings_revision) {
+        if (data->text != NULL) {
+            HSD_SisLib_803A5CC4(data->text);
+        }
         data->text = create_chat_window_text(data->group_id);
+        data->ticket_revision = player_settings_revision;
         return;
     }
     data->frames_left--;
@@ -812,30 +912,38 @@ static void update_chat_window(HSD_GObj* gobj)
 static void open_chat_window(void)
 {
     int input = chat_input(0);
-    SlpCssChat* css = slpcss();
+    SlpCss* css = slpcss();
     ChatWindowData* data;
     HSD_GObj* gobj;
     HSD_JObj* jobj;
+    int policy;
 
     if (input <= 0 || css == NULL) {
+        return;
+    }
+    policy = chat_policy();
+    if (!chat_allowed(policy)) {
+        /* Use the same presentation as the remote-disabled reply, with no chat command. */
+        if (local_chat_notice == NULL && (policy == 1 || policy == 2)) {
+            add_chat_message(css, 0, 0, policy == 1 ? "is Direct-only in Options" : "is off in Options");
+        }
         return;
     }
     data = HSD_MemAlloc(sizeof *data);
     memset(data, 0, sizeof *data);
     data->group_id = input;
-    data->slpcss = css;
     data->frames_left = CHAT_WINDOW_FRAMES;
     data->delayed_frames = CHAT_ALLOW_COMMAND_FRAMES;
 
     gobj = GObj_Create(4, 5, 0x80);
     chat_window_gobj = gobj;
     jobj = HSD_JObjLoadJoint(DP(DP(css->chat_window)->joint));
-    jobj->translate.x = is_widescreen() ? -35.0f : -20.0f;
+    jobj->translate.x = -20.0f;
     jobj->translate.y = -16.5f;
 
     HSD_GObjObject_80390A70(gobj, 4, jobj);
     GObj_InitUserData(gobj, 4, free_chat_window, data);
-    GObj_SetupGXLink(gobj, HSD_GObj_JObjCallback, 1, 0x81);
+    GObj_SetupGXLink(gobj, HSD_GObj_JObjCallback, CHAT_OVERLAY_LINK, CHAT_OVERLAY_PRIORITY);
     HSD_GObj_SetupProc(gobj, update_chat_window, 4);
 
     lbAudioAx_80024030(SND_OPEN_WINDOW);
@@ -846,7 +954,8 @@ static void open_chat_window(void)
 static void update_chat(HSD_GObj* gobj)
 {
     (void) gobj;
-    if (chat_window_gobj != NULL) {
+    /* The cursor can open Options or Codes earlier on this frame, before it has swallowed any pads. */
+    if (chat_window_gobj != NULL || mu_online_options_busy() || mu_css_shield_online_busy()) {
         return;
     }
     open_chat_window();
@@ -875,20 +984,6 @@ static HSD_JObj* selector_jobj;
 static u8 selector_in_name_entry;
 static unsigned zelda_icon_load = ~0u;
 
-/* JOBJ_SetAllAlpha: every material of the joint, its children and its later siblings. */
-static void set_all_alpha(HSD_JObj* jobj, f32 alpha)
-{
-    for (; jobj != NULL; jobj = jobj->next) {
-        HSD_DObj* dobj;
-        for (dobj = jobj->u.dobj; dobj != NULL; dobj = dobj->next) {
-            if (dobj->mobj != NULL && dobj->mobj->mat != NULL) {
-                dobj->mobj->mat->alpha = alpha;
-            }
-        }
-        set_all_alpha(jobj->child, alpha);
-    }
-}
-
 /* GetSelectedChar: the low byte of preload cache entry 0's character (0x8043208F). */
 static u8 selected_char(void)
 {
@@ -898,38 +993,8 @@ static u8 selected_char(void)
 /* InitSheikSelector: a draw-only GObj at (-8, -22.5). */
 static void init_sheik_selector(void)
 {
-    SlpCssChat* css = slpcss();
-    HSD_GObj* gobj;
-    selector_jobj = NULL;
     selector_in_name_entry = mu_slippi_css_scene_request() != 0;
-    if (css == NULL || DISC_NULL(css->sheik_selector)) {
-        return;
-    }
-    gobj = GObj_Create(4, 5, 0x80);
-    selector_jobj = HSD_JObjLoadJoint(DP(css->sheik_selector));
-    selector_jobj->translate.x = -8.0f;
-    selector_jobj->translate.y = -22.5f;
-    HSD_JObjSetMtxDirtySub(selector_jobj);
-    HSD_GObjObject_80390A70(gobj, 4, selector_jobj);
-    GObj_SetupGXLink(gobj, HSD_GObj_JObjCallback, 1, 0x81);
-}
-
-/* UpdateSelectorAlphas: hovered 0.75, idle 0.4, the selected character 1. */
-static void update_selector_alphas(int zelda_hovered, int sheik_hovered)
-{
-    HSD_JObj* zelda = selector_jobj->child;
-    HSD_JObj* sheik = zelda->next;
-    u8 selected = selected_char();
-    f32 zelda_alpha = zelda_hovered ? 0.75f : 0.4f;
-    f32 sheik_alpha = sheik_hovered ? 0.75f : 0.4f;
-    if (selected == CKIND_ZELDA) {
-        zelda_alpha = 1.0f;
-    }
-    if (selected == CKIND_SHEIK) {
-        sheik_alpha = 1.0f;
-    }
-    set_all_alpha(zelda, zelda_alpha);
-    set_all_alpha(sheik, sheik_alpha);
+    selector_jobj = mu_css_selector_create(slpcss(), 0.0f);
 }
 
 /* UpdateSheikSelector: hidden unless Zelda or Sheik is the selected character; not interactive
@@ -941,7 +1006,7 @@ static void update_sheik_selector(void)
     u8 selected;
     u32 down;
     f32 x, y;
-    int zelda_hovered = 0, sheik_hovered = 0, i;
+    int hovered = 0, hits, i;
 
     selector_in_name_entry = mu_slippi_css_scene_request() != 0;
     if (selector_in_name_entry) {
@@ -955,33 +1020,28 @@ static void update_sheik_selector(void)
     }
     selected = selected_char();
     if (selected != CKIND_SHEIK && selected != CKIND_ZELDA) {
-        set_all_alpha(selector_jobj, 0.0f);
+        mu_css_selector_visible(selector_jobj, 0);
         return;
     }
     if (msrb()[1] != 0) {   /* is_local_player_ready */
-        update_selector_alphas(0, 0);
+        mu_css_selector_alphas(selector_jobj, selected, 0);
         return;
     }
-    set_all_alpha(selector_jobj, 1.0f);
+    mu_css_selector_visible(selector_jobj, 1);
 
     down = fn_8018F640(mu_slippi_css_port());
     mu_css_sheik_cursor(&x, &y);
+    hits = mu_css_selector_hit(x, y, 0.0f);
     for (i = 0; i < 2; i++) {
         int is_sheik = i == 1;
-        if (y > -19.75f || y < -22.75f) {
-            continue;
-        }
-        if (x < (is_sheik ? -13.0f : -16.5f) || x > (is_sheik ? -9.5f : -13.0f)) {
-            continue;
-        }
-        sheik_hovered = is_sheik;
-        zelda_hovered = !is_sheik;
+        if (!(hits & (1 << i))) continue;
+        hovered = 1 << i;
         if (!(down & HSD_PAD_A)) {
             continue;
         }
         mu_css_sheik_set_char(is_sheik ? CKIND_SHEIK : CKIND_ZELDA);
     }
-    update_selector_alphas(zelda_hovered, sheik_hovered);
+    mu_css_selector_alphas(selector_jobj, selected_char(), hovered);
 }
 
 /* The online major's OnLoad writes Sheik into the Zelda icon and OnUnload writes Zelda back; the
@@ -1015,6 +1075,7 @@ void mu_slippi_chat_enter(void)
     chat_notifications_gobj = NULL;
     chat_main_gobj = NULL;
     chat_window_gobj = NULL;
+    local_chat_notice = NULL;
     memset(notification_set, 0, sizeof notification_set);
     last_notification_id = -1;
     chat_local_count = 0;
@@ -1024,9 +1085,8 @@ void mu_slippi_chat_enter(void)
     if (!mu_slippi_css_online()) {
         return;
     }
-    memset(player_settings, 0, sizeof player_settings);
-    mu_slippi_cmd(CMD_GET_PLAYER_SETTINGS, NULL, 0, player_settings, sizeof player_settings,
-                  NULL);
+    player_settings_loaded = 0;
+    refresh_player_settings();
     init_sheik_selector();
 }
 
@@ -1038,6 +1098,7 @@ void mu_slippi_chat_frame(void)
         return;
     }
     update_sheik_selector();
+    refresh_player_settings();
     if (mu_slippi_css_scene_request() != 0) {
         return;
     }

@@ -11,7 +11,7 @@ static int matching(unsigned a, unsigned ac, unsigned b, unsigned bc)
 unsigned mu_ranked_setup_color_count(unsigned c)
 {
     /* GameSetup.c:1426-1473, external CKIND ids (not internal fighter kinds). */
-    static const MuYgU8 colors[26] = {
+    static const MuRankU8 colors[26] = {
         6,5,4,4,6,4,5,4,5,5,4,4,5,4,4,5,5,6,5,5,4,5,5,5,4,5
     };
     return c < 26 ? colors[c] : 1;
@@ -48,11 +48,11 @@ const MuRankedSetupStep* mu_ranked_setup_current(const MuRankedSetupModel* m)
 {
     return m && m->status == MU_SETUP_ACTIVE && m->step < m->step_count ? &m->steps[m->step] : 0;
 }
-int mu_ranked_setup_stage_allowed(const MuRankedSetupModel* m, MuYgU16 stage)
+int mu_ranked_setup_stage_allowed(const MuRankedSetupModel* m, MuRankU16 stage)
 {
     const MuRankedSetupStep* s = mu_ranked_setup_current(m);
     unsigned i, n;
-    const MuYgU16* pool;
+    const MuRankU16* pool;
     int found = 0;
     if (!s || (s->type != MU_SETUP_STAGE && s->type != MU_SETUP_STRIKE)) return 0;
     n = m->set->cur_game == 1 ? 5 : 6;
@@ -100,7 +100,7 @@ int mu_ranked_setup_model_init(MuRankedSetupModel* m, const MuRankedPolicy* p,
     m->status = MU_SETUP_INVALID;
     if (!policy_valid(p) || !set || !previous || local > 1 || !set->cur_game ||
         (set->cur_game > 1 && set->prev_winner > 1)) return 0;
-    m->policy = *p; m->set = set; m->local_player = (MuYgU8)local;
+    m->policy = *p; m->set = set; m->local_player = (MuRankU8)local;
     m->result = *previous;
     /* :205-212 clamps extended costumes from CSS to vanilla palette. */
     for (i = 0; i < 2; ++i) {
@@ -132,7 +132,7 @@ int mu_ranked_setup_model_init(MuRankedSetupModel* m, const MuRankedPolicy* p,
         if (!collision) m->step = 2;
     } else {
         /* :295-364: ban, counterpick, winner character, loser character. */
-        static const MuYgU8 types[4] = { MU_SETUP_STRIKE, MU_SETUP_STAGE, MU_SETUP_CHARACTER, MU_SETUP_CHARACTER };
+        static const MuRankU8 types[4] = { MU_SETUP_STRIKE, MU_SETUP_STAGE, MU_SETUP_CHARACTER, MU_SETUP_CHARACTER };
         m->step_count = 4;
         for (i = 0; i < 4; ++i) {
             m->steps[i].type = types[i];
@@ -144,12 +144,12 @@ int mu_ranked_setup_model_init(MuRankedSetupModel* m, const MuRankedPolicy* p,
     return 1;
 }
 int mu_ranked_setup_packet(const MuRankedSetupModel* m, const MuRankedSetupChoice* draft,
-                          int timeout, MuYgU8 out[5])
+                          int timeout, MuRankU8 out[5])
 {
     const MuRankedSetupStep* s = mu_ranked_setup_current(m);
     MuRankedSetupChoice c;
     unsigned i, j, n;
-    const MuYgU16* pool;
+    const MuRankU16* pool;
     if (!s || !out) return 0;
     memset(&c, 0, sizeof c);
     c.character = m->result.fighters[s->player].character;
@@ -161,7 +161,7 @@ int mu_ranked_setup_packet(const MuRankedSetupModel* m, const MuRankedSetupChoic
         if (!fighter_valid(c.character, c.color)) return 0;
         if (!mu_ranked_setup_color_allowed(m, s->player, c.character, c.color)) {
             if (!timeout) return 0;
-            c.color = (MuYgU8)mu_ranked_setup_next_color(m, s->player, c.character, c.color, 1);
+            c.color = (MuRankU8)mu_ranked_setup_next_color(m, s->player, c.character, c.color, 1);
             if (!mu_ranked_setup_color_allowed(m, s->player, c.character, c.color)) return 0;
         }
         out[1] = c.character; out[2] = c.color;
@@ -171,47 +171,48 @@ int mu_ranked_setup_packet(const MuRankedSetupModel* m, const MuRankedSetupChoic
             if (!mu_ranked_setup_stage_allowed(m, c.stages[i])) return 0;
             for (j = 0; j < i; ++j) if (c.stages[i] == c.stages[j]) return 0;
         }
-        /* :894-925, fill missing selections with first enabled stages. */
         n = m->set->cur_game == 1 ? 5 : 6;
         pool = n == 5 ? m->policy.starters : m->policy.counterpicks;
-        for (i = 0; i < n && c.count < s->count; ++i) {
-            int used = 0;
-            for (j = 0; j < c.count; ++j) used |= c.stages[j] == pool[i];
-            if (!used && mu_ranked_setup_stage_allowed(m, pool[i])) c.stages[c.count++] = pool[i];
-        }
-        if (c.count != s->count) return 0;
-        /* Canonical pool order, matching selected-selector traversal (:904). */
-        if (c.count == 2) {
-            unsigned a = 0, b = 0;
-            for (i = 0; i < n; ++i) {
-                if (pool[i] == c.stages[0]) a = i;
-                if (pool[i] == c.stages[1]) b = i;
+        /* Stock CompleteCurrentStep emits selected icons in display order.
+         * On timeout it then appends enabled icons, starting again at the
+         * first one. A selected icon is still enabled. */
+        unsigned committed = 0;
+        for (i = 0; i < n; ++i) {
+            for (j = 0; j < c.count; ++j) {
+                if (pool[i] == c.stages[j]) out[3 + committed++] = (MuRankU8)pool[i];
             }
-            if (a > b) { MuYgU16 tmp = c.stages[0]; c.stages[0] = c.stages[1]; c.stages[1] = tmp; }
         }
-        for (i = 0; i < c.count; ++i) out[3+i] = (MuYgU8)c.stages[i];
+        for (i = 0; i < n && committed < s->count; ++i) {
+            if (mu_ranked_setup_stage_allowed(m, pool[i]))
+                out[3 + committed++] = (MuRankU8)pool[i];
+        }
+        if (committed != s->count) return 0;
     }
     return 1;
 }
-int mu_ranked_setup_apply(MuRankedSetupModel* m, unsigned player, const MuYgU8 packet[5])
+int mu_ranked_setup_apply(MuRankedSetupModel* m, unsigned player, const MuRankU8 packet[5])
 {
     const MuRankedSetupStep* s = mu_ranked_setup_current(m);
-    MuRankedSetupChoice c;
-    MuYgU8 checked[5];
     unsigned i;
     if (!s || !packet || player != s->player || packet[0] != m->step) return 0;
-    memset(&c, 0, sizeof c);
-    c.character = packet[1]; c.color = packet[2];
     if (s->type == MU_SETUP_STAGE || s->type == MU_SETUP_STRIKE) {
-        c.count = s->count; c.stages[0] = packet[3]; c.stages[1] = packet[4];
-    }
-    if (!mu_ranked_setup_packet(m, &c, 0, checked) || memcmp(checked, packet, 5)) return 0;
-    if (s->type == MU_SETUP_STRIKE) {
-        for (i = 0; i < s->count; ++i) m->removed[m->removed_count++] = c.stages[i];
-    } else if (s->type == MU_SETUP_STAGE) m->result.stage = c.stages[0];
-    else {
-        m->result.fighters[player].character = c.character;
-        m->result.fighters[player].color = c.color;
+        for (i = 0; i < s->count; ++i)
+            if (!mu_ranked_setup_stage_allowed(m, packet[3 + i])) return 0;
+        if (s->count == 2 && packet[3] == packet[4]) {
+            /* A stock partial timeout can repeat only its first enabled icon. */
+            const MuRankU16* pool = m->set->cur_game == 1 ? m->policy.starters : m->policy.counterpicks;
+            unsigned n = m->set->cur_game == 1 ? 5 : 6;
+            for (i = 0; i < n && !mu_ranked_setup_stage_allowed(m, pool[i]); ++i) {}
+            if (i == n || packet[3] != pool[i]) return 0;
+        }
+        if (s->type == MU_SETUP_STRIKE)
+            for (i = 0; i < s->count; ++i) m->removed[m->removed_count++] = packet[3 + i];
+        else m->result.stage = packet[3];
+    } else {
+        if (s->type == MU_SETUP_COLOR && packet[1] != m->initial[player].character) return 0;
+        if (!mu_ranked_setup_color_allowed(m, player, packet[1], packet[2])) return 0;
+        m->result.fighters[player].character = packet[1];
+        m->result.fighters[player].color = packet[2];
     }
     ++m->step; m->frames = 0;
     if (m->step == m->step_count) {
@@ -227,9 +228,9 @@ int mu_ranked_setup_apply(MuRankedSetupModel* m, unsigned player, const MuYgU8 p
     }
     return 1;
 }
-int mu_ranked_setup_remote(MuRankedSetupModel* m, const MuYgU8 response[6])
+int mu_ranked_setup_remote(MuRankedSetupModel* m, const MuRankU8 response[6])
 {
-    MuYgU8 packet[5];
+    MuRankU8 packet[5];
     const MuRankedSetupStep* s = mu_ranked_setup_current(m);
     if (!s || s->player == m->local_player || !response || !response[0]) return 0;
     packet[0] = m->step;
@@ -254,18 +255,18 @@ void mu_ranked_setup_disconnect(MuRankedSetupModel* m)
     if (m) m->status = MU_SETUP_DISCONNECTED;
 }
 int mu_ranked_setup_record_game(MuRankedSet* s, int winner, unsigned end_mode,
-                               MuYgU16 stage, int disconnected)
+                               MuRankU16 stage, int disconnected)
 {
     /* slippi-ssbm-asm Online/Slippi Online Scene/main.asm:617-741. */
-    s->last_end_mode = (MuYgU8)end_mode;
+    s->last_end_mode = (MuRankU8)end_mode;
     if (disconnected || winner < -1 || winner > 1 || !s->cur_game || s->cur_game > 9)
         return MU_SETUP_SET_ABORTED;
     if (winner < 0) {
         if (s->tiebreak_num < 255) ++s->tiebreak_num;
         return MU_SETUP_TIEBREAK;
     }
-    s->prev_winner = (MuYgU8)winner;
-    s->game_results[s->cur_game-1] = (MuYgU8)winner;
+    s->prev_winner = (MuRankU8)winner;
+    s->game_results[s->cur_game-1] = (MuRankU8)winner;
     ++s->score[winner]; s->last_stage_win[winner] = stage;
     if (s->score[winner] >= (s->max_games+1)/2) return MU_SETUP_SET_OVER;
     ++s->cur_game; s->tiebreak_num = 0;

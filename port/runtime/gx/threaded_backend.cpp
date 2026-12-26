@@ -3,25 +3,31 @@
 // between 60 Hz simulation frames from re-posed geometry (see subframe.h); the simulation is never
 // touched. The bounded source queue can back-pressure simulation when rendering is slow.
 // SPDX-License-Identifier: GPL-2.0-or-later
-#ifdef YOUGAME_AGENT_TEST_HOOK
-#include "yougame_agent_paths.h"
-#endif
 #include "threaded_backend.h"
 #include "frame_queue.h"
 #include "gx_backend.h"
 #include "gx_vulkan.h"
 #include "render_options.h"
-#include "host.h"
+#include "host_exit.h"
+#include "host_input.h"
+#include "host_log.h"
+#include "host_sim_cost.h"
+#include "host_timing.h"
+#include "tick_timing.h"
+#include <atomic>
+#include <exception>
+#include <functional>
 #include "rollback_perf.h"
 #include "subframe.h"
 #include "authored_pose.h"
 #include "window.h"
 #include "test_env.h"
-#include "yougame_link.h"
 #include "gx_core.h"
 #include "vrr_detect.h"
 #include "replay_control.h"
+#include "replay_record.h"
 #include <algorithm>
+#include <numeric>
 #include <vector>
 #include <chrono>
 #include <string>
@@ -49,6 +55,70 @@ class ThreadedBackend final : public Backend {
   std::atomic<bool> reset_pending_{false};
   std::atomic<bool> reset_supported_{false};
 
+  void record_replay(Backend& renderer, const ReplayRecording& recording) {
+    std::vector<size_t> order(recording.samples.size());
+    std::iota(order.begin(), order.end(), size_t{0});
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+      const auto& lhs = recording.samples[a];
+      const auto& rhs = recording.samples[b];
+      return lhs.frame == rhs.frame ? lhs.phase < rhs.phase : lhs.frame < rhs.frame;
+    });
+    SubFrameSolver solver;
+    std::vector<DrawMatrices> overrides;
+    std::vector<uint8_t> rgb;
+    std::optional<ReplayImageWriter> writer;
+    Frame frame, previous;
+    size_t next = 0;
+    while (!queue.drained()) {
+      host::window_pump();
+      if (!queue.pop(frame)) continue;
+      const int32_t current = frame.source_replay_frame;
+      if (current > recording.samples[order[next]].frame)
+        throw std::runtime_error("Replay skipped a requested recording frame");
+      double shown = -1;
+      size_t shown_at = 0;
+      if (current == recording.samples[order[next]].frame) {
+        if (!writer) writer.emplace(recording);
+        const bool paired = previous.source_replay_frame == current - 1 && !frame.hard_cut;
+        bool solver_ready = false;
+        do {
+          const size_t index = order[next++];
+          const double phase = paired ? recording.samples[index].phase : 1.0;
+          if (phase == shown) {
+            writer->hold(index, shown_at);
+          } else {
+            const DrawMatrices* matrices = nullptr;
+            if (phase < 1.0) {
+              if (!solver_ready) { solver.set_frames(&previous, &frame); solver_ready = true; }
+              solver.build(phase, true, overrides, true);
+              matrices = overrides.data();
+            }
+            if (!renderer.record_frame(frame, matrices, rgb))
+              throw std::runtime_error("This backend cannot record replay video");
+            writer->write(index, {current, phase}, rgb);
+            shown = phase;
+            shown_at = index;
+          }
+          if (next == order.size()) {
+            writer->finish();
+            host::log("replay: recorded %zu images through frame %d", next, current);
+            host::request_exit(0);
+            return;
+          }
+        } while (recording.samples[order[next]].frame == current);
+      }
+      // Establish the exact EFB copies for the next game tick, even for a frame
+      // the schedule did not sample or sampled only at fractional phases.
+      if (shown != 1.0) {
+        renderer.set_skip_present(true);
+        renderer.submit_frame(frame);
+        renderer.set_skip_present(false);
+      }
+      queue.recycle(std::move(previous));
+      previous = std::move(frame);
+    }
+  }
+
   // Runs on the render thread.
   void present_loop(Backend* renderer) {
     static const bool diag_logged = [] {
@@ -68,38 +138,31 @@ class ThreadedBackend final : public Backend {
     bool interpolate = options_.subframe == SubFrameMode::Interpolate || options_.subframe == SubFrameMode::AuthoredInterpolate;
     double cap_period = options_.fps_cap > 0 ? 1.0 / options_.fps_cap : 0.0;
     double refresh_check = 0;
-    double last_refresh = 60.0;   // the monitor's rate as last read, for Reflex's limit
+    double last_refresh = 60.0;
     int probe_state = 0;          // the variable refresh check below: 0 not run, 1 running, 2 done
-    int fg_logged = 1;            // frame generation multiplier last logged by the pacing below
     double probe_until = 0;
     double probe_refresh = 0;
     int previous_vrr = -1;
     bool stats_were_readable = false;
-    bool reflex_slept = false;    // Reflex has already waited for the frame about to be drawn
     double render_budget = 0.004;
     // "Frame cap off" presents as fast as this thread can go: the game never lowers the frame rate the
     // player chose on its own (owner, 11-10). It was held at twice the display's refresh since an earlier
-    // release, so "unlocked" showed 120 on a 60 Hz screen (a report, 11-10). MELEE_UNCAPPED_HOLD=1
-    // (tests): the old hold at twice the refresh.
-    static const bool present_uncapped = [] { const char* v = std::getenv("MELEE_UNCAPPED_HOLD"); return !(v && *v == '1'); }();
+    // release, so "unlocked" showed 120 on a 60 Hz screen (a report, 11-10).
     struct Trace {
       FILE* file = nullptr;
       explicit Trace(const std::string& path) {
         if (!path.empty()) {
-          #ifdef YOUGAME_AGENT_TEST_HOOK
-          file = yougame::agent_paths::output(path, false, false, "w");
-#else
           file = std::fopen(path.c_str(), "w");
-#endif
           if (!file) throw std::runtime_error("cannot open frame timing CSV");
           std::setvbuf(file, nullptr, _IOFBF, 1024 * 1024);
-          std::fputs("presentation,simulation,phase,source_age_ms,interval_ms,solver_ms,submit_ms,present_wait_ms,authored_draws,paired_draws,sim_ms,draws,missing,hud,state,geometry,projection,state_register,skinned,posed,posed_skinned,source_retrace,source_scene_major,source_scene_minor,source_match_frame\n", file);
+          std::fputs("presentation,simulation,phase,source_age_ms,interval_ms,solver_ms,submit_ms,present_wait_ms,authored_draws,paired_draws,sim_ms,draws,missing,hud,state,geometry,projection,state_register,skinned,posed,posed_skinned,source_retrace,source_scene_major,source_scene_minor,source_match_frame,source_replay_frame\n", file);
         }
       }
       ~Trace() { if (file) std::fclose(file); }
     } trace(options_.frame_times);
     host::rollback::PresentObserver rollback_present;
     double last_submission = 0; uint64_t drained = 0, discontinuities = 0;
+    uint64_t backlog_shown = 0, stale_counted = 0;   // backlog frames presented because the screen stood a period (the drain below)
     double next_present = host::now_seconds();
     double idle_repaint = 0.0;   // when a standing picture is next submitted again (replay_control::repaint_wanted)
     double stats_time = next_present; uint64_t stats_presented = 0, stats_sim = 0, stats_lines = 0;
@@ -133,43 +196,30 @@ class ThreadedBackend final : public Backend {
     // Predict phases from the tick's schedule (above, where t is set). Measured 2026-10-23 on the
     // same scripted match back to back: steps in the shown time over 2 ms fell from 262 to 15 per
     // 40 s, over 1 ms from 1032 to 230, with latency, pair rejection and the endpoint check
-    // unchanged. MELEE_PHASE_TIMELINE=handover (tests) keeps the hand-over time instead.
-    static const bool phase_timeline = [] { const char* v = std::getenv("MELEE_PHASE_TIMELINE"); return !(v && v[0] == 'h'); }();
-    double typical_span = 0.0, early_span = 0.0; uint64_t timeline_sequence = 0;
+    // unchanged.
+    double typical_span = 0.0, replay_span = 0.0; uint64_t timeline_sequence = 0;
     // Present on hand-over (variable refresh only): a new game frame is drawn the moment it arrives
     // instead of waiting for the next slot of the cap's grid; the in-between presents of that tick are
     // then spaced evenly up to the predicted next hand-over, so the next one never meets the display's
     // minimum interval. A fixed-refresh display keeps the plain grid (uneven presents judder there).
     // Still off (measured again 11-21 at a cap of 189, hidden, variable refresh assumed): about 1.3 ms less
     // delay, but steps over 2 ms in the shown time rose from 13-48 to 124-195 per 1000 frames, and the
-    // frame-locked grid below did the same (193). The even grid stays.
-    static const bool handover_env = [] { const char* v = std::getenv("MELEE_PRESENT_ON_HANDOVER"); return v && *v == '1'; }();
-    // Frame-locked grid (MELEE_PRESENT_LOCK=1): on a variable refresh display the grid period is a
-    // whole fraction of the game frame and a new frame is presented on arrival (below).
-    static const bool present_lock = [] { const char* v = std::getenv("MELEE_PRESENT_LOCK"); return v && *v == '1'; }();
-    bool handover_present = handover_env;
-    int lock_logged = 0;   // off: about 1 ms less delay, but less even motion (measured 10-23)
+    // frame-locked grid did the same (193). The even grid stays.
     double handover_span = 0.0; uint64_t handover_span_seq = 0;
-    bool handover_now = false; double handover_due = 0.0, submit_typical = 0.0, submit_first_typical = 0.0;
     // Without V-Sync a frame reaches the screen when the GPU finishes it, and that took 2 to 6 ms after
     // its moment was chosen as busy scenes came and went (a 0.9.210 report: a 60 Hz screen, frame cap
     // 480, V-Sync off, "the game feels faster and slower"). Taken at the render start, every frame shown
     // in a busy stretch was a few ms older than in a quiet one, so motion slowed down and caught up.
     // The moment now moves with how much longer or shorter than usual the frame is expected to take
     // (the last few measured frames against the long average), so the average stays where it was.
-    // MELEE_SHOWN_LEAD=0 (tests): the render start only.
-    static const bool shown_lead = [] { const char* v = std::getenv("MELEE_SHOWN_LEAD"); return !(v && *v == '0'); }();
     double lag_fast = 0.0, lag_slow = 0.0, solve_fast = 0.0, solve_slow = 0.0; uint64_t lag_serial = 0;
     // An in-between present whose game frame is superseded while its re-pose is being built is not
     // submitted: the new frame takes that slot instead of waiting a whole period for the next one.
-    // MELEE_STALE_DISCARD=0 keeps the old behaviour (measurement only).
-    static const bool stale_discard = [] { const char* v = std::getenv("MELEE_STALE_DISCARD"); return !(v && *v == '0'); }();
     uint64_t stale_discards = 0;
     // The same for the part after the re-pose: a repeated present being recorded when a newer game
     // frame is pushed is cut short by the renderer (Backend::set_submit_cancel) and not shown. Before,
     // the new frame waited for that present to be recorded and presented first: up to a whole present,
-    // 0.6 ms on average at 340 frames a second. MELEE_SUBMIT_CANCEL=0 (tests) keeps the wait.
-    static const bool submit_cancel = [] { const char* v = std::getenv("MELEE_SUBMIT_CANCEL"); return !(v && *v == '0'); }();
+    // 0.6 ms on average at 340 frames a second.
     uint64_t submit_cancels = 0;
     // Latency trace: for a frame that cut a present short, from its push to the cut being noticed,
     // from there to the renderer returning, and from there to this thread taking the frame.
@@ -180,37 +230,20 @@ class ThreadedBackend final : public Backend {
     // 1 ms) and its pairing with the previous frame (about 0.8 ms) runs after the present instead
     // of before. The in-between presents that follow are re-posed as before. Measured with a
     // Lossless adapter 11-20: uncapped was 2.4 ms slower to the screen than 60 locked, which is
-    // these two steps plus the wait above. MELEE_ARRIVAL_EXACT=0 (tests): the old path.
-    static const bool arrival_exact_on = [] { const char* v = std::getenv("MELEE_ARRIVAL_EXACT"); return !(v && *v == '0'); }();
+    // these two steps plus the wait above.
     constexpr double kArrivalPhase = 0.0015 / SIM_PERIOD;
     bool pair_pending = false;   // frames[cur] is not paired with its previous frame yet
     uint64_t arrival_exacts = 0, arrival_glides = 0;
-    static const bool arrival_glide_on = [] { const char* v = std::getenv("MELEE_ARRIVAL_GLIDE"); return !(v && *v == '0'); }();
     // The frame queue's condition variable wakes this thread 0.2 ms after a push on a quiet PC and
     // 1 ms or more on a busy one. With sub-frames off (60 locked) that is added to every frame, so
     // from 1.5 ms before the next frame is expected this thread watches the push counter instead of
     // sleeping. Not on a PC with fewer than 8 logical processors, where the simulation needs the core.
-    // MELEE_HANDOVER_SPIN=0 (tests): always sleep.
-    static const bool handover_spin = [] { const char* v = std::getenv("MELEE_HANDOVER_SPIN");
-                                           return !(v && *v == '0') && std::thread::hardware_concurrency() >= 8; }();
+    static const bool handover_spin = std::thread::hardware_concurrency() >= 8;
     uint64_t popped_total = 0;
     // The frame a new one replaces is handed back to the queue after the new frame's present, not
     // before: emptying it (a few hundred draws with their poses) took 0.2 ms the new frame waited for.
     Frame retired; bool retired_pending = false;
-    static const bool scanline_sync = [] { const char* v = std::getenv("MELEE_SCANLINE_SYNC"); return v && *v == '1'; }();
-    bool scanline_active = false, scanline_logged_on = false, scanline_failed = false;
-    double last_scanline_flip = 0.0, scanline_flip = 0.0, scanline_period = 0.0;
-    int scanline_misses = 0;
-    std::string scanline_why;
-    enum { KF_DEFAULT, KF_OFF, KF_ANCHOR_ALL, KF_SNAP };
-    static const int keyframe_mode = [] {
-      const char* m = std::getenv("MELEE_KEYFRAME_MODE");
-      if (!m || !*m) return (int)KF_DEFAULT;
-      const std::string s(m);
-      return s == "off" ? (int)KF_OFF : s == "anchor-all" ? (int)KF_ANCHOR_ALL : s == "snap" ? (int)KF_SNAP : (int)KF_DEFAULT;
-    }();
-    host::log("presentation: phase timeline %s, keyframe %s", phase_timeline ? "tick" : "hand-over",
-              keyframe_mode == KF_OFF ? "off" : keyframe_mode == KF_ANCHOR_ALL ? "anchor (all modes)" : keyframe_mode == KF_SNAP ? "snap" : "off");
+    host::log("presentation: phase timeline tick, keyframe off");
     double upkeep_seconds = 0; uint64_t upkeep_passes = 0;
     for (;;) {
       const double upkeep_start = host::now_seconds();
@@ -255,16 +288,8 @@ class ThreadedBackend final : public Backend {
         last_refresh = std::max(host::window_refresh_rate(), 1.0);
         refresh_check = host::now_seconds() + 1.0;
       }
-      // The rate asked for: the cap, the monitor (-1), or uncapped (0), held at twice the monitor's
-      // rate (see above) unless MELEE_PRESENT_UNCAPPED=1.
-      double wanted = live_options.fps_cap > 0 ? live_options.fps_cap
-                    : live_options.fps_cap < 0 ? last_refresh
-                    : present_uncapped ? 0.0 : 2.0 * last_refresh;
-      // A display that follows the frames (G-Sync, FreeSync, read by the renderer from the display's
-      // own counts) is fed just under its refresh when the cap follows the monitor: at the ceiling it
-      // stops following the frames.
-      // Detection controls the cap, never the player's V-Sync choice. Windows' VRR presentation
-      // path uses interval 0 with ALLOW_TEARING; forcing interval 1 can add display queueing.
+      // Leave the saved V-Sync choice alone. A VRR verdict requests a tear-free
+      // present independently (DXGI interval one or Vulkan FIFO).
       int vrr = renderer->variable_refresh();
       // Measurement only: hidden test windows read as fixed refresh; MELEE_ASSUME_VRR=1 treats the
       // display as variable refresh so the hand-over present path can be timed there.
@@ -281,7 +306,7 @@ class ThreadedBackend final : public Backend {
       probe_refresh = last_refresh;
       stats_were_readable = stats_readable;
       previous_vrr = vrr;
-      const double vrr_cap = vrr::under_refresh(last_refresh);
+      double wanted = vrr::presentation_cap(live_options.fps_cap, last_refresh, vrr);
       // Frames as fast as the refresh look alike on both kinds of display, so the counts cannot tell
       // them apart. Once, for four seconds at the start, frames are held to 90% of the refresh to
       // find out. Melee's own frames stay 60 a second; only the in-between frames thin out.
@@ -294,126 +319,11 @@ class ThreadedBackend final : public Backend {
         if (vrr < 0 && host::now_seconds() < probe_until) wanted = 0.9 * last_refresh;
         else probe_state = 2;
       }
-      // Only for "follow the monitor" (the default): a cap or "uncapped" the player chose is kept,
-      // since the game never lowers the frame rate on its own (B-953: uncapped on a 240 Hz G-Sync
-      // screen was held at 224).
-      if (vrr == 1 && live_options.fps_cap < 0 && (wanted <= 0.0 || wanted > vrr_cap)) wanted = vrr_cap;
-      // NVIDIA frame generation 2x..6x: render the target rate divided by the multiplier and let
-      // generation fill the rest. Rendering at the full target left no room for generated frames,
-      // so none were shown (NVIDIA's guide: the frame limit applies to rendered frames).
-      const int fg_mult = renderer->frame_generation_multiplier();
-      if (fg_mult > 1) {
-        if (wanted <= 0.0) wanted = vrr == 1 ? vrr_cap : last_refresh;
-        wanted /= fg_mult;
-        if (fg_logged != fg_mult) {
-          fg_logged = fg_mult;
-          host::log("pacing: frame generation %dx, rendering %.0f frames a second for %.0f shown", fg_mult, wanted, wanted * fg_mult);
-        }
-      } else fg_logged = 1;
-      renderer->set_display_refresh(last_refresh, vrr == 1);   // G-Sync/FreeSync: never tear (0.8.99 report)
       cap_period = wanted > 0.0 ? 1.0 / wanted : 0.0;
-      // With Reflex on, its own limiter holds the rate (in its sleep, at the start of each frame) and
-      // this thread's timer stands aside, so the two never wait on each other. "Follow the monitor"
-      // with V-Sync off sits where NVIDIA puts it for G-Sync, refresh * (1 - refresh / 3600): 225 at
-      // 240 Hz, 189 at 200 Hz, inside the variable refresh range so G-Sync never tears at the top.
-      // With V-Sync on it is left to the display: the driver applies that same limit itself when
-      // G-Sync is active, and a display without it is paced by V-Sync at its full refresh (a fixed
-      // 240 Hz screen fed 225 frames would show some of them twice).
-      // Locked (no sub-frames) keeps the old path: one present per game frame, Reflex markers only.
-      // On a display known to follow the frames Reflex holds the same rate as above; on one known to
-      // refresh at a fixed rate, "follow the monitor" is its full refresh (V-Sync, when on, paces it).
-      // V-Sync with "follow the monitor" on a display not known to follow the frames: Reflex holds the
-      // refresh too. Left to V-Sync alone, a driver forcing V-Sync off (NVIDIA control panel) ran a
-      // 500 Hz fixed-refresh screen at 745 fps with tearing (0.9.209 report, 11-17).
-      const double reflex_hz = vrr == 1 || probe_state == 1 || fg_mult > 1 ? wanted
-                             : live_options.fps_cap > 0 ? live_options.fps_cap
-                             : live_options.fps_cap < 0 ? (vrr == 0 || live_options.vsync ? last_refresh : vrr_cap)
-                             : present_uncapped ? 0.0 : 2.0 * last_refresh;
-      const bool reflex_pacing = renderer->reflex_pacing(subframes ? reflex_hz : 0.0) && subframes;
-      handover_present = handover_env;
-      if (present_lock && vrr == 1 && !reflex_pacing && cap_period > 0.0) {
-        const double n = std::max(2.0, std::floor(SIM_PERIOD / cap_period + 1e-6));
-        cap_period = SIM_PERIOD / n;
-        handover_present = true;
-        if (lock_logged != (int)n) {
-          lock_logged = (int)n;
-          host::log("pacing: frame-locked grid, %d presents per game frame (%.1f Hz), new frames presented on arrival", (int)n, n / SIM_PERIOD);
-        }
-      }
       if (host::window_closed()) { queue.finish(true); break; }
-      {
-        // The PC settings panel can switch sub-frame animation at run time.
-        // Judged on the rate actually being presented, not on the setting: "follow the monitor" on
-        // a 60 Hz display presents 60 frames a second, which is the same one-frame-per-tick case as
-        // an explicit cap of 60 and has the same problem. Re-posing then buys no smoothness and
-        // costs delay and accuracy, which is what the stage glitch reports at 60 were.
-        const double presented_rate = cap_period > 0.0 ? 1.0 / cap_period : 0.0;
-        const bool rate_worth_it = presented_rate <= 0.0 || presented_rate > 60.5;
-        bool now_sub = live_options.subframe != SubFrameMode::Off && rate_worth_it;
-        set_subframes_active(now_sub);
-        if (now_sub != subframes) {
-          subframes = now_sub;
-          if (subframes && cur >= 0) solver.set_frames(have_prev ? &frames[cur ^ 1] : nullptr, &frames[cur]);
-        }
-      }
-      // Tear-free without V-Sync's queue, for displays that refresh at a fixed rate (G-Sync and
-      // FreeSync off): one frame per refresh. Each frame is started just after a vertical blank,
-      // shows the moment of the following blank, and is presented synced so it flips at that blank:
-      // a whole refresh for drawing it, never a tear, never more than one frame queued. It costs up
-      // to one refresh of display delay against tearing. If two presents in a row wait more than
-      // 1.5 refreshes (the frame missed its blank), it stops for the session and the frame cap clock
-      // paces. MELEE_SCANLINE_SYNC=1 turns it on.
-      scanline_active = false;
-      if (scanline_sync && !scanline_failed && subframes && vrr != 1 && probe_state != 1 && !live_options.vsync && !reflex_pacing &&
-          options_.pin_phase < 0 && (live_options.fps_cap <= 0 || live_options.fps_cap >= 0.98 * last_refresh)) {
-        std::string why;
-        if (scanline_flip <= 0.0) {
-          double blank = 0, period = 0;
-          if (renderer->vblank_next(host::now_seconds(), last_refresh, &blank, &period, &why)) {
-            double flip = blank + period;   // drawn after the coming blank, flipped at the one after
-            if (flip < last_scanline_flip + 0.5 * period) flip += period;   // that refresh already has its frame
-            scanline_flip = flip; scanline_period = period;
-          }
-        }
-        if (scanline_flip > 0.0) {
-          next_present = scanline_flip - scanline_period + 0.0003 + render_budget;   // the loop starts render_budget before next_present
-          cap_period = scanline_period;
-          scanline_active = true;
-          if (!scanline_logged_on) {
-            host::log("pacing: tear-free on, one frame per vertical blank (every %.3f ms), drawn the refresh before", scanline_period * 1000.0);
-            scanline_logged_on = true; scanline_why.clear();
-          }
-        } else if (why != scanline_why) {
-          host::log("pacing: tear-free waiting (%s); the frame cap clock paces meanwhile", why.c_str());
-          scanline_why = why; scanline_logged_on = false;
-        }
-      }
-      renderer->set_display_refresh(last_refresh, vrr == 1 || scanline_active);
-      authored = live_options.subframe == SubFrameMode::Authored || live_options.subframe == SubFrameMode::AuthoredInterpolate;
-      interpolate = live_options.subframe == SubFrameMode::Interpolate || live_options.subframe == SubFrameMode::AuthoredInterpolate;
-      set_authored_capture_wanted(subframes && authored);
-      set_predict_owners(subframes && authored && !interpolate);   // the glide moves each fighter as one piece
-      // The menus, the character select and the stage select are moved by game code that stops
-      // without warning, so predicting ahead overshoots a cursor and snaps back. Interpolating
-      // between the last two frames never overshoots, and a menu does not need the frame of
-      // latency Predict avoids. Decided from the game's own scene controller, recorded with the
-      // frame: major scene 1 is the menus; in the match modes minor scenes 0 and 1 are the
-      // character and stage selects and 2 is the match. (An earlier version keyed this on "no
-      // skinned draws", which the menus never satisfy: they have skinned draws from frame 4 on.)
-      if (authored && subframes && cur >= 0) {
-        // Anything that is not certainly a running match counts as a menu. Named the other way
-        // round it kept missing screens (the online menus among them), and the two mistakes are not
-        // equal: a menu treated as a match flickers, while a match treated as a menu is only
-        // slightly less smooth. The scene controller's major scene is the mode and the minor scene
-        // is the stage within it; in every mode that plays a match, 0 and 1 are the character and
-        // stage selects and the match itself is 2 and up.
-        const bool in_menus = !frame_in_match(frames[cur]);
-        // A cursor that stops is overshot by prediction and snaps back, which is the menu overshoot
-        // reported on the stage select. Interpolating never overshoots and a menu does not need the
-        // frame of latency Predict avoids, so menus interpolate whichever mode is selected.
-        if (in_menus) interpolate = true;
-        solver.set_menu_mode(in_menus);
-      }
+      renderer->set_display_refresh(last_refresh, vrr == 1);
+      // Menus interpolate even in Authored Predict mode so a cursor that suddenly stops cannot overshoot.
+      const int previous_cur = cur;
       // A present dropped for a newer frame comes straight back here: the upkeep above (window messages,
       // display checks) took 0.2 ms, which the new frame then waited for. Its results from this pass stand.
       upkeep_seconds += host::now_seconds() - upkeep_start; ++upkeep_passes;
@@ -454,10 +364,45 @@ class ThreadedBackend final : public Backend {
         queue.wait_available(std::chrono::milliseconds(2));
         continue;
       }
+      // Read the speed from the queued frame. A change, seek or takeover can already have reached
+      // the simulation thread while the renderer is still presenting a frame from the old speed.
+      const Frame& current = frames[cur];
+      if (frame_in_match(current) && replay_control::before_launch_start(current.source_replay_frame)) {
+        if (got_new) {
+          renderer->set_skip_present(true);
+          renderer->submit_frame(current);
+          renderer->set_skip_present(false);
+          rendered_sequence = current.sequence;
+          if (retired_pending) { queue.recycle(std::move(retired)); retired_pending = false; }
+        } else {
+          if (queue.drained()) break;
+          queue.wait_available(std::chrono::milliseconds(2));
+        }
+        continue;
+      }
+      const bool slow_replay = current.replay_period > 0.0;
+      const double sim_period = slow_replay ? current.replay_period : SIM_PERIOD;
+      const double presented_rate = cap_period > 0.0 ? 1.0 / cap_period : 0.0;
+      // At normal speed re-posing buys nothing with one present per tick. A slow replay has room
+      // for in-betweens even on a 60 Hz display, and prediction is too visible at that scale.
+      const bool now_sub = slow_replay || (live_options.subframe != SubFrameMode::Off &&
+                                          (presented_rate <= 0.0 || presented_rate > 60.5));
+      set_subframes_active(now_sub);
+      if (now_sub && !subframes && !got_new) solver.set_frames(have_prev ? &frames[cur ^ 1] : nullptr, &current);
+      subframes = now_sub;
+      authored = slow_replay || live_options.subframe == SubFrameMode::Authored || live_options.subframe == SubFrameMode::AuthoredInterpolate;
+      interpolate = slow_replay || live_options.subframe == SubFrameMode::Interpolate || live_options.subframe == SubFrameMode::AuthoredInterpolate;
+      set_authored_capture_wanted(subframes && authored);
+      set_predict_owners(subframes && authored && !interpolate);
+      if (authored && subframes && (slow_replay || previous_cur >= 0)) {
+        const bool in_menus = !slow_replay && !frame_in_match(frames[previous_cur]);
+        if (in_menus) interpolate = true;
+        solver.set_menu_mode(in_menus);
+      }
       // Pairing must follow every new frame, including drained ones: the index maps this frame's
       // draws onto the previous frame's, and the ring slots are refilled underneath it.
-      // Put off until after this frame's first present where that present needs no pairing (see
-      // arrival_exact_on); every other path pairs here, as before.
+      // Put off until after this frame's first present where that present needs no pairing;
+      // every other path pairs here, as before.
       const auto pair_now = [&](bool before_present) {
         if (!pair_pending) return;
         pair_pending = false;
@@ -467,21 +412,34 @@ class ThreadedBackend final : public Backend {
       };
       if (got_new && subframes) {
         pair_pending = true;
-        const bool may_wait = arrival_exact_on && authored && !interpolate && (cap_period <= 0.0 || (handover_present && vrr == 1)) &&
-                              !reflex_pacing && !scanline_active && options_.pin_phase < 0 && have_prev && queue.size() == 0;
+        const bool may_wait = authored && !interpolate && cap_period <= 0.0 &&
+                              options_.pin_phase < 0 && have_prev && queue.size() == 0;
         if (!may_wait) pair_now(true);
       }
       if (!subframes) pair_pending = false;
       if (got_new && frames[cur].tick.target > 0.0) {
         const double span = frames[cur].time - frames[cur].tick.target;
-        if (span > 0.0 && span < SIM_PERIOD) handover_span = handover_span > 0.0 ? handover_span + 0.05 * (span - handover_span) : span;
+        if (!slow_replay && span > 0.0 && span < sim_period) handover_span = handover_span > 0.0 ? handover_span + 0.05 * (span - handover_span) : span;
         handover_span_seq = frames[cur].sequence;
       }
       // Backlog (the renderer fell behind, or a compile burst): execute older frames without
       // the solver or a present so their EFB copies exist, then catch up to the newest one. The
-      // simulation never waits on this. Check again after a Reflex sleep too: got_new is false
-      // on that pass, but a newer frame may have arrived while the driver waited.
-      if (frames[cur].sequence != rendered_sequence && queue.size() > 0) {
+      // simulation never waits on this.
+      // Only while the screen changed within the last display period: a renderer slower than the
+      // game always has a newer frame queued, so draining every time it fell behind never presented
+      // anything and the picture froze while the match went on. A screen that has stood for a whole
+      // period shows this frame instead (the sub-frame path below still waits for its slot).
+      const double display_period = cap_period > 0.0 ? cap_period : 1.0 / std::max(last_refresh, 1.0);
+      const bool shown_recently = last_submission > 0.0 && host::now_seconds() - last_submission < display_period;
+      if (frames[cur].sequence != rendered_sequence && queue.size() > 0 && !shown_recently && frames[cur].sequence != stale_counted) {
+        stale_counted = frames[cur].sequence;
+        ++backlog_shown;
+        if (backlog_shown == 1 || backlog_shown % 300 == 0)
+          host::log("renderer: behind the game, showing a queued frame because the screen had not changed for %.1f ms (%llu so far)",
+                    (host::now_seconds() - last_submission) * 1000.0, (unsigned long long)backlog_shown);
+      }
+      if (frames[cur].sequence != rendered_sequence && queue.size() > 0 && shown_recently &&
+          !replay_control::has_launch_range()) {
         pair_now(true);
         renderer->set_skip_present(true);
         renderer->submit_frame(frames[cur]);
@@ -491,7 +449,6 @@ class ThreadedBackend final : public Backend {
         if (drained == 1 || drained % 300 == 0) host::log("renderer: draining a backlog of %zu queued frames (%llu drained so far)", queue.size() + 1, (unsigned long long)drained);
         continue;
       }
-      const Frame& current = frames[cur];
       bool should_render;
       bool arrival_exact = false;   // this present is the new frame exactly as the game drew it
       double t = 0.0, shown_moment = 0.0;
@@ -499,7 +456,7 @@ class ThreadedBackend final : public Backend {
         should_render = current.sequence != rendered_sequence;   // once per simulation frame
         // A paused replay sends no new frames, but its bar and the settings panel still have to be
         // drawn: the frame on screen is submitted again, 60 times a second.
-        if (!should_render && !queue.drained() && (replay_control::repaint_wanted() || yougame::update_handoff_visible()) && host::now_seconds() >= idle_repaint)
+        if (!should_render && !queue.drained() && (replay_control::repaint_wanted()) && host::now_seconds() >= idle_repaint)
           should_render = true;
         // Lag test ledger, "report": the fill changed with an adapter report; the frame on screen goes out again with it.
         static int flash_drawn = -1;
@@ -508,7 +465,7 @@ class ThreadedBackend final : public Backend {
         if (!should_render) {
           if (queue.drained()) break;
           const double due = handover_spin && current.tick.target > 0.0 && handover_span > 0.0
-                           ? current.tick.target + SIM_PERIOD + handover_span : 0.0;
+                           ? current.tick.target + sim_period + handover_span : 0.0;
           const double now = host::now_seconds();
           if (flash_on) {
             std::this_thread::yield();   // tests: the report's change is picked up within microseconds
@@ -522,74 +479,42 @@ class ThreadedBackend final : public Backend {
         }
         idle_repaint = host::now_seconds() + SIM_PERIOD;
       } else {
-        if (reflex_pacing && !reflex_slept && options_.pin_phase < 0) {
-          // Reflex's wait, then back to the top for a game frame that arrived during it, so the
-          // moment shown below is chosen after the wait, not before.
-          renderer->reflex_sleep();
-          reflex_slept = true;
-          continue;
-        }
         double now = host::now_seconds();
         // The moment a game frame stands for. Its hand-over time moves with how long the game took
         // to compute it (2 to 5 ms from frame to frame), so phases measured from it make motion
         // speed up and slow down by that much. The tick's own scheduled start is even; adding the
-        // usual compute time keeps the average where it was. Predict only: Interpolate shows the
-        // previous frame at phase 0, which must never be shown before the new one exists.
+        // usual compute time keeps the average where it was. Slow replays use the replay gate's
+        // release time and interval, since the regular retrace can start before the gate opens.
         double base = current.time;
-        static const bool interp_timeline = [] { const char* v = std::getenv("MELEE_INTERP_TIMELINE"); return !(v && *v == '0'); }();
-        if (phase_timeline && (!interpolate || interp_timeline) && current.tick.target > 0.0) {
+        if (current.tick.target > 0.0) {
           const double span = current.time - current.tick.target;
-          if (span > 0.0 && span < SIM_PERIOD) {
+          if (span > 0.0 && span < sim_period) {
+            double& typical = slow_replay ? replay_span : typical_span;
             if (current.sequence != timeline_sequence) {
               timeline_sequence = current.sequence;
-              typical_span = typical_span > 0.0 ? typical_span + 0.05 * (span - typical_span) : span;
-              // Presented on arrival, a frame handed over earlier than usual would need a phase
-              // under 0 and is clamped, which is a visible step: the base follows the early edge.
-              early_span = early_span > 0.0 ? early_span + (span < early_span ? 0.3 : 0.01) * (span - early_span) : span;
+              typical = typical > 0.0 ? typical + 0.05 * (span - typical) : span;
             }
-            const bool on_arrival = handover_present && vrr == 1 && !reflex_pacing && cap_period > 0;
-            base = current.tick.target + (on_arrival && early_span > 0.0 ? early_span : typical_span);
+            base = current.tick.target + typical;
           }
         }
-        handover_now = handover_present && vrr == 1 && !reflex_pacing && cap_period > 0 && current.sequence != rendered_sequence;
         // The phase of a present whose render starts at `when`.
         // With the hand-over lever every present takes its phase from the moment it is expected to be
         // shown, less one typical submit, so the two kinds of present agree: a grid present is shown
         // at its slot; a hand-over present one submit after now, or at its floor (half a period after
         // the last present) if that is later. Taken at the render start instead, a present that then
         // waited inside Present showed a phase that was too old by that wait: the measured steps.
-        // Every simulation frame shown once exactly as the game drew it (MELEE_KEYFRAME_MODE=anchor-all,
-        // tests): the first present of a new frame at phase 0. Off by default in both modes: anchored,
-        // the first present of each frame jumps back to 0 and motion stalls on every game frame
-        // (measured 10-23 in Interpolate: steps over 2 ms 164 -> 3291 a match against 0.9.17, which
-        // never anchored). snap: at a cap that is a whole multiple of 60, phases rounded to the
-        // present grid so one present lands on 0 every frame.
+        // Anchoring every frame at phase 0 stalls motion on every game frame (measured 10-23 in
+        // Interpolate: steps over 2 ms 164 -> 3291 a match against 0.9.17, which never anchored).
         const auto phase_for = [&](double when) {
-          double ph = (when - base) / SIM_PERIOD;
-          if (handover_present && vrr == 1 && !reflex_pacing && cap_period > 0 && submit_typical > 0.0) {
-            // A new frame's first present submits more (textures, EFB copies) than an in-between one,
-            // so it has its own typical.
-            const double first_typical = submit_first_typical > 0.0 ? submit_first_typical : submit_typical;
-            const double shown = handover_now ? std::max(when + first_typical, last_submission > 0 ? last_submission + 0.5 * cap_period : 0.0)
-                                              : next_present;
-            ph = (shown - submit_typical - base) / SIM_PERIOD;
-          }
-          if (scanline_active) ph = (scanline_flip - base) / SIM_PERIOD;   // shown from that blank on
+          double ph = (when - base) / sim_period;
           ph = std::min(std::max(ph, 0.0), 1.0);   // never extrapolate more than one frame ahead
-          if (options_.pin_phase < 0) {
-            if (keyframe_mode == KF_ANCHOR_ALL && current.sequence != rendered_sequence) ph = 0.0;
-            if (keyframe_mode == KF_SNAP && live_options.fps_cap > 0) {
-              const double k = std::round(live_options.fps_cap / 60.0);
-              if (k >= 2 && std::fabs(live_options.fps_cap - k * 60.0) < 1.0) ph = std::round(ph * k) / k;
-            }
-          }
           return ph;
         };
         double lead = 0.0;
-        if (shown_lead && !live_options.vsync && !scanline_active && !handover_now && options_.pin_phase < 0 && lag_slow > 0.0)
+        if (!live_options.vsync && options_.pin_phase < 0 && lag_slow > 0.0)
           lead = std::min(std::max((lag_fast - lag_slow) + (solve_fast - solve_slow), -0.004), 0.004);
         t = phase_for(now + lead);
-        shown_moment = base + t * SIM_PERIOD;
+        shown_moment = base + t * sim_period;
         if (pair_pending && current.sequence != rendered_sequence && !interpolate && t <= kArrivalPhase) {
           arrival_exact = true; t = 0.0; shown_moment = base;
         }
@@ -602,7 +527,7 @@ class ThreadedBackend final : public Backend {
             queue.wait_available(std::chrono::milliseconds(2));
             continue;
           }
-        } else if (!handover_now && !reflex_pacing && cap_period > 0 && now < next_present - render_budget) {
+        } else if (cap_period > 0 && now < next_present - render_budget) {
           // Start early enough to finish GPU submission before the presentation deadline.
           double wait = next_present - render_budget - now;
           if (wait > 0.0005 + host::sleep_slack()) std::this_thread::sleep_for(std::chrono::microseconds((long long)(std::min(wait - 0.0003, 0.001) * 1e6)));   // not on a system whose sleeps overshoot
@@ -614,18 +539,24 @@ class ThreadedBackend final : public Backend {
       }
       // A hand-over present goes out now: the grid slot it replaces is no deadline for it, only half
       // a period after the last present, so two presents never queue back to back.
-      renderer->set_present_deadline(!(subframes && cap_period > 0 && !reflex_pacing) || scanline_active ? 0
-                                     : handover_now ? (last_submission > 0 ? last_submission + 0.5 * cap_period : 0) : next_present);
+      renderer->set_present_deadline(subframes && cap_period > 0 ? next_present : 0);
       solver_pair_counter().store(subframes ? solver.pair_count() : 0, std::memory_order_relaxed);   // for the backends' "gpu:" line
       renderer->note_shown_moment(shown_moment);
       const double render_start = host::now_seconds();
       double solver_ms = 0;
+      const bool end_frame = replay_control::launch_end_frame(current.source_replay_frame);
+      const bool exact_bound = end_frame || (current.sequence != rendered_sequence &&
+          replay_control::launch_start_frame(current.source_replay_frame));
       if (!arrival_exact) pair_now(true);
-      if (arrival_exact) {
+      if (exact_bound) {
+        t = 1.0;
+        renderer->submit_frame(current);
+        solver.present_as_drawn();
+      } else if (arrival_exact) {
         double t1 = host::now_seconds();
         // The last in-between frame may have put a draw ahead of where this frame turns it back: the
         // frame then goes out with that overshoot kept, to fade over this tick (predict glide).
-        if (arrival_glide_on && solver.arrival_glide(current, overrides)) {
+        if (solver.arrival_glide(current, overrides)) {
           renderer->submit_frame(current, overrides.data());
           ++arrival_glides;
         } else {
@@ -638,7 +569,7 @@ class ThreadedBackend final : public Backend {
         // A repeated present's re-pose stops the moment a newer game frame is pushed (polled by the
         // solver's workers), and is dropped: the newer frame takes this slot.
         const uint64_t pushed_at_start = queue.pushed();
-        const bool repeat = current.sequence == rendered_sequence && options_.pin_phase < 0 && stale_discard;
+        const bool repeat = current.sequence == rendered_sequence && options_.pin_phase < 0;
         const std::function<bool()> newer = [&] { return queue.pushed() != pushed_at_start; };
         const bool built = solver.build(t, interpolate, overrides, authored, repeat ? &newer : nullptr);
         double t1 = host::now_seconds();
@@ -647,7 +578,7 @@ class ThreadedBackend final : public Backend {
           goto take_frame;   // the newer frame is picked up and presented in this slot
         }
         solver_ms = (t1-t0)*1000.0;
-        const bool cancellable = repeat && submit_cancel;
+        const bool cancellable = repeat;
         if (cancellable) renderer->set_submit_cancel(&newer);
         renderer->submit_frame(current, overrides.data());
         if (cancellable) {
@@ -677,7 +608,6 @@ class ThreadedBackend final : public Backend {
       // CPU-side intervals between presentation returns, including repeated/subframes.
       // A sequence change catches an entire catch-up between two presents.
       rollback_present.present(host::rollback::presentation, host::rollback::now_ns());
-      reflex_slept = false;
       const double present_wait = renderer->presentation_wait_seconds();
       render_budget = std::max(render_budget * 0.95, render_end-render_start-present_wait+0.0002);
       if (subframes) {
@@ -695,17 +625,20 @@ class ThreadedBackend final : public Backend {
           lag_slow = lag_slow > 0.0 ? lag_slow + 0.01 * (lag - lag_slow) : lag;
         }
       }
-      { const double s = std::min(render_end - render_start - present_wait, 0.010);
-        if (current.sequence != rendered_sequence) submit_first_typical = submit_first_typical > 0.0 ? submit_first_typical + 0.05 * (s - submit_first_typical) : s;
-        else submit_typical = submit_typical > 0.0 ? submit_typical + 0.02 * (s - submit_typical) : s; }
-      if (trace.file) std::fprintf(trace.file, "%llu,%llu,%.6f,%.3f,%.3f,%.3f,%.3f,%.3f,%u,%u,%.3f,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\n",
+      if (trace.file) std::fprintf(trace.file, "%llu,%llu,%.6f,%.3f,%.3f,%.3f,%.3f,%.3f,%u,%u,%.3f,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%d\n",
           (unsigned long long)(presented+1), (unsigned long long)current.sequence, t,
           (render_start-current.time)*1000.0, last_submission ? (render_end-last_submission)*1000.0 : 0.0,
           solver_ms, (render_end-render_start-present_wait)*1000.0-solver_ms, present_wait*1000.0, solver.stats().authored, solver.stats().paired, host::last_sim_frame_ms(),
           solver.stats().draws, solver.stats().missing, solver.stats().hud, solver.stats().state, solver.stats().geometry,
           solver.stats().projection, solver.stats().state_register, solver.stats().skinned,
           solver.stats().posed, solver.stats().posed_skinned, current.source_retrace,
-          (unsigned)current.scene_major, (unsigned)current.scene_minor, current.source_match_frame);
+          (unsigned)current.scene_major, (unsigned)current.scene_minor, current.source_match_frame,
+          current.source_replay_frame);
+      if (end_frame) {
+        host::log("replay: showed requested end frame %d", current.source_replay_frame);
+        host::request_exit(0);
+        break;
+      }
       if (latency_trace && current.sequence != latency_sequence && current.tick.pad > 0) {
         latency_sequence = current.sequence;
         const host::TickTiming& k = current.tick;
@@ -766,40 +699,16 @@ class ThreadedBackend final : public Backend {
       rendered_sequence = current.sequence;
       ++presented; ++stats_presented;
       ++phase_bins[t >= 1.0 ? 4 : (int)(t * 4.0)];
-      if (scanline_active) {
-        last_scanline_flip = scanline_flip;   // the next one is taken from the vertical blank again
-        scanline_flip = 0.0;
-        scanline_misses = present_wait > 1.5 * scanline_period ? scanline_misses + 1 : 0;
-        if (scanline_misses >= 2) {
-          scanline_failed = true;
-          host::log("pacing: tear-free stopped: two presents in a row waited %.1f ms (refresh %.3f ms); the frame cap clock paces from now on",
-                    present_wait * 1000.0, scanline_period * 1000.0);
-        }
-      } else if (handover_now) {
-        // Restart the grid from this present; the next hand-over's present is predicted from the
-        // usual tick-start-to-hand-over time.
-        // Measured, not render_budget: that holds a slow present's time for a while and pushed the
-        // grid 10 ms or more out after every hitch.
-        const double presented_at = render_end;
-        next_present = presented_at + cap_period;
-        handover_due = current.tick.target > 0.0 && handover_span > 0.0
-                     ? current.tick.target + SIM_PERIOD + handover_span + std::min(render_end - render_start, 0.006) : 0.0;
-        if (next_present <= host::now_seconds()) next_present = host::now_seconds() + cap_period;
-      } else if (cap_period > 0) {
+      if (cap_period > 0) {
         double now = host::now_seconds();
         // Skip missed slots; never emit catch-up bursts after a stall.
         next_present += cap_period;
         if (next_present <= now) next_present += (std::floor((now-next_present)/cap_period)+1.0)*cap_period;
       }
-      // A slot landing just before the predicted hand-over would hold that present back by the
-      // display's minimum interval: skip it (5, 5, 6.7 ms at 200 Hz instead of 5, 5, 5, 1.7).
-      if (handover_present && vrr == 1 && handover_due > 0.0 && !scanline_active &&
-          next_present > handover_due - 0.6 * cap_period && next_present < handover_due + 0.5 * cap_period)
-        next_present += cap_period;
       double now = host::now_seconds();
       if (now - stats_time >= 1.0) {
         const SubFrameStats& s = solver.stats();
-        // The rates in the title only with the Performance overlay on; otherwise just "Melee Unlocked".
+        // The rates in the title only with the Performance overlay on; otherwise just the product name (product_identity.h).
         static bool stats_title = false;
         if (live_options.performance_overlay) {
           wchar_t title[256];
@@ -817,12 +726,8 @@ class ThreadedBackend final : public Backend {
           // The cap the pacing actually used, not the setting: "uncapped" is held at twice the
           // display's refresh unless MELEE_PRESENT_UNCAPPED=1, and -1 is whatever the monitor runs at.
           char cap_text[64];
-          if (reflex_pacing && reflex_hz > 0)
-            std::snprintf(cap_text, sizeof cap_text, "cap %.0f by Reflex%s", reflex_hz,
-                          vrr == 1 ? ", synced under the G-Sync or FreeSync refresh" : live_options.fps_cap < 0 ? (vrr == 0 ? ", the monitor's fixed refresh" : ", the monitor's refresh") : "");
-          else if (vrr == 1 && cap_period > 0)
+          if (vrr == 1 && cap_period > 0)
             std::snprintf(cap_text, sizeof cap_text, "cap %.0f, synced under the G-Sync or FreeSync refresh", 1.0 / cap_period);
-          else if (reflex_pacing) std::snprintf(cap_text, sizeof cap_text, "%s, Reflex", live_options.vsync ? "V-Sync" : "no cap");
           else if (cap_period <= 0) std::snprintf(cap_text, sizeof cap_text, "no cap");
           else std::snprintf(cap_text, sizeof cap_text, "cap %.0f%s", 1.0 / cap_period, live_options.fps_cap == 0 ? " = 2x refresh" : live_options.fps_cap < 0 ? " = monitor" : "");
           host::log("display: %.0f fps (%s, sim %.0f Hz, %s, %u draws, %u paired, %u cuts)", stats_presented / (now - stats_time), cap_text, stats_sim / (now - stats_time),
@@ -910,9 +815,6 @@ class ThreadedBackend final : public Backend {
   // a restart, while the same PC was fine in Big Picture, which runs games borderless. Exclusive
   // fullscreen is left for runs without the overlay.
   static RenderOptions without_exclusive_under_overlay(RenderOptions options) {
-#ifdef _WIN32
-    if (yougame::embedded()) options.exclusive_fullscreen = false;
-#endif
     if (options.fullscreen && options.exclusive_fullscreen && GetModuleHandleW(L"GameOverlayRenderer64.dll")) {
       options.exclusive_fullscreen = false;
       host::log("display: the Steam overlay is loaded; using borderless fullscreen instead of exclusive");
@@ -929,7 +831,7 @@ class ThreadedBackend final : public Backend {
       bool started = false;
       try {
         if (options.api == RenderApi::Vulkan && !vulkan_available()) {
-          host::log("vulkan: not usable on this system; starting on the default renderer");
+          host::log("vulkan: not usable on this system; starting on the fallback renderer");
           options.api = options_.api = RenderApi::D3D12;
         }
         host::window_prefer_vulkan(options.api == RenderApi::Vulkan);
@@ -941,35 +843,45 @@ class ThreadedBackend final : public Backend {
         if (options.fullscreen && !options.exclusive_fullscreen) host::window_set_fullscreen(true);
         // The swapchain must match the window as it is now (fullscreen covers the monitor, not window_w x window_h).
         int client_w = options.window_w, client_h = options.window_h;
-        host::window_client_size(&client_w, &client_h);
-        // DLSS, the graphics device and the shaders start on a worker while this thread keeps the window
-        // answering (window.h window_responsive): a window silent for seconds read as hung, and the
-        // YouGame app hid its button over it until the first frame.
+        if (!options.replay_recording) host::window_client_size(&client_w, &client_h);
+        // The graphics device and the shaders start on a worker while this thread keeps the window
+        // answering OS events during startup.
         std::unique_ptr<Backend> renderer;
         host::window_responsive([&] {
-          // MELEE_TEST_STARTUP_STALL_MS (hidden test runs): a slow DLSS or driver start, in milliseconds.
+          // MELEE_TEST_STARTUP_STALL_MS (hidden test runs): a slow driver start, in milliseconds.
           if (std::getenv("MELEE_NO_GC_ADAPTER"))
             if (const char* stall = host::test_env::getenv("MELEE_TEST_STARTUP_STALL_MS"))
               std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(stall)));
           renderer.reset(create_render_backend(window, std::max(client_w, 1), std::max(client_h, 1), options));
         });
-        host::window_set_resize_callback([&renderer](int w, int h) { render_resize(renderer.get(), w, h); });
+        // Vulkan passed the probe and still did not start: the window is made again for the fallback
+        // renderer (gx_backend.cpp).
+        if (!renderer && options.api == RenderApi::Vulkan && !options.prewarm_only) {
+          host::log("vulkan: could not start; starting on the fallback renderer");
+          renderer.reset(create_fallback_backend(options, visible));
+          options_.api = options.api;
+        }
+        if (!renderer) throw std::runtime_error("no renderer could start");
+        if (!options.replay_recording)
+          host::window_set_resize_callback([&renderer](int w, int h) { render_resize(renderer.get(), w, h); });
         // The window answered during startup, so it may have been sized meanwhile: the swap chain follows.
-        {
+        if (!options.replay_recording) {
           int now_w = client_w, now_h = client_h;
           host::window_client_size(&now_w, &now_h);
           if (now_w > 0 && now_h > 0 && (now_w != client_w || now_h != client_h)) render_resize(renderer.get(), now_w, now_h);
         }
         reset_supported_ = renderer->supports_game_reset();
         init.set_value(); started = true;
-        present_loop(renderer.get());
+        if (options.replay_recording) record_replay(*renderer, *options.replay_recording);
+        else present_loop(renderer.get());
         host::window_set_resize_callback({});
         renderer.reset();
         host::window_destroy();
       } catch (const std::exception& e) {
         host::log("renderer: fatal error on the render thread: %s", e.what());
+        if (options.replay_recording) std::fprintf(stderr, "Replay recording failed: %s\n", e.what());
         if (!started) init.set_exception(std::current_exception());
-        else host::request_exit(3);
+        else host::request_exit(options.replay_recording ? 1 : 3);
         queue.finish(true);
       } catch (...) {
         host::log("renderer: fatal error on the render thread");
@@ -995,14 +907,21 @@ class ThreadedBackend final : public Backend {
     }
     done.get();
   }
-  ~ThreadedBackend() override { queue.finish(); worker.join(); }
+  ~ThreadedBackend() override {
+    queue.finish();
+    if (worker.joinable()) worker.join();
+  }
   void submit_frame(const Frame& frame) override {
     host::SimCostScope cost(host::SIM_QUEUE);
     if (!queue.push(frame)) throw ExitRequested{host::exit_code()};
   }
   void submit_and_recycle(Frame& frame) override {
     host::SimCostScope cost(host::SIM_QUEUE);
+    const bool last = replay_control::launch_end_frame(frame.source_replay_frame);
     if (!queue.push_and_recycle(frame)) throw ExitRequested{host::exit_code()};
+    // Give the last requested frame time to reach the display or finish writing
+    // before the simulation can shut down and fix the process's exit code.
+    if (last) { queue.finish(); worker.join(); }
   }
 };
 }

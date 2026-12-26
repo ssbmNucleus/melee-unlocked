@@ -1,4 +1,4 @@
-// YouGame gcManifest content_sha1, version 2. No window or game dependencies.
+// Disc content identity, version 2. The domain separator is part of the persisted digest format.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include <algorithm>
@@ -8,20 +8,25 @@
 #include <string>
 #include <vector>
 
-namespace source_port::mods {
+namespace host {
 // make_sha1() supplies an incremental SHA-1 with update(data, size) and hex().
 // Raw name bytes are retained: the manifest is latin1, never UTF-8 encoded or sorted.
 // Empty on malformed/truncated images or a failed read/hash. Memory use is bounded.
 template<class MakeSha1>
-std::string gc_content_sha1(const std::filesystem::path& path, MakeSha1 make_sha1) {
+std::string gc_content_sha1(const std::filesystem::path& path, MakeSha1 make_sha1, bool* read_failed = nullptr) {
   std::error_code ec;
   const uint64_t size = std::filesystem::file_size(path, ec);
-  if (ec) return {};
   std::ifstream in(path, std::ios::binary);
+  if (ec || !in) {
+    if (read_failed) *read_failed = true;
+    return {};
+  }
   const auto read = [&](uint64_t off, void* dst, size_t n) {
     if (off > size || n > size - off) return false;
     in.clear(); in.seekg(static_cast<std::streamoff>(off));
-    return in.good() && (n == 0 || bool(in.read(static_cast<char*>(dst), n)));
+    if (in && (n == 0 || in.read(static_cast<char*>(dst), n))) return true;
+    if (read_failed) *read_failed = true;
+    return false;
   };
   const auto be = [](const uint8_t* p) {
     return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
@@ -88,4 +93,4 @@ std::string gc_content_sha1(const std::filesystem::path& path, MakeSha1 make_sha
   }
   return total.hex();
 }
-} // namespace source_port::mods
+} // namespace host

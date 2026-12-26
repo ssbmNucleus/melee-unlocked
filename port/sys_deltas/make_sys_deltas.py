@@ -27,7 +27,23 @@ def read_target(folder, name, rev=None):
                           check=True, stdout=subprocess.PIPE).stdout
 
 
+def last_rev_with_targets():
+    """The newest commit that still has the whole targets: the parent of the one that removed them."""
+    path = (Path("port") / SYS[0] / "GameFiles" / "GALE01" / TARGETS[0]).as_posix()
+    removed = subprocess.run(["git", "-C", str(PORT.parent), "log", "-1", "--format=%H", "--diff-filter=D", "--", path],
+                             check=True, stdout=subprocess.PIPE, universal_newlines=True).stdout.strip()
+    if not removed:
+        raise ValueError("the Sys targets are not in the working tree and no commit removed them: pass --targets-rev")
+    return removed + "^"
+
+
 def targets(rev=None):
+    # Not in the tree since they were untracked (only ever disc derived): without --targets-rev they come
+    # from the last commit that had them. Copies put back in the three folders (a new Slippi release's,
+    # say) are read from the tree instead, as before.
+    if rev is None and not all((PORT / folder / "GameFiles" / "GALE01" / name).is_file() for folder in SYS for name in TARGETS):
+        rev = last_rev_with_targets()
+        print("targets: not in the working tree; reading them from {}".format(rev), flush=True)
     result = {}
     for name in TARGETS:
         copies = [read_target(folder, name, rev) for folder in SYS]
@@ -160,7 +176,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("disc", type=Path)
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
-    parser.add_argument("--targets-rev", help="read the Sys targets from this git revision (e.g. the upstream tag)")
+    parser.add_argument("--targets-rev", help="read the Sys targets from this git revision (e.g. the upstream tag); "
+                        "default: the working tree when the three folders have them, else the last commit that had them")
     parser.add_argument("--compliance-only", action="store_true", help="require zero full-disc matches at any delta offset")
     args = parser.parse_args(argv)
     try:

@@ -19,7 +19,7 @@ bool fake(uint8_t cmd, const uint8_t* p, uint32_t n, std::vector<uint8_t>& reply
 }
 int32_t call(uint8_t cmd, const uint8_t* p, uint32_t n, std::vector<uint8_t>& out) {
   out.assign(4096, 0); uint32_t size = 0;
-  const int32_t r = online::native_command(cmd, p, n, out.data(), 4096, &size, 4096, true, fake);
+  const int32_t r = online::native_command(cmd, p, n, out.data(), 4096, &size, 4096, fake);
   out.resize(size);
   return r;
 }
@@ -83,9 +83,9 @@ int main() {
   CHECK(call(online::CMD_GET_ONLINE_STATUS, b5, 1, out) == online::NATIVE_COMMAND_BOUNDS);
 
   // B3 reply (MSRB, 1030 bytes) at the design's offsets.
-  static_assert(menu::MSRB_SIZE == 1030, "MSRB size");
-  static_assert(menu::MSRB_GAME_INFO + menu::GAME_INFO_LEN == menu::MSRB_MATCH_ID, "game info");
-  static_assert(menu::MSRB_ERROR + menu::ERROR_LEN == menu::MSRB_GAME_INFO, "error");
+  static_assert(MUW_MATCH_STATE_RX_SIZE == 1030, "MSRB size");
+  static_assert(MUW_MATCH_STATE_RX_GAME_INFO + MUW_MATCH_STATE_RX_GAME_INFO_BYTES == MUW_MATCH_STATE_RX_MATCH_ID, "game info");
+  static_assert(MUW_MATCH_STATE_RX_ERROR_TEXT + MUW_MATCH_STATE_RX_ERROR_TEXT_BYTES == MUW_MATCH_STATE_RX_GAME_INFO, "error");
   g_reply.assign(1030, 0);
   g_reply[0] = 4; g_reply[1] = 1; g_reply[2] = 0; g_reply[3] = 1; g_reply[4] = 0;
   g_reply[5] = 0xDE; g_reply[6] = 0xAD; g_reply[7] = 0xBE; g_reply[8] = 0xEF; g_reply[9] = 2;

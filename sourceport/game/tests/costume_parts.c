@@ -1,5 +1,6 @@
 /* A costume accessory may contain fewer meshes than its retail visibility table. */
 #include <assert.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #define MU_NATIVE 1
@@ -10,7 +11,6 @@ typedef struct { unsigned count; HSD_DObj** data; } DObjList;
 typedef struct { int x0; u8* x4; } TempS;
 typedef struct { int x0; TempS* x4; } FtPartsVisLookup;
 typedef struct { int model_num; FtPartsVisLookup* xC[5]; int cleared[5]; } FtPartsVis;
-enum { true = 1, false = 0 };
 static HSD_DObj mesh;
 static int writes;
 static void HSD_DObjSetFlags(HSD_DObj* object, int bits) {

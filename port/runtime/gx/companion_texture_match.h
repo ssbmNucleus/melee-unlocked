@@ -10,7 +10,7 @@
 
 #include "companion_texture_map.h"
 
-namespace gx::texpack::native_companions {
+namespace gx::texture_replacements::native_companions {
 
 // The table row a costume file's picture lives in. Nana's costume suffixes differ from Popo's but
 // each is the same Ice Climbers selector ordinal. Sheik shares Zelda's portrait at the same
@@ -92,4 +92,4 @@ inline TextureName parse_texture_name(const std::string& base) {
   return name;
 }
 
-}  // namespace gx::texpack::native_companions
+}  // namespace gx::texture_replacements::native_companions

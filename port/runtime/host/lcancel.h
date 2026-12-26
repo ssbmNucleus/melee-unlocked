@@ -8,7 +8,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include <string>
-#include "host.h"
+#include "../abi/mu_host.h"
+#include "host_input.h"
 #include "lcancel_policy.h"
 #include "../abi/mu_lcancel_view.h"
 
@@ -30,14 +31,12 @@ void set_log_path(const std::string& path);
 // Called from HLE(PADRead) with the freshly polled pads, before the guest sees them. Observes the
 // local fighters, raises the analog L trigger when the automatic press is enabled and allowed, and
 // flashes red on a missed L-cancel or green on success, according to the chosen feedback mode.
-// Ranked CPU brackets suppress injection while retaining the display-only feedback.
-void apply(host::PadState pads[4], bool allow_automatic = true);
+// automatic_ports selects the pads that may receive the assist. Watched replay ports keep the
+// recorded inputs, while a takeover port uses the live player's saved setting.
+void apply(host::PadState pads[4], uint8_t automatic_ports = 0x0F);
 // The native game keeps its fighters in its own layout, so it hands the values this helper reads
 // over itself (MuGameApi.lcancel_view). Unset, they are read from guest memory (recompiled build).
 void set_native_view(void (*fill)(MuLcancelView* out));
-#ifdef YOUGAME_AGENT_TEST_HOOK
-void agent_test_view(MuLcancelView* out);
-#endif
 
 // The indicator itself needs nothing from the UI: feedback tints the fighter through
 // gx::set_player_tint, which is a renderer-side colour and never a write into the game.
@@ -49,8 +48,5 @@ const char* auto_suppressed_mode();
 // True while an online session exists and its match has not started: matchmaking and the online
 // character select screen. The notice about the suppressed setting belongs here.
 bool online_session_pending();
-// True when this side presses for L-cancels in the current online session (set on, and the mode
-// allows it). Sent to Direct opponents in the build message so their screen can say so.
-bool automatic_active_online();
 
 }  // namespace lcancel

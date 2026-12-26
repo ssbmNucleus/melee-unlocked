@@ -1,28 +1,27 @@
 /* The library's entry point, and the host table everything else in the shim calls through. */
 #include "mu_test_env.h"
 #include "mu_host.h"
+#include "mu_abi_hash.h"
 #include "mu_shim.h"
 #include "mu_20xx_cpu.h"
+#include "mu_widescreen.h"
+
+#ifdef MU_GAME_COVERAGE
+#include <gcov.h>
+
+/* The Windows host uses TerminateProcess, bypassing the DLL's gcov exit handlers. */
+MU_EXPORT void mu_game_dump_coverage(void)
+{
+    __gcov_dump();
+}
+#endif
 
 _Static_assert(MU_OPTION_NO_SCREEN_SHAKE == MU_GAME_OPTION_NO_SCREEN_SHAKE, "option bits");
 _Static_assert(MU_OPTION_PAL_STOCK_ICONS == MU_GAME_OPTION_PAL_STOCK_ICONS, "option bits");
 _Static_assert(MU_OPTION_VANILLA == MU_GAME_OPTION_VANILLA, "option bits");
-_Static_assert(MU_OPTION_WIDESCREEN == MU_GAME_OPTION_WIDESCREEN, "option bits");
 _Static_assert(MU_OPTION_TRUE_WIDESCREEN == MU_GAME_OPTION_TRUE_WIDESCREEN, "option bits");
 _Static_assert(MU_OPTION_LANGUAGE_MASK == MU_GAME_OPTION_LANGUAGE_MASK &&
                MU_OPTION_LANGUAGE_SHIFT == MU_GAME_OPTION_LANGUAGE_SHIFT, "option bits");
-_Static_assert(MU_OPTION_TE == MU_GAME_OPTION_TE && MU_OPTION_TE_TOURNAMENT == MU_GAME_OPTION_TE_TOURNAMENT &&
-               MU_TE_HOLD_START_PAUSE == MU_GAME_OPTION_TE_HOLD_START_PAUSE &&
-               MU_TE_FROZEN_STAGES == MU_GAME_OPTION_TE_FROZEN_STAGES &&
-               MU_TE2_STADIUM_FROZEN == MU_GAME_OPTION2_STADIUM_FROZEN &&
-               MU_TE2_ARCADE_PACK == MU_GAME_OPTION2_ARCADE_PACK &&
-               MU_TE_NO_STAR_KO == MU_GAME_OPTION_TE_NO_STAR_KO &&
-               MU_TE_INFINITE_SHIELDS == MU_GAME_OPTION_TE_INFINITE_SHIELDS &&
-               MU_TE_TAUNT_CANCEL == MU_GAME_OPTION_TE_TAUNT_CANCEL &&
-               MU_TE_UNFREEZE_ENDGAME == MU_GAME_OPTION_TE_UNFREEZE_ENDGAME &&
-               MU_TE_FIXED_CAMERA == MU_GAME_OPTION_TE_FIXED_CAMERA &&
-               MU_TE_CPU_ZELDA_SHEIK == MU_GAME_OPTION_TE_CPU_ZELDA_SHEIK &&
-               MU_TE_HANDICAP_STOCKS == MU_GAME_OPTION_TE_HANDICAP_STOCKS, "20XX TE option bits");
 _Static_assert(MU_OPTION_LAB == MU_GAME_OPTION_LAB && MU_OPTION_LAB_BUBBLES == MU_GAME_OPTION_LAB_BUBBLES &&
                MU_OPTION_LAB_BUBBLES_ONLY == MU_GAME_OPTION_LAB_BUBBLES_ONLY, "Training Lab option bits");
 _Static_assert(MU_OPTION_LAB_DI_MASK == MU_GAME_OPTION_LAB_DI_MASK &&
@@ -35,68 +34,83 @@ _Static_assert(MU_OPTION_LAB_DI_MASK == MU_GAME_OPTION_LAB_DI_MASK &&
 
 char* getenv(const char* name);
 
-/* Older hosts keep the standalone diagnostic behavior. */
+#ifdef NUCLEUS_PUBLIC_BUILD
+/* The player release (docs/client-release.md): the host's --print-info reports this export as
+ * game_public_build, and windows-build/client_release.py packages only a library that has it. */
+MU_EXPORT const int mu_public_build = 1;
+#else
+/* The host's crash report tests (port/app/crash_report.cpp, MELEE_TEST_CRASH_KIND game-code and
+ * guard-page): one read through the pointer the host gives, so the instruction that faults is the
+ * game library's own. A public build has no such export. */
+MU_EXPORT int mu_test_read(const volatile int* p)
+{
+    return *p;
+}
+#endif
+
+/* An empty slot keeps the standalone diagnostic behavior. A public build reads nothing, whatever the host. */
 const char* mu_test_getenv(const char* name)
 {
-    return mu_host && mu_host->version >= 22 && mu_host->test_getenv
+#ifdef NUCLEUS_PUBLIC_BUILD
+    (void)name;
+    return 0;
+#else
+    return mu_host && mu_host->test_getenv
         ? mu_host->test_getenv(name) : getenv(name);
+#endif
 }
 
 unsigned int mu_game_options(void)
 {
-#ifdef MU_NO_SLIPPI
-    /* Only the online menus are forced off. The vanilla switch is the host's to pass, as in the
-     * normal build: forcing it on here also switched off the training packs, which have nothing to
-     * do with the online service this build leaves out. Music stays the game's own stream
-     * (mu_jukebox_music in mu_audio.c). */
-    return (mu_host && mu_host->game_options ? mu_host->game_options() : 0) & ~MU_GAME_OPT_SLIPPI_MENUS;
-#else
     return mu_host && mu_host->game_options ? mu_host->game_options() : 0;
-#endif
 }
 
 unsigned int mu_game_options2(void)
 {
-    return mu_host && mu_host->version >= 14 && mu_host->game_options2 ? mu_host->game_options2() : 0;
+    return mu_host && mu_host->game_options2 ? mu_host->game_options2() : 0;
 }
 
-_Static_assert(MU_TE2_NEUTRAL_SPAWNS == MU_GAME_OPTION2_TE_NEUTRAL_SPAWNS && MU_TE2_V100 == MU_GAME_OPTION2_TE_V100 &&
-               MU_TE2_DL64_QUIET == MU_GAME_OPTION2_TE_DL64_QUIET &&
-               MU_TE2_RESET_TOURNAMENT == MU_GAME_OPTION2_TE_RESET_TOURNAMENT &&
-               MU_TE2_FROZEN_TOGGLE == MU_GAME_OPTION2_TE_FROZEN_TOGGLE &&
-               MU_TE2_SKIP_RESULTS == MU_GAME_OPTION2_TE_SKIP_RESULTS &&
-               MU_TE2_RANDOM_MUSIC == MU_GAME_OPTION2_TE_RANDOM_MUSIC &&
-               MU_TE2_SHIELD_COLORS == MU_GAME_OPTION2_TE_SHIELD_COLORS &&
-               MU_TE2_NO_SCREEN_RUMBLE == MU_GAME_OPTION2_TE_NO_SCREEN_RUMBLE &&
-               MU_TE2_LCANCEL_FLASH == MU_GAME_OPTION2_TE_LCANCEL_FLASH &&
-               MU_TE2_SPOOF_PLUGINS == MU_GAME_OPTION2_TE_SPOOF_PLUGINS &&
-               MU_TE2_LCANCEL_WHEELS == MU_GAME_OPTION2_TE_LCANCEL_WHEELS &&
-               MU_TE2_BUBBLES == MU_GAME_OPTION2_TE_BUBBLES &&
-               MU_TE2_INPUT_DISPLAY == MU_GAME_OPTION2_TE_INPUT_DISPLAY &&
-               MU_TE2_CPU_SMART_DI == MU_GAME_OPTION2_TE_CPU_SMART_DI &&
-               MU_TE2_COLOR_OVERLAYS == MU_GAME_OPTION2_TE_COLOR_OVERLAYS &&
-               MU_TE2_HANDWARMERS == MU_GAME_OPTION2_TE_HANDWARMERS &&
-               MU_TE2_STAGE_STRIKE == MU_GAME_OPTION2_TE_STAGE_STRIKE &&
-               MU_TE2_20XX_CPUS == MU_GAME_OPTION2_TE_20XX_CPUS, "20XX TE second word bits");
+
+_Static_assert(MU_OPTION2_STADIUM_FROZEN == MU_GAME_OPTION2_STADIUM_FROZEN &&
+               MU_OPTION2_20XX_CPUS == MU_GAME_OPTION2_20XX_CPUS, "offline option bits");
 
 unsigned int mu_game_options3(void)
 {
-    return mu_host && mu_host->version >= 17 && mu_host->game_options3 ? mu_host->game_options3() : 0;
+    return mu_host && mu_host->game_options3 ? mu_host->game_options3() : 0;
 }
 
-/* The presented picture's widening over the game's camera (1 with no True widescreen, or a host
- * before version 20). */
+float mu_widescreen_aspect(void)
+{
+    int mu_scene_uses_wide_camera(void);
+    const float aspect = mu_host && mu_host->widescreen_aspect && mu_scene_uses_wide_camera()
+                             ? mu_host->widescreen_aspect()
+                             : 0.0f;
+    return aspect >= MU_WIDE_RETAIL && aspect <= MU_WIDE_MAX ? aspect : 0.0f;
+}
+
+/* The presented picture's widening over the game's camera (1 with no True widescreen). */
 float mu_picture_widen(void)
 {
-    const float w = mu_host && mu_host->version >= 20 && mu_host->picture_widen ? mu_host->picture_widen() : 1.0f;
+    const float w = mu_host && mu_host->picture_widen ? mu_host->picture_widen() : 1.0f;
     return w >= 1.0f && w <= 4.0f ? w : 1.0f;
 }
 
-/* Display-only options, read live (a host before version 18 has none). */
+/* Display-only options, read live (none when the host leaves the slot empty). */
 unsigned int mu_display_options(void)
 {
-    return mu_host && mu_host->version >= 18 && mu_host->display_options ? mu_host->display_options() : 0;
+    return mu_host && mu_host->display_options ? mu_host->display_options() : 0;
 }
+
+/* Online port colours (Game > Online, "Port colour"): the colour each of a 1v1's two players shows on its
+ * tag and damage display, from the host's display options (MU_DISPLAY_OPTION_PORT_COLOURS: 2 bits for
+ * player 1, 2 for player 2; 0 none). Display only: gameplay and the match state keep the real ports. */
+int mu_port_colour(int slot, int pad_port)
+{
+    const unsigned int w = mu_display_options() >> 28;
+    if (w == 0 || slot < 0 || slot > 1) return pad_port;
+    return slot == 0 ? (int) (w & 3u) : (int) ((w >> 2) & 3u);
+}
+
 
 void OSReport(const char* msg, ...);
 
@@ -111,13 +125,6 @@ int mu_freeze_fd(void)
     return on;
 }
 
-int mu_low_poly_fighters(void)
-{
-    return (mu_display_options() & MU_DISPLAY_LOW_POLY) != 0;
-}
-
-_Static_assert(MU_DISPLAY_LOW_POLY == MU_DISPLAY_OPTION_LOW_POLY, "display option bits");
-
 int mu_player_tags_always(void)
 {
     return (mu_display_options() & MU_DISPLAY_PLAYER_TAGS) != 0;
@@ -126,23 +133,34 @@ _Static_assert(MU_DISPLAY_PLAYER_TAGS == MU_DISPLAY_OPTION_PLAYER_TAGS, "display
 _Static_assert(MU_DISPLAY_FOD_REFLECTIONS == MU_DISPLAY_OPTION_FOD_REFLECTIONS, "display option bits");
 _Static_assert(MU_DISPLAY_FREEZE_FD == MU_DISPLAY_OPTION_FREEZE_FD, "display option bits");
 
-/* "Shield colours" (MuHostApi.shield_color): 0 (the port's own) from a host before version 21. */
+/* "Shield colours" (MuHostApi.shield_color): 0 (the port's own) when the host leaves the slot empty. */
 unsigned int mu_shield_color(int slot)
 {
-    return mu_host && mu_host->version >= 21 && mu_host->shield_color ? mu_host->shield_color(slot) : 0;
+    return mu_host && mu_host->shield_color ? mu_host->shield_color(slot) : 0;
 }
 
-/* The Arcade look's hitbox switches: offline only, so nobody sees bubbles in a network match. */
+unsigned int mu_css_shield_color(int profile, unsigned int color)
+{
+    return mu_host && mu_host->css_shield_color ? mu_host->css_shield_color(profile, color) : UINT32_MAX;
+}
+
+unsigned mu_menu_input(float* x, float* y)
+{
+    return mu_host && mu_host->menu_input ? mu_host->menu_input(x, y) : 0;
+}
+
+unsigned long long mu_color_overlay_settings(void)
+{
+    return mu_host && mu_host->color_overlays ? mu_host->color_overlays() : 0;
+}
+
+/* The host separates the Codes display from the offline Arcade and practice switches.
+ * Require a known non-ranked match here too, including during session transitions. */
 static int mu_arcade_display(unsigned int bit)
 {
-    static unsigned int logged = ~0u;
-    const unsigned int bits = mu_display_options() & (MU_DISPLAY_HITBOXES | MU_DISPLAY_PROJECTILE_HITBOXES | MU_DISPLAY_HITBOXES_BEHIND);
-    const int online = mu_online_active() || mu_online_pending();
-    if (bits != logged) {
-        logged = bits;
-        OSReport("[arcade] hitbox switches %02X%s\n", bits, online ? " (off: online)" : "");
-    }
-    return (bits & bit) != 0 && !online;
+    if ((mu_online_active() || mu_online_pending()) && mu_online_rules_mode() <= MU_SLP_MODE_RANKED)
+        return 0;
+    return (mu_display_options() & bit) != 0;
 }
 
 int mu_arcade_hitboxes(void)
@@ -198,28 +216,27 @@ _Static_assert(MU_DISPLAY_NO_FIGHTER_SHADOWS == MU_DISPLAY_OPTION_NO_FIGHTER_SHA
 _Static_assert(MU_DISPLAY_CENTER_2P_HUD == MU_DISPLAY_OPTION_CENTER_2P_HUD, "display option bits");
 _Static_assert(MU_DISPLAY_BOOT_TO_CSS == MU_DISPLAY_OPTION_BOOT_TO_CSS, "display option bits");
 
-int mu_console_active(void);
 
 /* The camera's shake is the viewer's own. Online it may only be lowered: the camera decides which fighters count as
  * on screen, and only those get their bones refreshed for the next frame's gameplay (ftLib_80086A8C, mu_online.c
  * camera_tasks), so a shake past the game's own could show a fighter at the edge that the other player's game does
- * not. Lowering it is the same as "Disable screen shake" (MU_GAME_OPTION_NO_SCREEN_SHAKE) and Slippi's own code,
- * both always allowed online. A YouGame console session keeps the game's own camera, as it keeps its options. */
+ * not. Lowering it reduces the quake in the drawn view, as "Disable screen shake" does at zero,
+ * both always allowed online. */
 float mu_screen_shake_scale(void)
 {
-    if (!mu_host || mu_host->version < 27 || !mu_host->screen_shake_scale) return 1.0f;
-    if (mu_console_active()) return 1.0f;
+    if (!mu_host || !mu_host->screen_shake_scale) return 1.0f;
     const float scale = mu_host->screen_shake_scale();
     if (!(scale >= 0.0f && scale <= 4.0f)) return 1.0f;
     return scale > 1.0f && (mu_online_active() || mu_online_pending()) ? 1.0f : scale;
 }
 
-/* The Arcade look grid's colour (0 from a host before version 21: the default). */
+/* The Arcade look grid's colour (the default when the host leaves the slot empty). */
 unsigned int mu_grid_color(void)
 {
-    return mu_host && mu_host->version >= 21 && mu_host->grid_color ? mu_host->grid_color() : 0x3A4458u;
+    return mu_host && mu_host->grid_color ? mu_host->grid_color() : 0x3A4458u;
 }
 _Static_assert(MU_DISPLAY_CSS_BACKGROUND_FREE == MU_DISPLAY_OPTION_CSS_BACKGROUND_FREE, "display option bits");
+_Static_assert(MU_DISPLAY_CUSTOM_CSS_BACKGROUND == MU_DISPLAY_OPTION_CUSTOM_CSS_BACKGROUND, "display option bits");
 
 _Static_assert(MU_CPU_TECH_MASK == MU_GAME_OPTION3_CPU_TECH_MASK && MU_CPU_TECH_SHIFT == MU_GAME_OPTION3_CPU_TECH_SHIFT &&
                MU_CPU_GETUP_MASK == MU_GAME_OPTION3_CPU_GETUP_MASK &&
@@ -231,10 +248,6 @@ _Static_assert(MU_CPU_TECH_MASK == MU_GAME_OPTION3_CPU_TECH_MASK && MU_CPU_TECH_
                MU_CPU_NO_TRANSFORM == MU_GAME_OPTION3_CPU_NO_TRANSFORM && MU_CPU_ALL == MU_GAME_OPTION3_CPU_ALL,
                "CPU training option bits");
 
-unsigned int mu_mod_flags(void)
-{
-    return mu_host && mu_host->mod_flags ? mu_host->mod_flags() : 0;
-}
 
 unsigned int mu_music_volume(void)
 {
@@ -242,11 +255,16 @@ unsigned int mu_music_volume(void)
     return level > 100 ? 100 : level;
 }
 
+unsigned int mu_mem1_size(void)
+{
+    return mu_host ? mu_host->mem1_size() : 0;
+}
+
 /* Whether [p, p + size) lies in the game's memory (MEM1 at its console address): the per-retrace
  * snapshot's check before it follows a fighter pointer, as the recompiled build's reader does. */
 int mu_is_game_memory(const void* p, unsigned long size)
 {
-    const uintptr_t lo = 0x80000000u, hi = lo + (mu_host ? mu_host->mem1_size() : 0);
+    const uintptr_t lo = MU_Z(0x80000000u), hi = lo + mu_mem1_size();
     const uintptr_t a = (uintptr_t) p;
     return a >= lo && a < hi && size <= hi - a;
 }
@@ -260,7 +278,7 @@ int mu_native_owner_tracking(void)
  * hooks in tobj.c, dobj.c, lobj.c, cobj.c and eflib.c write them only while this is nonzero. */
 int mu_native_rtx_semantics(void)
 {
-    return mu_host && mu_host->version >= 32 && mu_host->native_rtx_semantics
+    return mu_host && mu_host->native_rtx_semantics
                ? mu_host->native_rtx_semantics() != 0
                : 0;
 }
@@ -281,7 +299,7 @@ extern char __data_start__[], __data_end__[], __bss_start__[], __bss_end__[];
 static uint32_t mu_state_regions(MuStateRegion* out, uint32_t capacity)
 {
     MuStateRegion regions[3] = {
-        {(void*) 0x80000000u, mu_host->mem1_size()},
+        {(void*) MU_Z(0x80000000u), mu_host->mem1_size()},
         {__data_start__, (uint32_t) (__data_end__ - __data_start__)},
         {__bss_start__, (uint32_t) (__bss_end__ - __bss_start__)},
     };
@@ -294,9 +312,9 @@ static uint32_t mu_state_regions(MuStateRegion* out, uint32_t capacity)
 
 /* shim/mu_exclusions.c: what a rollback snapshot covers and leaves out. */
 uint32_t mu_snapshot_exclusions(MuStateRegion* out, uint32_t capacity);
-uint32_t mu_snapshot_ranges(MuStateRegion* out, uint32_t capacity);
+uint32_t mu_snapshot_ranges(MuStateRegion* out, uint32_t capacity, MuSnapshotSidecar* sidecar);
 int mu_practice_bridge(int op, int* args, int count);
-_Static_assert(MU_PRACTICE_DIRECT_FIRST_MATCH == 9 && MU_PRACTICE_REQUEST_MAJOR == 6 && MU_PRACTICE_FRAME_PAUSE == 10 &&
+_Static_assert(MU_PRACTICE_REQUEST_MAJOR == 6 && MU_PRACTICE_FRAME_PAUSE == 10 &&
                MU_PRACTICE_CPU_MOVE == 11 && MU_PRACTICE_TRAINING_PICK == 12 &&
                MU_PRACTICE_TRAINING_STAGE == 13 && MU_PRACTICE_UNLOCKED == 14 && MU_PRACTICE_PAGE_PAUSE == 15 &&
                MU_PRACTICE_BOOT_MATCH == 35,
@@ -323,6 +341,16 @@ static void mu_state_snapshot(MuStatePod* out)
 int main(void);
 void __sinit_trigf_c(void);
 
+MU_EXPORT uint32_t mu_game_content_features(void)
+{
+    return MU_NEW_STAGES ? 1u : 0u;
+}
+
+MU_EXPORT const char* mu_game_abi_hash(void)
+{
+    return MU_ABI_HASH;
+}
+
 MU_EXPORT int32_t mu_game_entry(const MuHostApi* host, MuGameApi* game)
 {
     if (!host || host->version != MU_HOST_API_VERSION || !game)
@@ -342,9 +370,8 @@ MU_EXPORT int32_t mu_game_entry(const MuHostApi* host, MuGameApi* game)
     game->state_regions = mu_state_regions;
     game->state_exclusions = mu_snapshot_exclusions;
     game->snapshot_ranges = mu_snapshot_ranges;
-    extern int mu_css_transfer(int, void*, unsigned);
-    game->css_state = mu_css_transfer;
     game->practice = (int32_t (*)(int32_t, int32_t*, int32_t)) mu_practice_bridge;
+    game->draw_aspect = mu_widescreen_aspect;
     return 0;
 }
 
@@ -353,14 +380,13 @@ void mu_fill_from_dol(void);
 
 /* M6 evidence: the stock icon's texture frame for every character, fighter variant and costume
  * (gm_80168B34, a pure function), logged so it can be compared with the translated game's
- * (port_native_parity --stock-icon-map). Off unless MELEE_DUMP_STOCK_ICON_MAP is set. */
+ * (the removed port_native_parity --stock-icon-map). Off unless MELEE_DUMP_STOCK_ICON_MAP is set. */
 float gm_80168B34(int ckind, int arg1, int costume);
-char* getenv(const char* name);
 int snprintf(char* dst, __SIZE_TYPE__ size, const char* format, ...);
 static void mu_dump_stock_icon_map(void)
 {
     int ckind, variant, costume;
-    if (!getenv("MELEE_DUMP_STOCK_ICON_MAP"))
+    if (!mu_test_getenv("MELEE_DUMP_STOCK_ICON_MAP"))
         return;
     for (ckind = 0; ckind < 34; ++ckind)
         for (variant = 0; variant < 33; ++variant)

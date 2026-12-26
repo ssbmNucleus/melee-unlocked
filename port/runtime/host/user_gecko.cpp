@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "user_gecko.h"
 #include "gameplay_policy.h"
-#include "host.h"
+#include "host_log.h"
+#include <string>
+#include <vector>
+#include "product_identity.h"
 // port/tests/user_gecko_test.cpp includes this file with a small made-up table of its own in place
 // of the generated one, so the rules below are tested on an image the test controls.
 #ifndef USER_GECKO_TEST_TARGETS
@@ -12,8 +15,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -60,16 +65,6 @@ const FunctionRow* function_row(uint32_t console) {
 
 std::string g_path;
 std::vector<Code> g_codes;
-bool g_code_patches_allowed = false;
-bool g_sources_allowed = true;
-StaticRunner g_static_run = nullptr;
-StaticReserve g_static_reserve = nullptr;
-StaticStart g_static_start = nullptr;
-
-// The DOL's code sections (main.dol: .init and .text). A write there changes instructions the
-// translated code will never read.
-bool in_code(uint32_t a) { return (a >= 0x80003100u && a < 0x80005520u) || (a >= 0x80005940u && a < 0x803B7240u); }
-
 std::string hex8(uint32_t v) { char b[12]; std::snprintf(b, sizeof b, "%08X", v); return b; }
 
 // ---- the Source Port: writes go to the native game's own variables ----
@@ -101,11 +96,7 @@ std::string source_port_reason(uint32_t addr, uint32_t len) {
   if (!s) return "writes memory at " + hex8(addr) + ", which is not a game variable the Source Port can find";
   const std::string name = s->name;
   switch (s->kind) {
-#ifdef MELEE_NO_SLIPPI   // no other engine to name in the build with one
     case kCode: return "writes game code at " + name + ", which is compiled C here";
-#else
-    case kCode: return "writes game code at " + name + ": needs the Static Recomp engine";
-#endif
     case kPointers: return "writes " + name + ", which holds pointers";
     case kPrivate: return "writes " + name + ", which the Source Port keeps private to one source file";
     case kConstant: return "writes " + name + ", a constant the Source Port compiles into its code";
@@ -536,15 +527,9 @@ const NativeFunction* g_native_fns = nullptr;
 uint32_t g_native_fn_count = 0;
 DolRead g_dol_read = nullptr;
 
-#ifdef MELEE_NO_SLIPPI   // no other engine to name in the build with one
-const char* const kCannotCopy = "";
-#else
-const char* const kCannotCopy = ": needs the Static Recomp engine";
-#endif
-
 void refuse_functions(Code& c, const std::string& why) {
   c.supported = false;
-  c.enabled = false;   // `wanted` stays: the player's switch for the Static Recomp
+  c.enabled = false;   // Preserve the saved switch when a code cannot run.
   c.reason = why;
   c.fn_patches.clear();
   host::log("gecko: \"%s\" cannot run here: %s", c.name.c_str(), why.c_str());
@@ -566,14 +551,14 @@ void judge_functions(Code& c) {
     const ConsoleSymbol* s = symbol_at(start);
     const FunctionRow* row = function_row(start);
     const std::string name = s ? s->name : hex8(start);
-    if (!s || !row || s->size < 4 || (s->size & 3)) return refuse_functions(c, "rewrites " + name + kCannotCopy);
+    if (!s || !row || s->size < 4 || (s->size & 3)) return refuse_functions(c, "rewrites " + name);
     std::vector<uint8_t> raw(s->size);
     if (!g_dol_read(start, raw.data(), s->size)) return refuse_functions(c, "rewrites " + name + ", which could not be read from the disc");
     for (const auto& b : bytes) raw[b.first - start] = b.second;
     std::vector<uint32_t> words(s->size / 4);
     for (size_t k = 0; k < words.size(); ++k) words[k] = be(&raw[4 * k], 4);
     const gecko_fn::Result r = gecko_fn::analyse(start, words, row->kind);
-    if (!r.ok) return refuse_functions(c, "rewrites " + name + " so that it still " + r.why + kCannotCopy);
+    if (!r.ok) return refuse_functions(c, "rewrites " + name + " so that it still " + r.why);
     c.fn_patches.push_back({start, row->kind, r.value});
     host::log("gecko: \"%s\": %s returns %s at once while it is on", c.name.c_str(), name.c_str(),
               row->kind == gecko_fn::kVoid ? "(nothing)" : std::to_string((int32_t)r.value).c_str());
@@ -592,16 +577,26 @@ bool write_native_code(void* at, const uint8_t* bytes, size_t len) {
 #else
   const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
   const uintptr_t start = (uintptr_t)at & ~(page - 1), end = ((uintptr_t)at + len + page - 1) & ~(page - 1);
+#if defined(__APPLE__) && defined(__aarch64__)
+  if (mprotect((void*)start, end - start, PROT_READ | PROT_WRITE) != 0) return false;
+#else
   if (mprotect((void*)start, end - start, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) return false;
+#endif
   std::memcpy(at, bytes, len);
-  mprotect((void*)start, end - start, PROT_READ | PROT_EXEC);
+  if (mprotect((void*)start, end - start, PROT_READ | PROT_EXEC) != 0)
+    host::die("Could not restore executable protection after applying a Gecko code.");
   __builtin___clear_cache((char*)at, (char*)at + len);
   return true;
 #endif
 }
 
 // A function overwritten now: its original first bytes, and what it returns.
-struct LivePatch { void* native = nullptr; uint8_t saved[6] = {}; uint32_t len = 0; uint8_t kind = 0; uint32_t value = 0; };
+#if defined(__APPLE__) && defined(__aarch64__)
+constexpr size_t kNativeReturnBytes = 12;
+#else
+constexpr size_t kNativeReturnBytes = 6;
+#endif
+struct LivePatch { void* native = nullptr; uint8_t saved[kNativeReturnBytes] = {}; uint32_t len = 0; uint8_t kind = 0; uint32_t value = 0; };
 std::map<uint32_t, LivePatch> g_live;   // by console address; game thread only
 
 void restore_function(std::map<uint32_t, LivePatch>::iterator it) {
@@ -649,12 +644,27 @@ void sync_functions(bool allowed) {
     const ConsoleSymbol* s = symbol_at(console);
     const std::string name = s ? s->name : hex8(console);
     if (!fn || !fn->native || fn->kind != wanted.second.kind) {
-      refuse_functions(owner, "rewrites " + name + ", which this game library cannot change" + kCannotCopy);
+      refuse_functions(owner, "rewrites " + name + ", which this game library cannot change");
       continue;
     }
     LivePatch live;
     live.native = fn->native; live.kind = wanted.second.kind; live.value = wanted.second.value;
-    uint8_t code[6];
+    uint8_t code[kNativeReturnBytes];
+#if defined(__APPLE__) && defined(__aarch64__)
+    constexpr uint32_t ret = 0xD65F03C0;
+    if (live.kind == gecko_fn::kVoid) {
+      std::memcpy(code, &ret, sizeof ret);
+      live.len = sizeof ret;
+    } else {
+      const uint32_t instructions[] = {
+        0x52800000u | ((live.value & 0xFFFFu) << 5),  // movz w0, low
+        0x72A00000u | ((live.value >> 16) << 5),      // movk w0, high, lsl #16
+        ret
+      };
+      std::memcpy(code, instructions, sizeof instructions);
+      live.len = sizeof instructions;
+    }
+#else
     if (live.kind == gecko_fn::kVoid) { code[0] = 0xC3; live.len = 1; }   // ret
     else {
       code[0] = 0xB8;   // mov eax, imm32 (a pointer's 0 clears all of rax); ret
@@ -662,6 +672,7 @@ void sync_functions(bool allowed) {
       code[5] = 0xC3;
       live.len = 6;
     }
+#endif
     std::memcpy(live.saved, fn->native, live.len);
     if (!write_native_code(fn->native, code, live.len)) {
       refuse_functions(owner, "rewrites " + name + ", whose native code this system would not let it change");
@@ -687,73 +698,34 @@ void classify(Code& c) {
   static const char kRequired[] = "required:";
   if (c.name.size() >= 9 && std::equal(kRequired, kRequired + 9, c.name.begin(),
                                        [](char a, char b) { return a == (char)std::tolower((unsigned char)b); })) {
-    c.reason = "is one of Slippi's required codes, which Melee Unlocked already runs";
+    c.reason = "is one of Slippi's required codes, which " PRODUCT_NAME " already runs";
     return;
   }
   // Slippi's Normal Lag Reduction (two branches over the retrace wait in VI code, 803761EC and
   // 80376238). Melee Unlocked times the frame and the retrace itself (host.cpp), and with the code on
-  // as well the game played worse in a player's report, so it is refused on both engines.
+  // as well the game played worse in a player's report.
   for (const auto& line : c.lines)
     if (line.first == 0x043761ECu || line.first == 0x04376238u) {
-      c.reason = "is Slippi's lag reduction: Melee Unlocked already times the frame itself, and the two together play worse";
+      c.reason = "is Slippi's lag reduction: " PRODUCT_NAME " already times the frame itself, and the two together play worse";
       return;
     }
-  // No code patches means the Source Port (set_code_patches_allowed): every read and write is then
-  // held to the table of variables the native game shares with the console, and the code becomes
-  // a plan (Compiler above).
-  const bool source_port = !g_code_patches_allowed;
-  if (source_port) {
-    c.fn_bytes.clear();
-    c.fn_patches.clear();
-    c.fn_judged = false;
-    Compiler compiler(c);
-    c.supported = compiler.compile();
-    if (!c.supported) { c.reason = compiler.fail; c.plan.clear(); c.plan_bytes.clear(); c.reads = false; c.fn_bytes.clear(); }
-    judge_functions(c);
-    return;
-  }
-  // The Static runner uses the console handler for every code type. Check only
-  // structural bounds here; dynamic base/pointer addresses belong to that handler.
-  if (g_static_run) {
-    if (c.lines.size() > 65536) { c.reason = "exceeds the 512 KB code limit"; return; }
-    for (size_t i = 0; i < c.lines.size(); ++i) {
-      const uint32_t type = c.lines[i].first >> 24, value = c.lines[i].second;
-      size_t extra = 0;
-      if ((type & 0xEEu) == 0x06u) extra = ((uint64_t)value + 7) / 8;
-      else if ((type & 0xEEu) == 0xC0u || (type & 0xEEu) == 0xC2u || (type & 0xEEu) == 0xC4u) extra = value;
-      else if ((type & 0xEEu) == 0x08u) extra = 1;
-      else if ((type & 0xFEu) == 0xF2u || (type & 0xFEu) == 0xF4u) extra = value & 0xFFu;
-      else if ((type & 0xFEu) == 0xF6u) extra = c.lines[i].first & 0xFFu;
-      if (extra > c.lines.size() - i - 1) { c.reason = "has a code block cut short"; return; }
-      i += extra;
-    }
-    c.supported = true;
-    return;
-  }
-  for (size_t i = 0; i < c.lines.size(); ++i) {
-    const uint32_t w = c.lines[i].first, v = c.lines[i].second;
-    const uint32_t type = w >> 24;
-    if (type == 0xE0 || type == 0xF0) continue;   // terminators: nothing to do
-    if (type & 0x10) { c.reason = "writes through the pointer register (code type " + hex8(w).substr(0, 2) + "), which needs the Gecko handler"; return; }
-    const uint32_t kind = type & 0x0E;
-    if (type > 0x07 || kind > 0x06) {
-      c.reason = type == 0xC2 || type == 0xC3 ? "injects PowerPC code (C2), which this build cannot run"
-                                              : "uses code type " + hex8(w).substr(0, 2) + ", which needs the Gecko handler";
-      return;
-    }
-    const uint32_t addr = 0x80000000u | (w & 0x01FFFFFFu);
-    uint32_t len = kind == 0x00 ? ((v >> 16) + 1) : kind == 0x02 ? ((v >> 16) + 1) * 2 : kind == 0x04 ? 4 : v;
-    if (kind == 0x06) i += (v + 7) / 8;           // the string's bytes follow on the next lines
-    if (i >= c.lines.size() && kind == 0x06) { c.reason = "has a string write cut short"; return; }
-    if (addr < 0x80003100u || addr + len > 0x81800000u) { c.reason = "writes outside game memory (" + hex8(addr) + ")"; return; }
-    if (in_code(addr) || in_code(addr + len - 1)) c.patches_code = true;
-  }
-  c.supported = true;
+  c.fn_bytes.clear();
+  c.fn_patches.clear();
+  c.fn_judged = false;
+  Compiler compiler(c);
+  c.supported = compiler.compile();
+  if (!c.supported) { c.reason = compiler.fail; c.plan.clear(); c.plan_bytes.clear(); c.reads = false; c.fn_bytes.clear(); }
+  judge_functions(c);
 }
 
-// The Source Port's apply(): each enabled code's plan, run against the game library, which keeps
-// the variables in host byte order and converts on the way in and out.
-void apply_native() {
+}  // namespace
+
+void apply() {
+  if (host::gameplay::vanilla_only()) {
+    suspend_function_patches();
+    return;
+  }
+  // The game library keeps variables in host byte order and converts on the way in and out.
   sync_functions(true);
   if (!g_native_write) return;
   for (Code& c : g_codes) {
@@ -780,41 +752,6 @@ void apply_native() {
   }
 }
 
-// A write of `len` bytes at `addr` by a code that patches the game's code. The first time, the
-// bytes it replaces inside the code are kept, so switching the code off can put them back.
-void keep_original(Code& c, uint32_t addr, uint32_t len) {
-  if (c.patch_live) return;
-  for (uint32_t k = 0; k < len; ++k)
-    if (in_code(addr + k)) c.original.push_back({addr + k, host::rd8(addr + k)});
-}
-
-// The patched instructions are in RAM: the functions holding them run from there from now on.
-void run_patched_functions(Code& c) {
-  uint32_t last = 0;
-  int words = 0, missing = 0;
-  for (const auto& b : c.original) {
-    const uint32_t word = b.first & ~3u;
-    if (word == last) continue;
-    last = word;
-    if (ppc::redirect_function_at(word)) ++words; else ++missing;
-  }
-  host::log("gecko: code \"%s\" patches the game's code: %d instruction words now run from memory%s", c.name.c_str(), words,
-            missing ? " (some are not inside a function and stay as they were)" : "");
-}
-
-// The code was switched off: the game's own instructions go back (the functions keep running from
-// RAM, which holds the original bytes again).
-void restore_original(Code& c) {
-  for (const auto& b : c.original) host::wr8(b.first, b.second);
-  c.original.clear();
-  c.patch_live = false;
-  host::log("gecko: code \"%s\" is off: the game's own code is back", c.name.c_str());
-}
-
-}  // namespace
-
-void set_sources_allowed(bool allowed) { g_sources_allowed = allowed; }
-void set_code_patches_allowed(bool allowed) { g_code_patches_allowed = allowed; }
 void set_native_writer(NativeWrite write) { g_native_write = write; }
 void set_native_reader(NativeRead read) { g_native_read = read; }
 void set_native_functions(const NativeFunction* table, uint32_t count, DolRead dol_read) {
@@ -836,9 +773,9 @@ NativeRead g_agreed_read = nullptr;
 
 std::vector<Offerable> offerable() {
   std::vector<Offerable> out;
-  if (!g_native_write || g_code_patches_allowed) return out;   // the Source Port only
+  if (!g_native_write) return out;
   for (const Code& c : g_codes)
-    if (c.enabled && c.supported && !c.plan.empty() && c.fn_patches.empty() && !c.patches_code)
+    if (c.enabled && c.supported && !c.plan.empty() && c.fn_patches.empty())
       out.push_back({c.name, c.lines});
   return out;
 }
@@ -846,11 +783,11 @@ std::vector<Offerable> offerable() {
 void set_agreed_writer(NativeWrite write, NativeRead read) { g_agreed_write = write; g_agreed_read = read; }
 
 bool can_run(const std::vector<std::pair<uint32_t, uint32_t>>& lines, std::string* why) {
-  if (!g_agreed_write || g_code_patches_allowed) { if (why) *why = "this engine runs no codes online"; return false; }
+  if (!g_agreed_write) { if (why) *why = "this engine runs no codes online"; return false; }
   Code c;
   c.lines = lines;
   classify(c);
-  const bool ok = c.supported && !c.plan.empty() && c.fn_patches.empty() && !c.patches_code;
+  const bool ok = c.supported && !c.plan.empty() && c.fn_patches.empty();
   if (!ok && why) *why = c.reason.empty() ? "it rewrites game code, which is not run online" : c.reason;
   return ok;
 }
@@ -870,28 +807,21 @@ void run_agreed(const std::vector<std::vector<std::pair<uint32_t, uint32_t>>>& c
       c.name = "agreed code";
       c.lines = lines;
       classify(c);
-      if (!c.supported || c.plan.empty() || !c.fn_patches.empty() || c.patches_code)
+      if (!c.supported || c.plan.empty() || !c.fn_patches.empty())
         host::log("gecko online: an agreed code cannot run here (%s); it is skipped", c.reason.empty() ? "no plan" : c.reason.c_str());
       it = planned.emplace(lines, std::move(c)).first;
     }
     const Code& c = it->second;
-    if (!c.supported || c.plan.empty() || !c.fn_patches.empty() || c.patches_code) continue;
+    if (!c.supported || c.plan.empty() || !c.fn_patches.empty()) continue;
     uint32_t bad = 0;
     run_plan(c, bad);
   }
   g_native_write = own_write;
   g_native_read = own_read;
 }
-void set_static_runtime(StaticRunner run, StaticReserve reserve, StaticStart start) {
-  g_static_run = run; g_static_reserve = reserve; g_static_start = start;
-}
-uint32_t static_memory_required() { return !host::gameplay::vanilla_only() && g_static_reserve ? g_static_reserve() : 0; }
-void static_memory_start(uint32_t address, uint32_t bytes) { if (g_static_start) g_static_start(address, bytes); }
-
 void load(const std::string& path, const std::vector<std::string>& enabled_names, bool chosen) {
   g_path = path;
   g_codes.clear();
-  if (!g_sources_allowed) return;
   std::ifstream f(path);
   if (!f) { host::log("gecko: no user codes (%s not found)", path.c_str()); return; }
   std::vector<std::string> ini_enabled;
@@ -936,7 +866,7 @@ void load(const std::string& path, const std::vector<std::string>& enabled_names
 }
 
 uint32_t arcade_bits_of_codes() {
-  // gx::kArcadeHitboxes, kArcadeProjectileHitboxes and kArcadeHitboxesBehind (source_host.cpp checks).
+  // gx::kArcadeHitboxes, kArcadeProjectileHitboxes and kArcadeHitboxesBehind (source_host_options.cpp checks).
   uint32_t bits = 0;
   for (const Code& c : g_codes) {
     if (!c.enabled || native_equivalent(c) != kArcadeHitboxCodeLabel) continue;
@@ -1021,7 +951,6 @@ std::vector<Code>& codes() { return g_codes; }
 bool any_enabled() { return std::any_of(g_codes.begin(), g_codes.end(), [](const Code& c) { return c.enabled; }); }
 
 std::string add(const std::string& name, const std::string& body) {
-  if (!g_sources_allowed) return "Game mods come from the YouGame listing.";
   Code c; c.name = name;
   std::istringstream in(body);
   std::string line;
@@ -1056,10 +985,21 @@ void remove(const std::string& name) {
   g_codes.erase(std::remove_if(g_codes.begin(), g_codes.end(), [&](const Code& c) { return c.name == name; }), g_codes.end());
 }
 
-bool save() {
-  if (!g_sources_allowed || g_path.empty()) return false;
-  std::ofstream f(g_path, std::ios::trunc);
-  if (!f) return false;
+bool save(std::string* error) {
+  const auto fail = [&](const std::string& reason) {
+    if (error) *error = "Could not save GeckoCodes.ini: " + reason;
+    return false;
+  };
+  if (g_path.empty()) return fail("no file path is configured.");
+  const auto path = std::filesystem::u8path(g_path);
+  auto temporary = path;
+#ifdef _WIN32
+  temporary += "." + std::to_string(GetCurrentProcessId()) + ".tmp";
+#else
+  temporary += "." + std::to_string(getpid()) + ".tmp";
+#endif
+  std::ofstream f(temporary, std::ios::trunc);
+  if (!f) return fail(std::strerror(errno));
   f << "[Gecko]\n";
   for (const Code& c : g_codes) {
     f << "$" << c.name << "\n";
@@ -1071,72 +1011,13 @@ bool save() {
   // playing from), so this section is written but never read back by load() once `chosen` is true.
   f << "\n[Gecko_Enabled]\n";
   for (const Code& c : g_codes) if (c.enabled) f << "$" << c.name << "\n";
-  return f.good();
-}
-
-void apply() {
-  if (host::gameplay::vanilla_only() || !g_sources_allowed) { suspend_function_patches(); return; }   // preserve enabled choices, suppress execution
-  if (!g_code_patches_allowed) { apply_native(); return; }   // the Source Port has no console memory to write
-  if (g_static_run) { g_static_run(g_codes); return; }
-  for (Code& c : g_codes) {
-    if (!c.enabled) { if (c.patch_live) restore_original(c); continue; }
-    if (!c.patches_code) {
-      for (size_t i = 0; i < c.lines.size(); ++i) {
-        const uint32_t w = c.lines[i].first, v = c.lines[i].second, type = w >> 24;
-        if (type == 0xE0 || type == 0xF0) continue;
-        const uint32_t addr = 0x80000000u | (w & 0x01FFFFFFu);
-        switch (type & 0x0E) {
-          case 0x00: for (uint32_t k = 0; k <= (v >> 16); ++k) host::wr8(addr + k, (uint8_t)v); break;
-          case 0x02: for (uint32_t k = 0; k <= (v >> 16); ++k) host::wr16(addr + 2 * k, (uint16_t)v); break;
-          case 0x04: host::wr32(addr, v); break;
-          case 0x06: {
-            for (uint32_t k = 0; k < v; ++k) {
-              const auto& l = c.lines[i + 1 + k / 8];
-              const uint32_t word = (k % 8) < 4 ? l.first : l.second;
-              host::wr8(addr + k, (uint8_t)(word >> (24 - 8 * (k % 4))));
-            }
-            i += (v + 7) / 8;
-            break;
-          }
-        }
-      }
-      continue;
-    }
-    // A code that writes into the game's code. A byte is written only when it differs: a mod
-    // session watches its code blocks for changes, and the same values every frame would have a
-    // block compared again every frame.
-    auto put8 = [](uint32_t a, uint8_t b) { if (host::rd8(a) != b) host::wr8(a, b); };
-    for (size_t i = 0; i < c.lines.size(); ++i) {
-      const uint32_t w = c.lines[i].first, v = c.lines[i].second, type = w >> 24;
-      if (type == 0xE0 || type == 0xF0) continue;
-      const uint32_t addr = 0x80000000u | (w & 0x01FFFFFFu);
-      switch (type & 0x0E) {
-        case 0x00:
-          keep_original(c, addr, (v >> 16) + 1);
-          for (uint32_t k = 0; k <= (v >> 16); ++k) put8(addr + k, (uint8_t)v);
-          break;
-        case 0x02:
-          keep_original(c, addr, ((v >> 16) + 1) * 2);
-          for (uint32_t k = 0; k <= (v >> 16); ++k) { put8(addr + 2 * k, (uint8_t)(v >> 8)); put8(addr + 2 * k + 1, (uint8_t)v); }
-          break;
-        case 0x04:
-          keep_original(c, addr, 4);
-          for (uint32_t k = 0; k < 4; ++k) put8(addr + k, (uint8_t)(v >> (24 - 8 * k)));
-          break;
-        case 0x06: {
-          keep_original(c, addr, v);
-          for (uint32_t k = 0; k < v; ++k) {
-            const auto& l = c.lines[i + 1 + k / 8];
-            const uint32_t word = (k % 8) < 4 ? l.first : l.second;
-            put8(addr + k, (uint8_t)(word >> (24 - 8 * (k % 4))));
-          }
-          i += (v + 7) / 8;
-          break;
-        }
-      }
-    }
-    if (!c.patch_live) { c.patch_live = true; run_patched_functions(c); }
-  }
+  f.close();
+  std::error_code ec;
+  if (f) std::filesystem::rename(temporary, path, ec);
+  if (f && !ec) return true;
+  const auto reason = ec ? ec.message() : std::string("could not write the temporary file.");
+  std::filesystem::remove(temporary, ec);
+  return fail(reason);
 }
 
 }  // namespace user_gecko

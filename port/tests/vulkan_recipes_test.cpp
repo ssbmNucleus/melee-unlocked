@@ -1,57 +1,106 @@
-// The Vulkan renderer's pipeline recipe files (gx/vulkan_recipes.h): the player's own file and the
-// one a release ships are read together, each pipeline once, and damaged files are ignored.
+// Exercise the same bounded reader used before Vulkan sees a cached shader or pipeline.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "vulkan_recipes.h"
 #include <cstdio>
-#include <filesystem>
-#include <fstream>
+#include <random>
 #include <string>
+
+namespace fs = std::filesystem;
+using namespace gx::vk_recipes;
 
 static int failures = 0;
 static void check(bool ok, const char* what) {
   if (!ok) { std::printf("FAIL %s\n", what); ++failures; }
 }
 
-int main() {
-  namespace fs = std::filesystem;
-  using namespace gx::vk_recipes;
-  std::error_code ec;
-  const fs::path dir = fs::temp_directory_path(ec) / ("mu-vk-recipes-" + std::to_string((unsigned long long)fs::file_time_type::clock::now().time_since_epoch().count()));
-  fs::create_directories(dir, ec);
-  const fs::path own = dir / "vk_recipes.bin", shipped = dir / "vk_recipes.shipped.bin";
+static void save(const fs::path& path, const std::vector<uint8_t>& bytes, size_t size) {
+  std::ofstream file(path, std::ios::binary | std::ios::trunc);
+  file.write(reinterpret_cast<const char*>(bytes.data()), size);
+}
 
-  const std::vector<Recipe> a = {{1, 2, 11, 12, 0x80000u, 0}, {3, 4, 13, 14, 0x80001u, 0}, {5, 6, 15, 16, 0x100000u, 0}};
-  const std::vector<Recipe> b = {{3, 4, 99, 98, 0x80001u, 0}, {7, 8, 17, 18, 0x80000u, 0}, {1, 2, 11, 12, 0x100000u, 0}};
-  check(write(own, a) && write(shipped, b), "files written");
-  check(read(own).size() == 3, "a file reads back whole");
-  {
-    const std::vector<Recipe> m = merge({own, shipped});
-    // (3,4,0x80001) is in both: the player's copy is kept; (1,2) with another sample count is another pipeline.
-    check(m.size() == 5, "merged, each pipeline once");
-    check(m.size() >= 4 && m[3].vs == 7, "the shipped file's new pipeline follows the player's");
-    bool own_copy = false;
-    for (const Recipe& r : m) if (r.vs == 3 && r.vs_spv == 13) own_copy = true;
-    check(own_copy, "the first file's copy of a shared pipeline wins");
+template<class T> static void append(std::vector<uint8_t>& bytes, const T& data) {
+  const auto* p = reinterpret_cast<const uint8_t*>(&data);
+  bytes.insert(bytes.end(), p, p + sizeof data);
+}
+
+template<class Read> static void fuzz(const fs::path& path, const std::vector<uint8_t>& valid, Read rejected) {
+  for (size_t size = 0; size < valid.size(); ++size) {
+    save(path, valid, size);
+    check(rejected(), "every truncated prefix rejected");
   }
-  check(merge({dir / "absent.bin", shipped}).size() == 3, "a missing file is skipped");
-  {
-    std::ofstream(own, std::ios::binary | std::ios::trunc) << "not a recipe file at all";
-    check(read(own).empty(), "another magic reads as empty");
-    check(merge({own, shipped}).size() == 3, "a damaged file does not stop the other");
+  for (size_t byte = 0; byte < valid.size(); ++byte) {
+    auto corrupt = valid;
+    corrupt[byte] ^= 0x81;
+    save(path, corrupt, corrupt.size());
+    check(rejected(), "every corrupt byte rejected");
   }
-  {
-    std::vector<Recipe> big(kMax + 10, Recipe{0, 0, 0, 0, 0, 0});
-    for (size_t i = 0; i < big.size(); ++i) big[i].vs = i + 1;
-    check(write(own, big), "a large set is written");
-    check(read(own).size() == kMax, "at most kMax recipes are kept");
+  std::mt19937 random(249);
+  for (int round = 0; round < 1024; ++round) {
+    auto corrupt = valid;
+    for (unsigned n = 1 + random() % 8; n; --n) corrupt[random() % corrupt.size()] ^= 1u << (random() % 8);
+    if (corrupt == valid) corrupt.back() ^= 1;
+    save(path, corrupt, corrupt.size());
+    check(rejected(), "random corruption rejected");
   }
-  {
-    write(own, a);
-    fs::resize_file(own, fs::file_size(own) - 8, ec);
-    check(read(own).empty(), "a file cut short reads as empty");
+}
+
+int main() {
+  const auto dir = fs::temp_directory_path() / ("mu-vk-recipes-" + std::to_string(fs::file_time_type::clock::now().time_since_epoch().count()));
+  fs::create_directories(dir);
+  const auto path = dir / "recipes.bin";
+  constexpr uint64_t identity = 42;
+  const Recipe recipe{1, 2, 11, 12, 0x80000u, 0};
+  std::vector<uint8_t> bytes;
+  append(bytes, header(kMagic, 1, identity, &recipe, sizeof recipe));
+  append(bytes, recipe);
+  save(path, bytes, bytes.size());
+  const auto own = read(path, identity);
+  check(own.size() == 1 && !std::memcmp(own.data(), &recipe, sizeof recipe), "exact pipeline survives the cache");
+  check(read(path, identity + 1).empty(), "another game/cache identity is cold");
+  fuzz(path, bytes, [&] { return read(path, identity).empty(); });
+  save(path, bytes, bytes.size());
+  std::error_code ec;
+  fs::resize_file(path, sizeof(Header) + kMax * sizeof(Recipe) + 1, ec);
+  check(!ec && read(path, identity).empty(), "oversized file rejected");
+
+  std::vector<uint8_t> data;
+  append(data, recipe);
+  const uint32_t code[] = {0x07230203u, 0x00010600u, 1, 1, 0};
+  for (uint64_t id : {recipe.vs_spv, recipe.ps_spv}) {
+    const uint64_t entry[] = {id, sizeof code};
+    append(data, entry);
+    append(data, code);
   }
-  fs::remove_all(dir, ec);
-  if (failures) return 1;
-  std::printf("vulkan recipes: all checks passed\n");
-  return 0;
+  bytes.clear();
+  append(bytes, header(kSeedMagic, 1, identity, data.data(), data.size()));
+  bytes.insert(bytes.end(), data.begin(), data.end());
+  save(path, bytes, bytes.size());
+  const auto seed = read_seed(path, identity);
+  check(seed.recipes.size() == 1 && seed.shaders.size() == 2, "seed resolves both shader modules");
+  fuzz(path, bytes, [&] { return read_seed(path, identity).recipes.empty(); });
+  std::vector<uint8_t> packed(ZSTD_compressBound(data.size()));
+  const size_t packed_size = ZSTD_compress(packed.data(), packed.size(), data.data(), data.size(), 10);
+  if (ZSTD_isError(packed_size)) return 1;
+  packed.resize(packed_size);
+  bytes.clear();
+  append(bytes, header(kPackedSeedMagic, 1, identity, packed.data(), packed.size()));
+  bytes.insert(bytes.end(), packed.begin(), packed.end());
+  save(path, bytes, bytes.size());
+  check(read_seed(path, identity).shaders == seed.shaders, "packed seed resolves the same modules");
+  fuzz(path, bytes, [&] { return read_seed(path, identity).recipes.empty(); });
+  packed.push_back(0);
+  bytes.clear();
+  append(bytes, header(kPackedSeedMagic, 1, identity, packed.data(), packed.size()));
+  bytes.insert(bytes.end(), packed.begin(), packed.end());
+  save(path, bytes, bytes.size());
+  check(read_seed(path, identity).recipes.empty(), "packed seed rejects checksummed trailing bytes");
+  data[sizeof recipe + 8] = 0xff;
+  bytes.clear();
+  append(bytes, header(kSeedMagic, 1, identity, data.data(), data.size()));
+  bytes.insert(bytes.end(), data.begin(), data.end());
+  save(path, bytes, bytes.size());
+  check(read_seed(path, identity).recipes.empty(), "even a checksummed shader cannot overrun the seed");
+  fs::remove_all(dir);
+  if (!failures) std::puts("Vulkan recipes: valid entries, size and identity checks, truncation and 3072 randomized corruptions passed");
+  return failures != 0;
 }

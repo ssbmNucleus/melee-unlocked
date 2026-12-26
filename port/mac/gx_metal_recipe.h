@@ -49,8 +49,7 @@ inline bool valid_recipe(const Recipe& recipe) {
   // bit (the live BP cull field), rather than silently accepting its truncation.
   if ((bp.reg[BP_GENMODE] & ~(0x7FFFFu & ~0xC000u)) || bp.numtevstages() + 1 > 16)
     return false;
-  if (vs.components & ~0x7FFFFFu || vs.motion_vectors > 1 || ps.motion_vectors > 1 ||
-      vs.motion_vectors != ps.motion_vectors || recipe.blend > 0xFFF || recipe.pixel_format > 7 ||
+  if (vs.components & ~0x7FFFFFu || vs.reserved || ps.reserved || recipe.blend > 0xFFF || recipe.pixel_format > 7 ||
       vs.xf_regs[0] > 1)
     return false;
   if (vs.xf_regs[0]) {

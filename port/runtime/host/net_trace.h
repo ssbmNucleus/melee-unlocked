@@ -32,7 +32,7 @@ struct Record {
   int32_t offset_us = 0;       // time sync offset, as last measured (every 30 frames); above 0 = ahead
   uint16_t wait_frames = 0;    // ticks spent so far in the running wait for the other player's inputs
   uint16_t ping_ms = 0;
-  uint16_t presents = 0;       // frames the renderer presented during the tick (generated frames not counted)
+  uint16_t presents = 0;       // frames the renderer presented during the tick
   uint8_t rollbacks = 0;       // savestate loads in the tick
   uint8_t rollback_depth = 0;  // frames re-simulated by the deepest of them; 0 = not known
   uint8_t flags = 0;
@@ -92,12 +92,16 @@ void begin_match();
 void push(const Record& record);
 // Session trace file (net_trace_file.h), simulation thread; the file itself is written by a worker
 // thread. file_begin: a match starts and its replay is being recorded in `replay_dir`; `slp_path`
-// is the replay's file when it is already named (Static Recomp), else null (Source Port, see
+// is the replay's file if it is already named, else null (see
 // replay_saved). file_end: the match is over, or the connection is gone.
+using FileId = uint64_t;
+// The recorder starts before frame 1. Its save carries this ID even after the next game starts.
+FileId recording_started();
 void file_begin(const char* replay_dir, const char* slp_path);
 void file_end();
-// The Source Port's recorder wrote a replay to `slp_path`: the trace of that match takes its name.
-void replay_saved(const char* slp_path);
+// A null path discards this match's trace. Finishing also closes an open trace on process exit.
+void replay_finished(FileId id, const char* slp_path, bool close);
+void flush_file_work(FileId id);
 // Any thread: the newest `max` records, oldest first.
 size_t snapshot(Record* out, size_t max);
 // UI thread, once per presented frame; the simulation thread takes the count once per tick.

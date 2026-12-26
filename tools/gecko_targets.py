@@ -76,7 +76,7 @@ BUILT_IN = [
     ("Optional: Disable Screen Shake", "Disable Screen Shake"),
     ("Optional: Flash Red on Failed L-Cancel", "Flash Red on Failed L-Cancel"),
 ]
-# The port's own codes (port/recomp/gecko.py, PORT_CODES), by their flag.
+# The port's own codes (tools/gecko.py, PORT_CODES), by their flag.
 BUILT_IN_PORT_FLAGS = {"pal_stock_icons": "PAL Stock Icons", "no_screen_shake": "Disable Screen Shake"}
 
 # The headers shim/mu_gecko.c includes to declare struct and enum typed objects (the header that
@@ -122,7 +122,7 @@ CODE_SECTIONS = (".init", ".text")
 OK, CODE, POINTERS, PRIVATE, CONSTANT, LITERAL, LAYOUT, ABSENT = range(8)
 KIND_NAMES = {
     OK: "supported",
-    CODE: "game code (needs the Static Recomp)",
+    CODE: "game code",
     POINTERS: "holds pointers",
     PRIVATE: "static in its source file (the shim cannot name it)",
     CONSTANT: "const (compiled into the native code or read-only)",
@@ -183,33 +183,10 @@ def read_symbols(path=SYMBOLS):
     return out
 
 
-def retail_view(text):
-    """The retail game's text of a source: every `#if MU_ROGUE` block (a mod's edit, with the original
-    lines in its #else) becomes its #else branch. Gecko codes write the retail game's data, and the
-    two branches of an edit inside a function would otherwise both count toward its braces."""
-    lines, out, i = text.split("\n"), [], 0
-    while i < len(lines):
-        if not lines[i].startswith("#if MU_ROGUE"):
-            out.append(lines[i]); i += 1; continue
-        j, depth, else_at = i + 1, 0, None
-        while j < len(lines):
-            s = lines[j].lstrip()
-            if s.startswith("#if"): depth += 1
-            elif s.startswith("#endif"):
-                if depth == 0: break
-                depth -= 1
-            elif s.startswith("#else") and depth == 0 and else_at is None: else_at = j
-            j += 1
-        if else_at is not None: out += lines[else_at + 1:j]
-        i = j + 1
-    return "\n".join(out)
-
-
 def strip_source(text, guard=False):
     """C source with comments and literals blanked, preprocessor lines removed and every line that
     sits inside a conditional marked. With `guard`, a header's include guard (#ifndef X followed at
     once by #define X, before any code) is not counted as a conditional."""
-    text = retail_view(text)
     text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
     text = re.sub(r"//[^\n]*", " ", text)
     text = re.sub(r'"(?:\\.|[^"\\\n])*"', '""', text)
@@ -991,7 +968,7 @@ def check_write(symbols, addr, length):
     if s is None:
         return "writes memory at %08X, which is not a game variable the Source Port can find" % addr
     if s.kind == CODE:
-        return "writes game code at %s: needs the Static Recomp engine" % s.name
+        return "writes game code at %s, which is compiled C here" % s.name
     if s.kind == POINTERS:
         return "writes %s, which holds pointers" % s.name
     if s.kind == PRIVATE:
@@ -1109,10 +1086,10 @@ def built_in_units(ini=BUILT_IN_INI):
     for name, label in BUILT_IN:
         if name in codes:
             add(label, codes[name])
-    recomp = str(REPO / "port" / "recomp")
-    if recomp not in sys.path:
-        sys.path.insert(0, recomp)
-    import gecko   # port/recomp/gecko.py: the port's own codes
+    tools = str(REPO / "tools")
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    import gecko   # tools/gecko.py: the port's own codes
     for name, flag, lines in gecko.PORT_CODES:
         if flag in BUILT_IN_PORT_FLAGS:
             add(BUILT_IN_PORT_FLAGS[flag], list(lines))

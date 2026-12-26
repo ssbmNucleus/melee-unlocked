@@ -3,15 +3,15 @@
 Per line: account, lobby and peer categories are omitted; absolute file locations reduce to their
 last component; connect codes, IP addresses, email addresses and user or computer names are
 replaced; a line that still shows a file location afterwards is omitted. lobby.log is never copied.
-The launcher (port/app/launcher_crash_privacy.h) and the relay (tools/crash_relay/src/privacy.js)
-apply the same rules, checked by tools/crash_relay/test/privacy_vectors.json.
+The scrubber is checked against port/tests/fixtures/crash_privacy_vectors.json.
 """
 import re
 
 MAX_LINE = 4096
 CONTROLS = re.compile("[\\x00-\\x08\\x0a-\\x1f\\x7f-\\x9f]")
 PRIVATE_PREFIXES = (
-    "slippi: logged in as", "slippi: logged out", "slippi: not logged in", "slippi: login requested",
+    "slippi: logged in as", "slippi: profile refreshed from server", "slippi: logged out", "slippi: not logged in",
+    "slippi: login requested",
     "slippi: matchmaking started", "slippi: cannot create peer", "slippi: disconnect from",
     "slippi: got disconnect from", "slippi: local peer test", "slippi: cannot parse",
     "slippi: using the Slippi Launcher login", "slippi: keeping direct/teams code history",

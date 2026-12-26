@@ -1,17 +1,38 @@
-"""Apply the released native adaptations to the pinned public Melee submodule."""
+"""Prepare the game sources in sourceport/extern/melee before building.
+
+A public tree pins the public decompilation at BASE and carries Netlee's changes to it as
+sourceport/patches/melee-native.patch: this applies that patch, as it always has.
+"""
 import argparse
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE = '039c4bf4ca33338c35d21901ad19b7ede19d19ad'
+BASE = '8e65295479b697e86021012707178df1fc51e7bd'
+PATCH = 'sourceport/patches/melee-native.patch'
 
 
-def prepare(decomp, archive=None):
-    patch = ROOT / 'sourceport/patches/melee-native.patch'
+def prepare(decomp, archive=None, check_only=False):
+    patch = ROOT / PATCH
     def git(*args):
         return subprocess.run(['git', '-C', str(decomp), *args], capture_output=True, text=True)
+    if not archive and (decomp / '.git').exists():
+        head = git('rev-parse', 'HEAD').stdout.strip()
+        if head and head != BASE:
+            raise SystemExit('Expected the public decompilation at ' + BASE)
+    if check_only:
+        if not (decomp / '.git').exists():
+            print('Melee sources at %s are not a git checkout: not checked.' % decomp)
+            return
+        if not patch.is_file():
+            raise SystemExit('%s is the public pin and there is no %s to apply' % (decomp, PATCH))
+        if git('apply', '--reverse', '--check', str(patch)).returncode == 0:
+            print('Native Melee sources are already prepared.')
+            return
+        raise SystemExit('%s holds the public decompilation without the native patch: run python '
+                         'tools/prepare_native_sources.py first' % decomp)
     if archive and git('rev-parse', '--show-toplevel').stdout.strip() != str(decomp.resolve()):
         subprocess.run(['git', '-C', str(decomp), 'init', '-q'], check=True)
     if git('apply', '--reverse', '--check', str(patch)).returncode == 0:
@@ -41,6 +62,8 @@ def prepare(decomp, archive=None):
         status = git('status', '--porcelain', '--untracked-files=no')
         if status.returncode or status.stdout.strip():
             raise SystemExit('Melee sources have local changes. Use a clean checkout before applying the native patch.')
+    if not patch.is_file():
+        raise SystemExit('No %s to apply to the public pin' % PATCH)
     check = git('apply', '--check', str(patch))
     if check.returncode:
         raise SystemExit(check.stderr)
@@ -51,8 +74,9 @@ def prepare(decomp, archive=None):
 
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--decomp', type=Path, default=ROOT / 'sourceport/extern/melee')
     parser.add_argument('--archive', type=Path, help='pinned git archive used to populate --decomp')
+    parser.add_argument('--check', action='store_true', help='check that the sources are prepared; change nothing')
     args = parser.parse_args()
-    prepare(args.decomp, args.archive)
+    prepare(args.decomp.resolve(), args.archive, args.check)

@@ -35,6 +35,9 @@ void mu_ranked_widgets_draw(MuRankedWidgets*, const MuRankedSetupModel*, const M
 void mu_ranked_widgets_free(MuRankedWidgets*);
 /* The controlling port's own keys for the prompts (a keyboard port's bound keys; a controller keeps A/B/X/Y). */
 void mu_ranked_widgets_keys(MuRankedWidgets*, int port);
+enum { MU_ROSTER_Y = 128, MU_ROSTER_STEP = 33 };
+void mu_rotation_icons(const unsigned char* fighters, int count, const int x[3],
+                       int roster, int create);
 #ifdef __cplusplus
 }
 #endif

@@ -1,66 +1,26 @@
 // Exercise the production renderer with deliberately tiny descriptor/upload pools.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #define NOMINMAX
+#include "host_diagnostics.h"
 #include <windows.h>
 #include <atomic>
 #include "gx_d3d12.h"
 #include "gx_shader.h"
 #include "gx_texture.h"
-#include "texture_pack.h"
-#include "video_background.h"
-#include "user_shader.h"
-#include <cstdarg>
+#include "texture_replacements.h"
+#include "border_art.h"
 #include <cstddef>
 #include <cstdio>
 #include <fstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
-namespace host {
-void log(const char* fmt, ...) { va_list args; va_start(args, fmt); vprintf(fmt,args); va_end(args); puts(""); }
-[[noreturn]] void die(const char* fmt, ...) { char buf[1024]; va_list args; va_start(args,fmt); vsnprintf(buf,sizeof buf,fmt,args); va_end(args); throw std::runtime_error(buf); }
-// The renderer reaches back into the window for fullscreen changes; this test owns a bare HWND.
-// A lost device in this test is reported (die above), never a restart of the test program.
-bool restart_after_device_loss(const char*, bool (*)()) { return false; }
-bool window_take_fullscreen_toggle() { return false; }
-bool window_take_activation() { return false; }
-void window_set_fullscreen(bool) {}
-bool window_is_fullscreen() { return false; }
-void window_client_size(int* w, int* h) { if (w) *w = 640; if (h) *h = 480; }
-void window_set_title(const wchar_t*) {}
-void loading_show(const wchar_t*, size_t, size_t) {}
-double now_seconds() { return 0.0; }
-void loading_close() {}
-void log_memory() {}
-std::atomic<bool> g_stage_file_modded{false};
-std::atomic<bool> g_stage_water{false};
-}
-namespace slippi { void request_widescreen(bool) {} void request_fod_reflections(bool) {} }
-// These visual setting hooks are not exercised by the resource-pool test. Keep the production
-// D3D12 backend linkable without pulling in the full game core or generated Gecko data.
-namespace gx { void set_hud_scales(int, int, bool) {} void set_low_poly_fighters(bool) {} void set_fod_reflections(bool) {} void set_css_background_free(bool) {} void set_player_tags_always(bool) {} void set_arcade_display(ArcadeSource, uint32_t) {} void set_shield_colors(const uint32_t*, uint32_t) {} void set_presented_test_fill(int) {} void set_lightweight_level(int) {} void lightweight_count(bool) {} void lightweight_publish_counts() {} void lightweight_debug(const Frame&, const LightweightFilter&) {} void arcade_debug(const Frame&, const LightweightFilter&) {} int8_t& lightweight_skip_slot(const Frame&, size_t, int) { static int8_t s; s = -1; return s; } }
-namespace gecko { bool option_pal_stock_icons = false; }
-namespace yougame { bool embedded() { return false; } bool embed_toplevel() { return false; } }
-namespace host { void startup_first_frame() {} }   // the renderer asks; never embedded in this test
-namespace host { int lagtest_flash_mode() { return 0; } int lagtest_flash_report_fill(double* since) { if (since) *since = 0; return -1; } }   // lag test ledger off
-// This renderer regression test deliberately links the production D3D12 backend without Media
-// Foundation. Keep its video-background hooks inert so it exercises descriptor/upload behavior.
-namespace gx::video_bg {
-void begin_frame(uint8_t, uint8_t) {}
-bool wants_texture_names() { return false; }
-std::shared_ptr<const Frame> lookup(const std::string&, uint32_t, uint32_t, int*) { return {}; }
-std::shared_ptr<const Frame> fullscreen_frame(int*) { return {}; }
-void set_enabled(bool) {}
-void report_backend_failure(int, const std::string&) {}
-void set_border(const std::string&) {}
-std::shared_ptr<const Frame> border_frame(bool*) { return {}; }
-}
-// The player-chosen shader presets need librashader, which this test does not load.
-namespace gx::user_shader {
-bool d3d12_prepare(ID3D12Device*, const std::string&, void (*)(void*), void*) { return false; }
-bool d3d12_draw(ID3D12GraphicsCommandList*, ID3D12Resource*, size_t, int, uint32_t, uint32_t, const Target&, size_t) { return false; }
-void d3d12_release() {}
-}
+#define MU_TEST_RENDERER_HOST
+#include "test_fixtures.h"
+#undef MU_TEST_RENDERER_HOST
+
+namespace host { bool window_keep_hidden() { return false; } }
+
 static void check(bool b, const char* why) { if(!b) throw std::runtime_error(why); }
 static void f32(uint32_t& out, float f) { memcpy(&out,&f,4); }
 static gx::TextureRef texture(uint32_t addr, uint8_t r, uint8_t b) {
@@ -73,14 +33,14 @@ int main(int argc, char** argv) {
   if (argc == 3 && std::string(argv[1]) == "--pause-text") {
     try {
       const std::string name = "tex1_108x20_c68e0bb8472069de_14";
-      gx::texpack::set_cosmetic_companions({{"pause_text", "GmPause.usd", argv[2]}});
-      check(gx::texpack::has(name) && gx::texpack::has("tex1_108x20_m_c68e0bb8472069de_14"),
+      gx::texture_replacements::set_cosmetic_companions({{"pause_text", "GmPause.usd", argv[2]}});
+      check(gx::texture_replacements::has(name) && gx::texture_replacements::has("tex1_108x20_m_c68e0bb8472069de_14"),
             "selected pause text is found with general texture packs off");
-      check(!gx::texpack::has("tex1_108x20_c68e0bb8472069df_14"), "unrelated text is not replaced");
-      auto decoded = gx::texpack::load(name, ~0ull);
+      check(!gx::texture_replacements::has("tex1_108x20_c68e0bb8472069df_14"), "unrelated text is not replaced");
+      auto decoded = gx::texture_replacements::load(name, ~0ull);
       check(decoded && decoded->width && decoded->height, "pause text PNG decodes with the production loader");
-      gx::texpack::set_cosmetic_companions({});
-      check(!gx::texpack::has(name), "removing the pause style restores the standard text texture");
+      gx::texture_replacements::set_cosmetic_companions({});
+      check(!gx::texture_replacements::has(name), "removing the pause style restores the standard text texture");
       std::puts("pause text texture diagnostic passed");
       return 0;
     } catch (const std::exception& error) { std::fprintf(stderr, "%s\n", error.what()); return 1; }
@@ -89,17 +49,17 @@ int main(int argc, char** argv) {
   // selector identity lookup without booting the game or touching the ISO/catalog.
   if (argc == 3) {
     try {
-      gx::texpack::set_cosmetic_companions({
+      gx::texture_replacements::set_cosmetic_companions({
           {"csp", "PlFxGr.dat", argv[1]}, {"stock", "PlFxGr.dat", argv[2]},
       });
-      check(!gx::texpack::enabled() && gx::texpack::cosmetics_enabled(),
+      check(!gx::texture_replacements::enabled() && gx::texture_replacements::cosmetics_enabled(),
             "cosmetic lookup remains active with the general texture-pack toggle off");
       const std::string csp_name = "tex1_136x188_344dd1ecdd6c1ce7_0000000000000000_9";
       const std::string stock_name = "tex1_24x24_f9e2c8c1f7328ccd_0000000000000000_8";
-      check(gx::texpack::has(csp_name) && gx::texpack::has(stock_name),
+      check(gx::texture_replacements::has(csp_name) && gx::texture_replacements::has(stock_name),
             "green Fox native companion identities resolve");
-      auto csp = gx::texpack::load(csp_name, ~0ull);
-      auto stock = gx::texpack::load(stock_name, ~0ull);
+      auto csp = gx::texture_replacements::load(csp_name, ~0ull);
+      auto stock = gx::texture_replacements::load(stock_name, ~0ull);
       check(csp && csp->width && csp->height, "real CSP decodes through the production loader");
       check(stock && stock->width && stock->height,
             "real stock icon decodes through the production loader");
@@ -119,16 +79,16 @@ int main(int argc, char** argv) {
     const char* fixture = "texture-cache-fixture.png";
     std::ofstream(fixture, std::ios::binary).write((const char*)png, sizeof png);
     const std::string identity = "tex1_136x188_344dd1ecdd6c1ce7_0000000000000000_9";
-    gx::texpack::set_cosmetic_companions({{"csp", "PlFxGr.dat", fixture}});
-    auto decoded = gx::texpack::load(identity, ~0ull);
+    gx::texture_replacements::set_cosmetic_companions({{"csp", "PlFxGr.dat", fixture}});
+    auto decoded = gx::texture_replacements::load(identity, ~0ull);
     check(decoded && decoded->width == 1 && decoded->pixels[0] == 255, "fixture decodes");
     decoded.reset();
     std::remove(fixture);
-    check(gx::texpack::ready(identity), "uploaded texture stays decoded");
-    decoded = gx::texpack::load(identity, ~0ull);
+    check(gx::texture_replacements::ready(identity), "uploaded texture stays decoded");
+    decoded = gx::texture_replacements::load(identity, ~0ull);
     check(decoded && decoded->pixels[0] == 255, "texture rebuild needs no file read");
-    gx::texpack::set_cosmetic_companions({});
-    check(!gx::texpack::ready(identity) && !gx::texpack::load(identity, ~0ull), "changing cosmetics invalidates the cache");
+    gx::texture_replacements::set_cosmetic_companions({});
+    check(!gx::texture_replacements::ready(identity) && !gx::texture_replacements::load(identity, ~0ull), "changing cosmetics invalidates the cache");
     check(decoded->pixels[0] == 255, "an upload remains valid while the cache is cleared");
     decoded.reset();
     WNDCLASSW wc{}; wc.lpfnWndProc=DefWindowProcW; wc.hInstance=GetModuleHandleW(nullptr); wc.lpszClassName=L"MeleeGpuResourceTest";
@@ -196,15 +156,11 @@ int main(int argc, char** argv) {
     check(warmed > 0, "recorded pipelines prewarm before the next draw");
     for (unsigned n=0; n<6; ++n) { frame.sequence=n+1; renderer->submit_frame(frame); }
     const uint64_t owner_b = frame.draws[0].cached_pipeline_owner;
-    // A draw's cached pipeline belongs to one backend AND one variant (path-tracing G-buffer,
-    // motion vectors for DLSS, wireframe): each changes shader generation or the render target
-    // count, so a pipeline built for another one must never be handed back after a switch. The
-    // owner is backend_id*8 + 4*gbuffer + 2*motion vectors + wire, so the plain variant is a
-    // multiple of eight and two backends created in sequence step by eight.
+    // A cached native pipeline belongs to this renderer instance, even for the same draw packet.
     printf("pso cache owners: %llu then %llu\n",(unsigned long long)owner_a,(unsigned long long)owner_b);
     check(owner_a!=0&&owner_b!=0,"draws resolved a real pipeline");
-    check(owner_a%8==0&&owner_b%8==0,"pipelines without a G-buffer, motion vectors or wireframe cache under the backend's first owner");
-    check(owner_b==owner_a+8,"each backend owns one cache identity per G-buffer, motion-vector and wireframe variant");
+    check(owner_a%8==0&&owner_b%8==0,"native pipelines use the backend's first cache identity");
+    check(owner_b==owner_a+8,"successive backends have distinct cache identities");
 
     // Texture generator 7 must read Vertex::texmtx[7] (offset 104), not generator 6's index.
     static_assert(offsetof(gx::Vertex,texmtx)+7==104,"texmtx[7] byte offset");

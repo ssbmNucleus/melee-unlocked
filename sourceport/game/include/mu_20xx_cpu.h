@@ -28,7 +28,7 @@ struct HSD_GObj;
 #define MU_CPU_ALL 0x00007FFFu
 
 unsigned int mu_game_options3(void);      /* shim/mu_entry.c: the raw word from the host */
-unsigned int mu_options3_offline(void);   /* shim/mu_te.c: the word when it is in effect, else 0 */
+unsigned int mu_options3_offline(void);   /* shim/mu_offline_options.c: the word when it is in effect, else 0 */
 
 /* "20XX Teching Options", 80098948 (ftCo_80098928, after the tech test): 0 the game decides,
  * 1 tech roll forward, 2 tech roll back, 3 no roll. */

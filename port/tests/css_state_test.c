@@ -18,11 +18,9 @@ static void capture(const char* line)
 }
 static const MuHostApi host = { .log = capture };
 const MuHostApi* mu_host = &host;
-#if MU_SQUAD
 /* Stand-in for shim/mu_squad_css.c: -1 off the online Squad Strike CSS, else 0-3 picked. */
 static int squad_count = -1;
 int gmSquad_CssPickCount(void) { return squad_count; }
-#endif
 
 int main(void)
 {
@@ -83,7 +81,6 @@ int main(void)
     mu_host = &host;
     mu_css_state_log(2, 0, doors, names);
     CHECK(logs == before + 1);
-#if MU_SQUAD
     {
         int two[4][4] = { {0, 2, 2, 0}, {3, 255, -1, 0}, {3, 255, -1, 0}, {3, 255, -1, 0} };
         const char* fox[4] = { "Fox", NULL, NULL, NULL };
@@ -110,7 +107,6 @@ int main(void)
         mu_css_state_log(2, 0, two, fox);
         CHECK(logs == before + 5 && strstr(last, "\"squad\"") == NULL);
     }
-#endif
     printf("css_state: %d checks passed\n", checks);
     return 0;
 }

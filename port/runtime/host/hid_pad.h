@@ -14,6 +14,7 @@
 // angle into a wrong one, so there is none here.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include "input_binding_types.h"
 #include <cstdint>
 #include <string>
 
@@ -53,6 +54,16 @@ inline bool dualsense_pad(unsigned long vendor, unsigned long product) {
 constexpr int8_t kTriggerRestMin = 0, kTriggerRestCentre = 1, kTriggerRestMax = 2;
 int8_t hid_trigger_rest(long logical_min, long logical_max, long raw);
 uint8_t hid_trigger_value(long logical_min, long logical_max, long raw, int8_t rest);
+// The trigger's origin taken off, as the console's pad library does when it reads a controller (the
+// game's own clamp takes nothing off) and as gc_adapter.cpp does with the adapter's first report: the
+// lowest value seen, at most 64 (a trigger held when the pad appeared), starting from the first.
+// `origin` is the pad's own, kTriggerOriginUnknown at first.
+constexpr uint8_t kTriggerOriginUnknown = 255, kTriggerOriginMax = 64;
+inline uint8_t hid_trigger_from_origin(uint8_t value, uint8_t* origin) {
+  if (*origin == kTriggerOriginUnknown) *origin = value < kTriggerOriginMax ? value : kTriggerOriginMax;
+  else if (value < *origin) *origin = value;
+  return value > *origin ? (uint8_t)(value - *origin) : 0;
+}
 // A stick axis as the reader turns it into the pad's signed value (floored, no deadzone), for tests.
 int8_t hid_axis_signed(long logical_min, long logical_max, long raw, bool flip = false);
 
@@ -80,6 +91,25 @@ inline bool haybox_dinput_shape(const HidAxisRange (&axes)[8], unsigned button_m
 }
 // Whether the device in a slot has that shape.
 bool hidpad_haybox_dinput(int slot);
+// A B0XX on its own firmware 4.x names itself "Arduino Leonardo", declares its axes signed
+// (-32767..32767, `x_min`/`x_max` of its X axis) and buttons 1-20; HayBox on the same board declares
+// 0..65535 and buttons 1-16. Its sticks send the GameCube's direction (up positive) and its A and B
+// are the other way round from HayBox's (b0xx_firmware4_bindings). From Hero88go/melee-unlocked
+// d23c1ef1 and 60e19328.
+inline bool b0xx_firmware4_descriptor(long x_min, long x_max, unsigned button_min, unsigned button_max,
+                                      const std::string& name) {
+  return button_min == 1 && button_max == 20 && x_min == -32767 && x_max == 32767 && name == "Arduino Leonardo";
+}
+// Whether the device in a slot has that shape.
+bool hidpad_b0xx_firmware4(int slot);
+// Whether a stick axis of a HID pad is read flipped, as HID's Y is (down positive): a Y axis is, unless
+// the device sends the GameCube's own direction, up positive. A B0XX on firmware 4.x does (its shape
+// above), and so does two's-complement data in a field declared unsigned (a B0XX r2 on firmware v3,
+// up +20688, down -20432). `encoding` is the axis's reading (hid_stick_encoding).
+inline bool hid_stick_flipped(bool y_axis, bool b0xx_firmware4, int8_t encoding, long logical_min) {
+  if (!y_axis || b0xx_firmware4) return false;
+  return !(encoding == kStickTwos && logical_min >= 0);
+}
 
 // A Frame1 on its own firmware in DInput mode (Mod Y held on plug-in) names itself "Frame1 Dinput".
 // It is not HayBox: its maker's public pico-rectangle firmware ("HID with triggers", which it grew
@@ -136,5 +166,34 @@ std::string hidpad_name(int slot);
 // watching the raw numbers while moving the stick, so the panel shows them.
 struct HidPadAxes { int32_t value[8]; const char* name[8]; int count; };
 HidPadAxes hidpad_axes(int slot);
+
+// Axes are indexed in descriptor order: X, Y, Z, Rx, Ry, Rz, Slider. The hat is excluded.
+inline int hid_moved_axis(const int8_t base[7], const int8_t now[7], unsigned present) {
+  int best = -1, most = 31;   // ignore motion smaller than a light shield press
+  for (int i = 0; i < 7; ++i) {
+    if (!(present & (1u << i))) continue;
+    const int delta = now[i] - base[i];
+    const int movement = delta < 0 ? -delta : delta;
+    if (movement > most) { most = movement; best = i; }
+  }
+  return best;
+}
+
+// An explicit mapping reserves its axis so an automatic role cannot also read it.
+inline int hid_role_axis(const HidAxisRoles& roles, int role, int automatic, unsigned present) {
+  const uint8_t chosen = roles[role];
+  if (chosen < 7 && (present & (1u << chosen))) return chosen;
+  if (automatic < 0 || !(present & (1u << automatic))) return -1;
+  for (const uint8_t axis : roles)
+    if (axis == automatic) return -1;
+  return automatic;
+}
+
+HidAxisRoles hidpad_axis_roles(int slot);
+void hidpad_set_axis_roles(int slot, const HidAxisRoles& roles);
+bool hidpad_axis_capture_begin(int slot);
+// Applies the axis that moved furthest. A stick push also sets its direction.
+bool hidpad_axis_capture_bind(int slot, int role);
+const char* hidpad_axis_name(int axis);
 
 }  // namespace host

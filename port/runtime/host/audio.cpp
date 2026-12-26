@@ -22,12 +22,10 @@
 #include <thread>
 #include <vector>
 #include "audio.h"
-#include "host.h"
-#ifdef MELEE_NO_SLIPPI
-#include "netplay_state.h"   // music is the game's own stream: nothing is mixed in here
-#else
+#include "host_events.h"
+#include "host_exit.h"
+#include "host_log.h"
 #include "jukebox.h"
-#endif
 #include "audio_buffer_policy.h"
 #include "audio_sample_conversion.h"
 #include "audio_sinc.h"
@@ -48,7 +46,7 @@ constexpr int BLOCK_BYTES = 640;      // one 5 ms AI DMA frame: 160 stereo sampl
 constexpr int BLOCKS = 24;            // 120 ms of queue; more than that is dropped (fast mode)
 std::atomic<int> g_volume{0};
 std::atomic<bool> g_muted{false};     // audio_set_muted: the game's blocks are not queued
-std::atomic<int> g_page_volume{100};  // audio_set_page_volume: the YouGame page's master
+std::atomic<int> g_page_volume{100};
 // What plays: the player's volume under the page's master.
 int output_volume() { return g_volume.load() * g_page_volume.load() / 100; }
 std::mutex g_mutex;
@@ -89,7 +87,7 @@ std::atomic<double> g_rate_min{1.0}, g_rate_max{1.0};
 IAudioClient* g_client = nullptr;
 IAudioRenderClient* g_render = nullptr;
 HANDLE g_event = nullptr;
-// Exclusive push (MELEE_AUDIO_EXCL_PUSH=1): exclusive stream opened without the event flag, fed on
+// Exclusive push: exclusive stream opened without the event flag, fed on
 // the direct path; g_tick_timer fires once per device period in place of the engine event.
 bool g_excl_push = false;
 HANDLE g_tick_timer = nullptr;
@@ -112,7 +110,7 @@ UINT32 g_device_target = 0;                                     // frames kept q
 // thread), so the ring and the device queue are one buffer with one margin. Until 09-29 blocks
 // waited in the ring for the engine's next 10 ms event, which needed a whole period there on top of
 // the device queue: key press to sound measured 75-83 ms, against 66 ms for 999sian.
-// MELEE_AUDIO_TWO_STAGE=1 runs the old path for comparison; exclusive mode always uses it.
+// Exclusive mode always uses the two-stage path.
 bool g_direct = false;
 bool g_remember = true;                                         // Auto saves what it learned (not in hidden test runs)
 std::atomic<double> g_speed{1.0};                               // the game's speed against real time (online time sync)
@@ -120,6 +118,13 @@ std::atomic<bool> g_gameplay{false};                            // a match is ru
 HANDLE g_push_event = nullptr;                                  // set by audio_push after each block
 HANDLE g_take_timer = nullptr;                                  // fires just before the engine's next take
 std::atomic<uint32_t> g_margin_grows{0};
+// Auto's queue for matches, kept apart from what the menus grew it to (the output thread, and the save at
+// the end). 0 until the output thread has seen the starting target.
+uint32_t g_match_target_ms = 0;
+std::atomic<uint32_t> g_menu_grows{0};
+// A match just started (output thread only): the queue the menus grew is cut to the match's level once,
+// at the next check, instead of draining at the clock loop's gentle pace for seconds into the match.
+bool g_match_start_cut = false;
 std::atomic<int> g_requested_mode{0}, g_requested_buffer_ms{40};
 std::atomic<bool> g_buffering_changed{false};
 std::atomic<uint32_t> g_target_ms{40}, g_device_queue_ms{0}, g_engine_period_us{0};
@@ -136,13 +141,6 @@ constexpr int AUTO_FLOOR_MS = 10, AUTO_START_MS = 40;   // no memory yet: start 
 // The smallest ring that never runs dry by design: the device takes one engine period at each event
 // and the game hands over one 5 ms block at a time, plus 2 ms of scheduling slack.
 uint32_t g_floor_ms = AUTO_FLOOR_MS;
-// MELEE_AUDIO_FLOOR_TRIM=N (0 to 2 ms, measurement): N ms less slack in the direct shared-mode and
-// ASIO floors. Auto still grows the queue after real gaps, so a trim that is too deep shows up as
-// "increases after gaps" in the end-of-session line rather than as lasting dropouts.
-static uint32_t floor_trim_ms() {
-  static const uint32_t v = [] { const char* s = std::getenv("MELEE_AUDIO_FLOOR_TRIM"); const int n = s ? std::atoi(s) : 0; return (uint32_t)std::clamp(n, 0, 2); }();
-  return v;
-}
 std::atomic<int64_t> g_last_push_qpc{0};   // when the game last handed over a block
 std::atomic<uint32_t> g_trims{0};          // surplus cut from the ring (after a stall), counted for the log
 int64_t qpc_now() { LARGE_INTEGER c; QueryPerformanceCounter(&c); return c.QuadPart; }
@@ -152,7 +150,7 @@ int64_t qpc_hz() { static const int64_t f = [] { LARGE_INTEGER q; QueryPerforman
 // Lines are "<event> <QPC> ...": "input" when the game's pad read first shows a new press, "block"
 // when the game hands over the first loud block after silence (with the ring position of its first
 // loud sample), "write" when the output thread writes that sample to the device (with the device
-// queue ahead of it). The key press and the loopback onset come from audio_latency_probe.
+// queue ahead of it). The key press and the loopback onset are timed outside this process.
 FILE* g_trace = [] {
   const char* path = std::getenv("MELEE_AUDIO_TRACE");
   FILE* f = path && *path ? std::fopen(path, "w") : nullptr;
@@ -233,43 +231,13 @@ void wav_header(FILE* f, uint32_t data_bytes, uint32_t rate = SAMPLE_RATE, bool 
   std::fwrite("data", 1, 4, f); u32(data_bytes);
 }
 
-// Catmull-Rom through four consecutive samples: smooth enough that a continuously varying rate
-// introduces no audible artefacts (Dolphin uses the same shape).
-inline double cubic(double a, double b, double c, double d, double t) {
-  return b + 0.5 * t * (c - a + t * (2.0 * a - 5.0 * b + 4.0 * c - d + t * (3.0 * (b - c) + d - a)));
-}
-
-// Band-limited output conversion shared with native-rate music. MELEE_AUDIO_CUBIC=1 is the A/B path.
+// Band-limited output conversion shared with native-rate music.
 using audio_resampling::SINC_TAPS;
 using audio_resampling::SINC_PHASES;
 audio_resampling::SincTable g_sinc;   // output thread only
 
-// ---- settings menu ticks ----
-// A decaying sine: short and quiet so it reads as UI feedback, never over the game's own sound.
-std::atomic<int> g_ui_sound_request{0};
-struct UiTick { int remaining = 0, total = 0; double step = 0, phase = 0, level = 0; } g_ui_tick;  // output thread only
-template<class Sample>
-void mix_ui_sound(Sample* out, size_t frames, int volume, uint32_t rate = SAMPLE_RATE) {
-  if (const int kind = g_ui_sound_request.exchange(0)) {
-    const double freq = kind == 1 ? 740.0 : kind == 2 ? 990.0 : 590.0;
-    const double seconds = kind == 1 ? 0.030 : 0.055;
-    g_ui_tick.total = g_ui_tick.remaining = (int)(rate * seconds);
-    g_ui_tick.step = 6.283185307179586 * freq / rate;
-    g_ui_tick.phase = 0.0;
-    g_ui_tick.level = (kind == 1 ? 0.045 : 0.065) * 32767.0;
-  }
-  if (g_ui_tick.remaining <= 0 || volume <= 0) return;
-  const double gain = g_ui_tick.level * volume / 100.0;
-  for (size_t i = 0; i < frames && g_ui_tick.remaining > 0; ++i, --g_ui_tick.remaining) {
-    const double env = (double)g_ui_tick.remaining / g_ui_tick.total;
-    const double v = std::sin(g_ui_tick.phase) * env * env * gain;
-    g_ui_tick.phase += g_ui_tick.step;
-    for (int c = 0; c < 2; ++c) out[i * 2 + c] = (Sample)std::clamp(out[i * 2 + c] + v, -32768.0, 32767.0);
-  }
-}
-
 // Test-only (MELEE_AUDIO_DEVICE_DUMP=<file.wav>): record exactly what the output thread renders,
-// after the ring resampler, the jukebox and the UI ticks, at full volume, and send silence to the
+// after the ring resampler and the jukebox, at full volume, and send silence to the
 // device instead. It measures what a player hears (pitch tracking, gaps, music path) without
 // making a sound on the machine running the test. A second file (<file>.rate.csv) logs the
 // resampling ratio, the ring fill and the starved frames of every device callback.
@@ -337,8 +305,7 @@ void wasapi_thread() {
     const UINT32 top_up = fill_to > padding ? fill_to - padding : 0;
     if (!g_direct && !top_up) continue;
     float* out = samples.data();
-    const char* dump_volume = g_device_dump ? std::getenv("MELEE_AUDIO_DUMP_VOLUME") : nullptr;
-    const int volume = g_device_dump ? (dump_volume ? std::clamp(std::atoi(dump_volume), 0, 100) : 100) : output_volume();
+    const int volume = g_device_dump ? 100 : output_volume();
     uint64_t read = g_ring_read.load(std::memory_order_relaxed);
 
     // Rate control: steer the ring towards the target fill instead of letting it drift into an
@@ -363,28 +330,19 @@ void wasapi_thread() {
     const double dt = g_direct ? std::clamp((double)(now - last_update) / (double)qpc_hz(), 0.0, 0.1)
                                : (double)top_up / (double)g_device_rate;
     last_update = now;
-    // Comparison switch: MELEE_AUDIO_OLD_CLOCK=1 runs the pre-09-29 loop (fast, capped at 1.5%).
-    static const bool old_clock = [] { const char* v = std::getenv("MELEE_AUDIO_OLD_CLOCK"); return v && *v == '1'; }();
     if (g_fill_average == 0.0) g_fill_average = (double)buffered;
     // Direct path: wake-ups come at the moments the level steps (a block in, a period taken), so the
     // level measured last time is what held since then: weight that one by the time it held.
     const double level = g_direct && held_level >= 0.0 ? held_level : (double)buffered;
     held_level = (double)buffered;
-    if (old_clock) {
-      g_fill_average += ((double)buffered - g_fill_average) * 0.02;
-      const double error = (g_fill_average - (double)g_target_frames) / (double)g_target_frames;
-      const double target_rate = 1.0 + std::clamp(error * 0.25, -0.015, 0.015);
-      g_rate += (target_rate - g_rate) * 0.05;
-    } else {
-      g_fill_average += (level - g_fill_average) * std::min(1.0, dt / 1.0);
-      const double error_s = (g_fill_average - (double)g_target_frames) / (double)SAMPLE_RATE;
-      if (!g_priming) g_skew = std::clamp(g_skew + error_s * dt / (4.0 * 30.0), -MAX_SKEW, MAX_SKEW);
-      // The game's own speed (online time sync) is followed directly; the capped correction only
-      // tracks the two clocks on top of it.
-      const double target_rate = g_speed.load(std::memory_order_relaxed) *
-                                 (1.0 + std::clamp(error_s / 4.0 + g_skew, -MAX_RATE_SHIFT, MAX_RATE_SHIFT));
-      g_rate += (target_rate - g_rate) * std::min(1.0, dt / 0.2);   // eased over ~200 ms, so the pitch never steps
-    }
+    g_fill_average += (level - g_fill_average) * std::min(1.0, dt / 1.0);
+    const double error_s = (g_fill_average - (double)g_target_frames) / (double)SAMPLE_RATE;
+    if (!g_priming) g_skew = std::clamp(g_skew + error_s * dt / (4.0 * 30.0), -MAX_SKEW, MAX_SKEW);
+    // The game's own speed (online time sync) is followed directly; the capped correction only
+    // tracks the two clocks on top of it.
+    const double target_rate = g_speed.load(std::memory_order_relaxed) *
+                               (1.0 + std::clamp(error_s / 4.0 + g_skew, -MAX_RATE_SHIFT, MAX_RATE_SHIFT));
+    g_rate += (target_rate - g_rate) * std::min(1.0, dt / 0.2);   // eased over ~200 ms, so the pitch never steps
     if (g_rate < g_rate_min.load()) g_rate_min.store(g_rate);
     if (g_rate > g_rate_max.load()) g_rate_max.store(g_rate);
 
@@ -399,11 +357,17 @@ void wasapi_thread() {
       // Exclusive: the device drains and refills a whole period too; without it the normal swing
       // was cut about 45 times a second (heard as stutter).
       const uint64_t swing = (g_direct || g_exclusive) ? (uint64_t)g_period_frames * SAMPLE_RATE / g_device_rate : 0;
-      const uint64_t margin = std::max<uint64_t>(SAMPLE_RATE * 8 / 1000 + swing, g_target_frames / 2);
+      uint64_t margin = std::max<uint64_t>(SAMPLE_RATE * 8 / 1000 + swing, g_target_frames / 2);
+      // The first check of a match: everything past the match's level and the device's own swing goes, so
+      // the match starts with the same delay as one that followed no menu growth (1.0.8 grew the queue in
+      // menus; the target came back at the match start but the queued audio drained for seconds).
+      const bool match_start_cut = g_match_start_cut;
+      g_match_start_cut = false;
+      if (match_start_cut) margin = swing + SAMPLE_RATE * 2 / 1000;
       // Two-stage exclusive: the ring takes a whole frame of audio at once and gives a whole period
       // at once, so a single reading swings far past the target; only a level that stays high on
       // the one-second average is surplus (a stall), or every frame's burst was cut (heard as stutter).
-      const bool sustained = g_direct || g_fill_average > (double)(g_target_frames + margin);
+      const bool sustained = g_direct || match_start_cut || g_fill_average > (double)(g_target_frames + margin);
       if (sustained && buffered > g_target_frames + margin) {
         // Only the ring can be cut; the direct path keeps any surplus there (see device_cap).
         const uint64_t cut = std::min<uint64_t>(buffered - g_target_frames, ring_buffered);
@@ -424,6 +388,7 @@ void wasapi_thread() {
           held_level = (double)(buffered - cut);
           trim_now = true;
           g_trims.fetch_add(1);
+          if (match_start_cut) log("audio: match start: cut %.1f ms the menus had queued", cut * 1000.0 / SAMPLE_RATE);
         }
       }
     }
@@ -431,9 +396,8 @@ void wasapi_thread() {
     uint32_t starved = 0;
     const bool priming_at_start = g_priming;
     const double fade = std::pow(0.98, (double)SAMPLE_RATE / g_device_rate);
-    static const bool use_cubic = [] { const char* v = std::getenv("MELEE_AUDIO_CUBIC"); return v && *v == '1'; }();
-    if (!use_cubic && g_sinc.device_rate != g_device_rate) g_sinc.build(g_device_rate);
-    const uint64_t lookahead = use_cubic ? 4 : g_sinc.taps / 2 + 1;
+    if (g_sinc.device_rate != g_device_rate) g_sinc.build(g_device_rate);
+    const uint64_t lookahead = g_sinc.taps / 2 + 1;
 
     // How much to write. Two-stage: the top-up, whatever the ring holds. Direct: every output frame
     // the ring can supply now, but no more than the target plus one block in the device, so a burst
@@ -482,19 +446,9 @@ void wasapi_thread() {
       const bool resuming = interrupted;
       started = true;
       if (resuming) { recovery_left = g_device_rate * 5 / 1000; interrupted = false; }
-      const auto filtered = use_cubic ? std::array<double, 2>{} :
-          g_sinc.stereo(g_ring_phase, [&](int offset) { return g_ring[(read + offset) & RING_MASK]; });
+      const auto filtered = g_sinc.stereo(g_ring_phase, [&](int offset) { return g_ring[(read + offset) & RING_MASK]; });
       for (int channel = 0; channel < 2; ++channel) {
-        double v;
-        if (!use_cubic) {
-          v = filtered[channel];
-        } else {
-          const double a = g_ring[(read - 1) & RING_MASK][channel];
-          const double b = g_ring[read & RING_MASK][channel];
-          const double c = g_ring[(read + 1) & RING_MASK][channel];
-          const double d = g_ring[(read + 2) & RING_MASK][channel];
-          v = cubic(a, b, c, d, g_ring_phase);
-        }
+        double v = filtered[channel];
         if (resuming) recovery_offset[channel] = g_last_output[channel] - v;
         if (recovery_left) v += recovery_offset[channel] * recovery_left / (g_device_rate * 5.0 / 1000);
         g_last_output[channel] = v;
@@ -521,18 +475,35 @@ void wasapi_thread() {
     // its pace means the buffer is too small for this PC.
     const bool game_stalled = (qpc_now() - g_last_push_qpc.load(std::memory_order_relaxed)) * 1000 / qpc_hz() >
                               (int64_t)(10 + g_period_frames * 1000 / std::max<uint32_t>(1, g_device_rate));
+    // A match keeps its own queue. What the menus grew the queue to (below) is put back to the match's
+    // value the moment a match starts, and the match's value is noted when it ends, so a menu that needed
+    // more never costs a match any delay.
+    const bool gameplay = g_gameplay.load(std::memory_order_relaxed);
+    {
+      static bool was_gameplay = false;
+      if (!g_match_target_ms) g_match_target_ms = g_buffer_policy.target_ms;
+      if (gameplay != was_gameplay) {
+        if (gameplay) {
+          g_buffer_policy.target_ms = std::max(g_buffer_policy.floor_ms, g_match_target_ms);
+          g_buffer_policy.clean_frames = 0;
+          g_target_frames = SAMPLE_RATE * g_buffer_policy.target_ms / 1000;
+          g_match_start_cut = true;
+        } else g_match_target_ms = g_buffer_policy.target_ms;
+        was_gameplay = gameplay;
+      } else if (gameplay) g_match_target_ms = g_buffer_policy.target_ms;
+    }
     if (starved) {
       g_underruns.fetch_add(1); g_underrun_frames.fetch_add(starved);
       gap_frames += starved;
-      // Only gaps during a match grow Auto's buffer: in menus and while a scene loads the game
-      // hitches for 15 to 45 ms at times, which says nothing about what a match needs, and growing
-      // for them cost the next match 10 to 15 ms of delay that took minutes to settle (09-29).
-      const bool gameplay = g_gameplay.load(std::memory_order_relaxed);
+      // Gaps in menus grow the queue too, for the menus only (see above). They used to be left alone on
+      // the direct path, because growing for a menu hitch cost the next match 10 to 15 ms of delay
+      // (09-29); a device whose menus kept running dry at the floor then crackled for as long as the
+      // player stayed in them (271 gaps in two minutes on a 96 kHz 7.1 output, 11-22).
       if (game_stalled) {
         g_priming = true;   // the game stopped: refill to the target, then play on at the same latency
         gap_frames = 0;
-      } else if (g_buffer_policy.adaptive && !priming_at_start && (gameplay || !g_direct)) {
-        if (g_buffer_policy.gap(gap_frames, g_device_rate)) g_margin_grows.fetch_add(1);
+      } else if (g_buffer_policy.adaptive && !priming_at_start) {
+        if (g_buffer_policy.gap(gap_frames, g_device_rate)) (gameplay ? g_margin_grows : g_menu_grows).fetch_add(1);
         g_target_frames = SAMPLE_RATE * g_buffer_policy.target_ms / 1000;
         // The direct path plays on and the clock loop brings the level up to the new target. A
         // refill first turned a shortfall of a fraction of a millisecond (a block landing in the
@@ -549,7 +520,6 @@ void wasapi_thread() {
     // Music follows the same clock as the game's sound: the device consumes the stream g_rate times
     // faster than nominal, so both stay in step instead of drifting against each other.
     slippi::jukebox::mix(out, want, volume / 100.0, (double)g_device_rate / g_rate, g_device_rate);
-    mix_ui_sound(out, want, volume, g_device_rate);
     if (g_device_dump) {
       for (size_t i = 0; i < want * 2; ++i) {
         const float value = audio_pcm_float(out[i]);
@@ -700,9 +670,8 @@ bool wasapi_open() {
   // (and routing tools such as virtual cables) cannot play through it while the game runs.
   g_excl_push = false;
   if (g_requested_mode.load() == 2) {
-    // Push feeds the device on the game's own audio tick (measured sooner than the event stream);
-    // MELEE_AUDIO_EXCL_PUSH=0 keeps the event-driven stream.
-    { const char* v = std::getenv("MELEE_AUDIO_EXCL_PUSH"); g_excl_push = !(v && *v == '0'); }
+    // Push feeds the device on the game's own audio tick (measured sooner than the event stream).
+    g_excl_push = true;
     REFERENCE_TIME def_period = 0, min_period = 0;
     g_client->GetDevicePeriod(&def_period, &min_period);
     WAVEFORMATEX* mix = nullptr;
@@ -808,12 +777,6 @@ bool wasapi_open() {
       }
       CoTaskMemFree(mix);
     }
-    // MELEE_AUDIO_MIN_PERIOD_MS=N (measurement): the shortest shared period to take; 0 = the driver's
-    // minimum, as before 0.9.211 (see shared_period_frames).
-    const uint32_t min_period_ms = [] {
-      const char* v = std::getenv("MELEE_AUDIO_MIN_PERIOD_MS");
-      return v && *v ? (uint32_t)std::clamp(std::atoi(v), 0, 20) : kMinSharedPeriodMs;
-    }();
     IAudioClient3* query = nullptr;
     if (SUCCEEDED(g_client->QueryInterface(__uuidof(IAudioClient3), (void**)&query))) {
       for (auto& candidate : formats) {
@@ -826,7 +789,7 @@ bool wasapi_open() {
             ? query->GetSharedModeEnginePeriod(f, &normal, &fundamental, &minimum, &maximum) : supported;
         if (period == S_OK && minimum) {
           candidate.minimum = minimum;
-          candidate.period = shared_period_frames(minimum, fundamental, maximum, f->nSamplesPerSec, min_period_ms);
+          candidate.period = shared_period_frames(minimum, fundamental, maximum, f->nSamplesPerSec, kMinSharedPeriodMs);
         }
         log("audio: shared format %u Hz %u channels %s%u: support %08X, period query %08X, min %.3f ms (%u frames), using %.3f ms",
             f->nSamplesPerSec, f->nChannels, candidate.floating ? "float" : "PCM", f->wBitsPerSample,
@@ -930,9 +893,9 @@ bool wasapi_open() {
     g_period_frames = low_period ? low_period : (UINT32)std::max<long long>(32, period * g_device_rate / 10000000);
   }
   const bool auto_mode = g_requested_mode.load() == 0;
-  // One queue from the game's block to the engine (shared mode), unless the comparison switch asks
-  // for the two-stage path. Exclusive fills one whole device period per event, so it keeps the ring.
-  g_direct = (!g_exclusive || g_excl_push) && !(std::getenv("MELEE_AUDIO_TWO_STAGE") && *std::getenv("MELEE_AUDIO_TWO_STAGE") == '1');
+  // One queue from the game's block to the engine (shared mode).
+  // Exclusive fills one whole device period per event, so it keeps the ring.
+  g_direct = !g_exclusive || g_excl_push;
   if (g_direct) {
     if (!g_push_event) g_push_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g_take_timer = CreateWaitableTimerExW(nullptr, nullptr, 0x2 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
@@ -946,7 +909,7 @@ bool wasapi_open() {
   // late, plus 2 ms of slack; the average sits about half a block below that peak and at most a
   // period below it, which leaves period + 4 ms: 14 ms in all on a 10 ms shared-mode device.
   const uint32_t period_ms = (uint32_t)((g_period_frames * 1000 + g_device_rate - 1) / g_device_rate);
-  g_floor_ms = std::max<uint32_t>(AUTO_FLOOR_MS, g_direct ? period_ms + 4 - floor_trim_ms() : period_ms + 5 + 2);
+  g_floor_ms = std::max<uint32_t>(AUTO_FLOOR_MS, g_direct ? period_ms + 4 : period_ms + 5 + 2);
   if (auto_mode) {
     // Auto: never below the floor; start where this device settled last time (gaps from the game's
     // own stalls no longer count, so the remembered value is the device's real need), else at the
@@ -1004,9 +967,11 @@ void wasapi_close() {
   g_running.store(false);
   if (g_thread.joinable()) g_thread.join();
   if (g_remember && g_requested_mode.load() == 0 && !g_exclusive && !g_device_dump && !g_open_device_id.empty())
-    auto_memory_save(g_auto_key.empty() ? g_open_device_id : g_auto_key, (int)g_buffer_policy.target_ms);
-  log("audio: ring ended at %.1f ms (floor %u ms, %u surplus trims, %u increases after gaps)", g_target_frames * 1000.0 / SAMPLE_RATE, g_floor_ms, g_trims.load(),
-      g_margin_grows.load());
+    auto_memory_save(g_auto_key.empty() ? g_open_device_id : g_auto_key,
+                     (int)(g_match_target_ms ? g_match_target_ms : g_buffer_policy.target_ms));   // the match's queue, not a menu's
+  log("audio: ring ended at %.1f ms (floor %u ms, %u surplus trims, %u increases after gaps, %u more in menus; matches at %u ms)",
+      g_target_frames * 1000.0 / SAMPLE_RATE, g_floor_ms, g_trims.load(), g_margin_grows.load(), g_menu_grows.load(),
+      g_match_target_ms ? g_match_target_ms : g_buffer_policy.target_ms);
   if (g_device_dump) {
     std::fseek(g_device_dump, 0, SEEK_SET);
     wav_header(g_device_dump, g_device_dump_bytes, g_device_rate, true);
@@ -1155,7 +1120,6 @@ void asio_render(long index) {
   }
   g_target_ms.store(g_buffer_policy.target_ms);
   slippi::jukebox::mix(out, (size_t)n, volume / 100.0, (double)g_device_rate / g_rate, g_device_rate);
-  mix_ui_sound(out, (size_t)n, volume, g_device_rate);
   for (int ch = 0; ch < 2; ++ch) {
     uint8_t* dst = (uint8_t*)g_asio_buffers[ch].buffers[index];
     for (long i = 0; i < n; ++i) {
@@ -1246,7 +1210,7 @@ std::string asio_start_session() {
   // Queue target: one ASIO buffer taken per switch, one 5 ms game block arriving at a time, 2 ms slack.
   // Grows by itself after real gaps during a match, like Auto, and settles back while clean.
   const uint32_t period_ms = (uint32_t)((size * 1000 + g_device_rate - 1) / g_device_rate);
-  g_floor_ms = period_ms + 7 - floor_trim_ms();
+  g_floor_ms = period_ms + 7;
   g_buffer_policy.configure(0, AUTO_FLOOR_MS);
   g_buffer_policy.floor_ms = g_buffer_policy.target_ms = g_floor_ms;
   g_target_frames = SAMPLE_RATE * g_floor_ms / 1000;
@@ -1436,7 +1400,6 @@ void audio_reset_stream() {
   g_ring_write.store(0); g_ring_read.store(0); g_ring_phase = 0;
   g_rate = 1; g_fill_average = 0; g_skew = 0; g_priming = true;
   std::memset(g_ring, 0, sizeof g_ring); g_last_output[0] = g_last_output[1] = 0;
-  g_ui_sound_request.store(0); g_ui_tick = {};
   if (had_device) audio_open(volume, nullptr, true);
   g_wav = wav;
   if (wav) g_open = true;
@@ -1523,7 +1486,6 @@ static void audio_push_ordered(const uint8_t* samples, size_t bytes,
     for (int i = 0; i < BLOCK_BYTES / 2; ++i)
       g_blocks[g_next][i] = (int16_t)((int32_t)converted[i] * volume / 100);
     slippi::jukebox::mix(g_blocks[g_next], BLOCK_BYTES / 4, volume / 100.0);
-    mix_ui_sound(g_blocks[g_next], BLOCK_BYTES / 4, volume);
     h.dwFlags &= ~WHDR_DONE;
     if (waveOutWrite(g_out, &h, sizeof(WAVEHDR)) != MMSYSERR_NOERROR) { h.dwFlags |= WHDR_DONE; ++g_dropped; continue; }
     g_next = (g_next + 1) % BLOCKS;
@@ -1548,7 +1510,6 @@ void audio_trace_event(const char* name) {
 bool audio_tracing() { return g_trace != nullptr; }
 
 uint64_t audio_pushed_frames() { return g_frames; }
-void audio_ui_sound(int kind) { g_ui_sound_request.store(kind); }
 uint64_t audio_dropped_blocks() { return g_dropped; }
 uint64_t audio_underruns(uint64_t* silent_ms) { if (silent_ms) *silent_ms = g_underrun_frames.load() * 1000 / g_device_rate; return g_underruns.load(); }
 void audio_rate_range(double* low, double* high) { if (low) *low = g_rate_min.load(); if (high) *high = g_rate_max.load(); }

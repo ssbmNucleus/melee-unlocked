@@ -6,7 +6,7 @@
 #pragma once
 #include <cstdint>
 
-namespace gx::texpack::native_companions {
+namespace gx::texture_replacements::native_companions {
 struct Slot { const char* target; uint64_t csp_hash; uint64_t stock_hash; uint64_t stock_tlut_hash; };
 inline constexpr Slot kSlots[] = {
     {"PlCaNr.dat", 0xd46c9af694a6fe76ull, 0xd42ea081a61c4adcull, 0xa36f9f0f8b2ac200ull},
@@ -133,4 +133,4 @@ inline constexpr Slot kSlots[] = {
     {"PlSkGr.dat", 0x0000000000000000ull, 0x3c4aa50ae773f099ull, 0x241a9c97aec66facull},
     {"PlSkWh.dat", 0x0000000000000000ull, 0x8a241b0a46cd13b8ull, 0x4a3e64eca27d3517ull},
 };
-}  // namespace gx::texpack::native_companions
+}  // namespace gx::texture_replacements::native_companions

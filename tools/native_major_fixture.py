@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
-"""Extract the production major-mode runner for the isolated native boundary fixture."""
+"""Extract a production function (the major-mode runner by default), or a #define, for an isolated native fixture."""
 import argparse
 import re
 from pathlib import Path
 
 
 def extract(text, name="runGameMode"):
-    start = re.search(r"^(?:static\s+)?(?:inline\s+)?\w+(?:[ \t]*\*)?\s+" + re.escape(name) +
-                      r"\([^\n]*\)\s*\{", text, re.MULTILINE)
+    start = re.search(r"^(?:static\s+)?(?:inline\s+)?(?:const\s+)?\w+(?:[ \t]*\*)?\s+" + re.escape(name) +
+                      r"\([^;{]*\)\s*\{", text, re.MULTILINE)
     if not start:
+        # A constant the fixture must share with production (a table size, say): its #define line, so
+        # the fixture cannot keep a value of its own after the production file changes it.
+        macro = re.search(r"^[ \t]*#[ \t]*define[ \t]+" + re.escape(name) + r"\b[^\n]*$", text, re.MULTILINE)
+        if macro:
+            return macro.group(0).strip() + "\n"
         raise ValueError("production " + name + " definition not found")
     # Remove comments and literals only for balancing braces; preserve the original bytes for C.
     tokens = re.compile(r'/\*[\s\S]*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[{}]')

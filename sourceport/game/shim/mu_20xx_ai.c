@@ -1,23 +1,7 @@
-/* 20XX Hack Pack CPU AI ("20XX CPUs"), rewritten as native C.
- *
- * The Hack Pack loads one block of code at match start and enters it where the game stores a CPU
- * fighter's buttons for the frame (Fighter_procInput, console address 8006B008). That code looks at
- * the fighter, the stage's two ledges and one opponent, then rewrites the CPU's sticks, C-stick,
- * trigger and buttons for the frame: wavedashes, shine, short hop lasers, jump-cancelled grabs and
- * up smashes, out of shield options, ledge options, fast falls, recovery with a chosen Fire Fox
- * angle, crouch-cancel style C-stick down at the end of hitlag.
- *
- * This file is that behaviour written by hand against the native Fighter struct, one block per
- * block of the original and in the same order, so the conditions, thresholds, frame numbers and
- * the order of the random number calls are the original's. run-source/rel09-20xx-ai/ANALYSIS.md
- * describes every routine; the L_xxxxx labels are the original's offsets, which is what
- * run-source/rel09-20xx-ai/verify.py checks this file against.
- *
- * The Hack Pack's debug menu toggles that the code reads are fixed here at the Hack Pack's default
- * values (the hp_* variables below).
- *
- * Off unless the player turns "20XX CPUs" on. Never in an online match. In replay playback the
- * host passes the options the replay was recorded with, so playback follows the recording. */
+/* Native C port of 20XX Hack Pack CPU AI ("20XX CPUs"), entered at Fighter_procInput.
+ * Preserves the original thresholds, frame checks, and RNG call order (L_xxxxx labels match the
+ * original offsets; hp_* variables use the Hack Pack defaults). Offline only; replays pass the
+ * recorded option word. */
 #include "mu_test_env.h"
 #include <dolphin/os.h>
 #include <melee/ft/fighter.h>
@@ -44,7 +28,6 @@
 int mu_online_active(void);
 int mu_online_pending(void);
 int mu_replay_abi_active(void);
-char* getenv(const char* name);
 float atan2f(float y, float x);
 float sinf(float x);
 float cosf(float x);
@@ -125,7 +108,7 @@ static int trace_on(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char* v = getenv("MELEE_TRACE_20XX_AI");
+        const char* v = mu_test_getenv("MELEE_TRACE_20XX_AI");
         on = v != NULL && *v != '\0' && *v != '0';
     }
     return on;
@@ -3035,7 +3018,8 @@ static Fighter* find_opponent(Fighter* fp)
     return NULL;
 }
 
-int mu_20xx_ai_enabled(void)
+/* "20XX CPUs" for every CPU (the Game tab option, or the test switch). */
+static int ai_global(void)
 {
     static int forced = -1;
     if (forced < 0) {
@@ -3046,14 +3030,24 @@ int mu_20xx_ai_enabled(void)
         /* Tests only. Same limits as the option: not online, not in replay playback. */
         return !(mu_online_active() || mu_online_pending() || mu_replay_abi_active());
     }
-    /* The plain "20XX CPUs" option (Game tab), with or without a 20XX TE save; in replay playback
-     * the host passes the recorded word, so the replay plays back as it was played. */
-    return mu_option2_offline(MU_TE2_20XX_CPUS);
+    /* Playback uses the CPU AI setting from the recording. */
+    return mu_option2_offline(MU_OPTION2_20XX_CPUS);
+}
+
+/* The option for every CPU, or one CPU's pick on the VS character select (shim/mu_cpu_ai.c). */
+int mu_20xx_ai_enabled(void)
+{
+    return ai_global() || mu_cpu_ai_any_20xx();
 }
 
 unsigned int mu_20xx_ai(void* fighter, unsigned int buttons)
 {
     Fighter* fp = fighter;
+    /* First, before anything here touches the fighter: a CPU whose own pick is another AI, or Default
+     * with the option off, keeps the game's buttons. */
+    if (!mu_cpu_ai_wants_20xx(fp, ai_global())) {
+        return buttons;
+    }
     if ((int) fp->kind == Ft_Kind_Nana || (int) fp->kind >= 0x1B) {
         return buttons;
     }

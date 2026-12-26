@@ -23,9 +23,5 @@ static inline float mu_fmadds(float a, float c, float b)
 {
     return (float) ((double) a * (double) c + (double) b);
 }
-static inline float mu_fmsubs(float a, float c, float b)
-{
-    return (float) ((double) a * (double) c - (double) b);
-}
 
 #endif

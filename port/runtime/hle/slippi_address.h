@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <vector>
 namespace slippi {
 struct RemoteAddress {
   std::string first, fallback;
@@ -41,5 +42,29 @@ inline bool public_endpoint(const std::string& endpoint, Address& out) {
 }
 inline bool public_fallback_due(uint64_t elapsed_ms, bool connected, bool started, bool available) {
   return available && !connected && !started && elapsed_ms >= 2000;
+}
+
+struct TicketSeat {
+  struct Endpoint { uint32_t host = 0; uint16_t port = 0; };
+  uint8_t index = 0; // zero-based seat from the ticket, independently of connection order
+  Endpoint primary, fallback;
+};
+
+inline int ticket_seat(const std::vector<TicketSeat>& seats, uint32_t host, uint16_t port) {
+  int exact = -1, by_host = -1;
+  bool shared_host = false, missing_address = false;
+  for (const auto& seat : seats) {
+    const bool primary = seat.primary.port && seat.primary.host == host;
+    const bool fallback = seat.fallback.port && seat.fallback.host == host;
+    missing_address |= !seat.primary.port && !seat.fallback.port;
+    if (!primary && !fallback) continue;
+    shared_host |= by_host >= 0;
+    by_host = seat.index;
+    if (!(primary && seat.primary.port == port) && !(fallback && seat.fallback.port == port)) continue;
+    if (exact >= 0) return -1; // two seats list this exact endpoint
+    exact = seat.index;
+  }
+  if (exact >= 0) return exact;
+  return shared_host || missing_address ? -1 : by_host;
 }
 } // namespace slippi

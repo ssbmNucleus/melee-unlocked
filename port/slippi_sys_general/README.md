@@ -1,6 +1,4 @@
 # Slippi Sys files
 
-Copied from the Slippi Ishiiruka repository (GPL-2.0): the Gecko code list the recompiler bakes in
-(`GameSettings/GALE01r2.ini`), the code handler and bootloader the port installs at boot, and the
-`GameFiles` diffs the EXI device serves to the game (menus, HUD, Slippi UI). The port reads this
-folder at run time (`--sys-dir`, default `port/slippi_sys` relative to the working directory).
+Copied from the Slippi Ishiiruka repository (GPL-2.0). See the [Slippi Sys notes](../slippi_sys/README.md).
+`GameSettings/GALE01r2.ini` is derived from `port/slippi_sys` by `tools/general_ini.py` (oracle comment, offline enabled list, Lagless FoD heading). The Mac package writes that file under this folder's name.

@@ -1,28 +1,15 @@
-// Vulkan renderer for the shared GX command decoder: one backend for Windows and Linux.
+// Vulkan renderer for the shared GX command decoder.
 // The generated GX shaders (gx_shader.cpp, HLSL) stay the single TEV/lighting implementation:
 // Windows compiles them to SPIR-V with the DirectX Shader Compiler the game already ships
 // (dxcompiler.dll), Linux with glslangValidator as the OpenGL renderer does. The loader (vulkan-1 /
 // libvulkan.so.1) is opened at run time, so a machine without Vulkan still starts on another backend.
 // What it draws follows the Direct3D 12 renderer: the EFB at the internal scale, EFB copies into
-// textures keyed by their address, and the shared present pass (present_shader.h: box filter,
-// sharpening, colour, ambient occlusion, the CRT model) onto the window. Pacing follows it too: two
-// frames in flight, the presentation loop's deadline, and the display's own vertical blanks for the
+// textures keyed by their address, and the shared present pass (present_shader.h: box averaging and border art) onto the window. Pacing follows it too: two
+// frames in flight, the presentation loop's deadline, and per-output statistics for the
 // G-Sync / FreeSync verdict (vrr_detect.h, vblank_clock.h); a present wait (VK_KHR_present_wait) is
-// there for measurement, off by default. AMD FSR upscales on Vulkan too (gx_fsr_vk.cpp); NVIDIA
-// DLSS, Reflex and XeSS stay Direct3D 12 features.
+// there for measurement, off by default.
 // SPDX-License-Identifier: GPL-2.0-or-later
-#ifdef __APPLE__
-// The Mac host uses its OpenGL/AppKit path; upstream's Vulkan backend targets Win32 and Linux.
-#include "gx_vulkan.h"
-namespace gx {
-bool vulkan_available() { return false; }
-Backend* create_vulkan_backend(const VulkanWindow&, int, int, const RenderOptions&) { return nullptr; }
-// The Mac never starts Vulkan, so the crashed-start fallback (upstream v0.9.96) never triggers.
-int vulkan_failed_starts() { return 0; }
-void vulkan_set_shader_cache(const std::string&) {}
-void vulkan_forget_failed_starts() {}
-}
-#else
+#include "host_diagnostics.h"
 #define VK_NO_PROTOTYPES
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -30,7 +17,7 @@ void vulkan_forget_failed_starts() {}
 #endif
 #define VK_USE_PLATFORM_WIN32_KHR
 #include <windows.h>
-#include <dxgi.h>
+#include <dxgi1_6.h>
 #include <dxcapi.h>
 #include <wrl/client.h>
 #else
@@ -42,47 +29,40 @@ void vulkan_forget_failed_starts() {}
 #endif
 #include <vulkan/vulkan.h>
 #include "gx_vulkan.h"
+#include "replay_record.h"
+#include "efb_scale.h"
 #include "gx_shader.h"
+#include "pipeline_policy.h"
 #include "gx_texture.h"
-#include "gx_retro.h"
-#include "crt_shader.h"
 #include "present_shader.h"
-#include "user_shader.h"
 #include "vulkan_recipes.h"
-#include "temporal_history.h"
-#ifdef _WIN32
-#include "gx_fsr.h"
-#endif
-// The jitter sequence the Direct3D 12 upscalers use, and publish_latency for the render latency
-// readout (Linux and macOS: port/linux/full/gpu_features_linux.cpp).
-#include "gx_streamline.h"
-#include "host.h"
+#include "vulkan_shader_cache.h"
+#include "host_exit.h"
+#include "host_log.h"
+#include "host_options.h"
+#include "host_timing.h"
+#include "test_env.h"
+#include <exception>
+#include <string>
+#include <string_view>
 #include "pipeline_cache_store.h"
 #include "progress_frame.h"
-#ifdef MELEE_NO_SLIPPI
-#include "netplay_state.h"
-#else
-#include "exi_slippi.h"
-#endif
-#include "yougame_parity.h"
+#include "slippi_host.h"
 #include "window.h"
 #include "sim_work.h"
 #include "fullscreen_state.h"
 #include "vrr_detect.h"
 #include "gpu_readings.h"
-#include "video_background.h"
-#include "video_background_learning.h"
+#include "border_art.h"
 #include "gx_backend.h"   // solver_pair_counter, for the "gpu:" line
 #ifdef _WIN32
 #include "vblank_clock.h"
+#include "vrr_output_win.h"
 #endif
 #ifdef GX_PC_SETTINGS
 #include "pc_settings.h"
-#include "arena_panel.h"
-#include "coming_soon_overlay.h"
-#include "lab_view.h"
 #include "pc_settings_shared.h"
-#include "texture_pack.h"
+#include "texture_replacements.h"
 #include "imgui.h"
 #include "backends/imgui_impl_vulkan.h"
 #endif
@@ -92,7 +72,6 @@ void vulkan_forget_failed_starts() {}
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <filesystem>
 #include <chrono>
 #include <fstream>
@@ -103,9 +82,10 @@ void vulkan_forget_failed_starts() {}
 #include <unordered_map>
 #include <unordered_set>
 #include <mutex>
-#include <condition_variable>
 #include <atomic>
 #include <thread>
+#include <condition_variable>
+#include <deque>
 #include <vector>
 
 namespace gx {
@@ -164,10 +144,7 @@ bool load_loader() {
     vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)(void*)GetProcAddress(library, "vkGetInstanceProcAddr");
 #else
 #ifdef __APPLE__
-    // The Vulkan loader the app bundles in Frameworks (it finds MoltenVK beside it), else MoltenVK on
-    // its own, which is a whole Vulkan implementation without a loader.
-    void* library = dlopen("libvulkan.1.dylib", RTLD_NOW | RTLD_LOCAL);
-    if (!library) library = dlopen("libMoltenVK.dylib", RTLD_NOW | RTLD_LOCAL);
+    void* library = dlopen(kMoltenVKLibrary, RTLD_NOW | RTLD_LOCAL);
 #else
     void* library = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!library) library = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
@@ -191,8 +168,13 @@ void load_device(VkDevice device) {
   MU_VK_DEVICE(MU_VK_LOAD_DEVICE)
 }
 
+struct DeviceLost : std::runtime_error { using std::runtime_error::runtime_error; };
+
 void check(VkResult r, const char* what) {
-  if (r == VK_ERROR_DEVICE_LOST) cache_store::freeze();   // nothing from a lost device replaces the saved caches
+  if (r == VK_ERROR_DEVICE_LOST) {
+    cache_store::freeze();   // never publish a cache from a process after a driver reset
+    throw DeviceLost(what);
+  }
   if (r != VK_SUCCESS) throw std::runtime_error(std::string("vulkan: ") + what + " failed (" + std::to_string((int)r) + ")");
 }
 
@@ -207,22 +189,33 @@ constexpr uint32_t kBindingVS = 0, kBindingPS = 1, kBindingTex = 2, kBindingSamp
 // (it passes its own folder, outside the read-only bundle) and the tests could not move.
 std::mutex g_cache_mutex;
 std::filesystem::path g_cache_root = "shadercache";
+// The evidence trace records the source frame even when a worker builds ahead of presentation.
+struct PipelineTraceFrame {
+  uint64_t sequence = 0;
+  unsigned major = 0, minor = 0;
+  int64_t match = -1;
+};
+thread_local PipelineTraceFrame pipeline_trace_frame;
+double pipeline_trace_start() {
+  static const bool enabled = host::test_env::getenv("MELEE_TEST_VK_PIPELINE_TRACE") != nullptr;
+  return enabled ? host::now_seconds() : 0.0;
+}
+void trace_pipeline(double start, const char* kind, uint64_t vs = 0, uint64_t ps = 0,
+                    uint32_t state = 0, unsigned feedback = 0) {
+  if (!start) return;
+  const double finish = host::now_seconds();
+  const auto& f = pipeline_trace_frame;
+  host::log("vkpipe,%s,%llu,%u,%u,%lld,%016llx,%016llx,%08x,%u,%.6f,%.3f", kind,
+            static_cast<unsigned long long>(f.sequence), f.major, f.minor, static_cast<long long>(f.match),
+            static_cast<unsigned long long>(vs), static_cast<unsigned long long>(ps), state, feedback,
+            start, (finish - start) * 1000.0);
+}
 std::filesystem::path shader_cache_dir() {
   std::lock_guard<std::mutex> lock(g_cache_mutex);   // the render thread and the pipeline worker both ask
   static std::filesystem::path made;
   const std::filesystem::path p = g_cache_root / "vulkan-v1";
   if (p != made) { std::error_code ec; std::filesystem::create_directories(p, ec); made = p; }
   return p;
-}
-
-std::vector<uint32_t> read_spirv(const std::filesystem::path& path) {
-  std::ifstream f(path, std::ios::binary);
-  if (!f) return {};
-  std::string bytes((std::istreambuf_iterator<char>(f)), {});
-  if (bytes.size() < 20 || bytes.size() % 4) return {};
-  std::vector<uint32_t> words(bytes.size() / 4);
-  std::memcpy(words.data(), bytes.data(), bytes.size());
-  return words[0] == 0x07230203u ? words : std::vector<uint32_t>{};
 }
 
 #ifdef _WIN32
@@ -243,16 +236,18 @@ Dxc* dxc() {
   }();
   return instance;
 }
-// present: the shared present pass (present_shader.h): b0 at 0, t0..t3 at 1..4, s0 at 5, and the
+// present: the shared present pass (present_shader.h): b0 at 0, t0 at 1, s0 at 2, and the
 // vertex shader's Direct3D clip space flipped for Vulkan.
 std::vector<uint32_t> compile_hlsl(const std::string& hlsl, bool vertex, std::string* error, const char* entry = "main", bool present = false) {
+  static std::mutex dxc_mutex;
+  std::lock_guard<std::mutex> lock(dxc_mutex);
   Dxc* d = dxc();
   if (!d) { *error = "no shader compiler"; return {}; }
   DxcBuffer source{hlsl.data(), hlsl.size(), DXC_CP_UTF8};
   const std::wstring wentry(entry, entry + std::strlen(entry));
   std::vector<const wchar_t*> args = {L"-spirv", L"-E", wentry.c_str(), L"-T", vertex ? L"vs_6_0" : L"ps_6_0", L"-fspv-target-env=vulkan1.3",
                                       L"-fvk-b-shift", L"0", L"0", L"-fvk-t-shift", present ? L"1" : L"2", L"0",
-                                      L"-fvk-s-shift", present ? L"5" : L"3", L"0", L"-O3", L"-Wno-ignored-attributes"};
+                                      L"-fvk-s-shift", present ? L"2" : L"3", L"0", L"-O3", L"-Wno-ignored-attributes"};
   if (present && vertex) args.push_back(L"-fvk-invert-y");
   Microsoft::WRL::ComPtr<IDxcResult> result;
   if (FAILED(d->compiler->Compile(&source, args.data(), (UINT32)args.size(), nullptr, IID_PPV_ARGS(&result)))) { *error = "compile call failed"; return {}; }
@@ -271,6 +266,17 @@ std::vector<uint32_t> compile_hlsl(const std::string& hlsl, bool vertex, std::st
   return words;
 }
 #else
+// glslangValidator writes raw SPIR-V to a process-specific temporary file.
+std::vector<uint32_t> read_compiled_spirv(const std::filesystem::path& path) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f) return {};
+  std::string bytes((std::istreambuf_iterator<char>(f)), {});
+  if (bytes.size() < spirv_cache::kMinSpirvBytes || bytes.size() % sizeof(uint32_t)) return {};
+  std::vector<uint32_t> words(bytes.size() / sizeof(uint32_t));
+  std::memcpy(words.data(), bytes.data(), bytes.size());
+  return words[0] == spirv_cache::kSpirvMagic ? words : std::vector<uint32_t>{};
+}
+
 std::vector<uint32_t> compile_hlsl(const std::string& hlsl, bool vertex, std::string* error, const char* entry = "main", bool present = false) {
 #if defined(__linux__)
   // DXC first (bin/libdxcompiler.so): the Windows compiler and arguments, so the same SPIR-V.
@@ -278,16 +284,22 @@ std::vector<uint32_t> compile_hlsl(const std::string& hlsl, bool vertex, std::st
     const std::wstring wentry(entry, entry + std::strlen(entry));
     std::vector<std::wstring> args = {L"-spirv", L"-E", wentry, L"-T", vertex ? L"vs_6_0" : L"ps_6_0", L"-fspv-target-env=vulkan1.3",
                                       L"-fvk-b-shift", L"0", L"0", L"-fvk-t-shift", present ? L"1" : L"2", L"0",
-                                      L"-fvk-s-shift", present ? L"5" : L"3", L"0", L"-O3", L"-Wno-ignored-attributes"};
+                                      L"-fvk-s-shift", present ? L"2" : L"3", L"0", L"-O3", L"-Wno-ignored-attributes"};
     if (present && vertex) args.push_back(L"-fvk-invert-y");
     std::string dxc_error;
-    std::vector<uint32_t> words = linux_dxc_spirv(hlsl, args, &dxc_error);
+    std::vector<uint32_t> words;
+    {
+      static std::mutex dxc_mutex;
+      std::lock_guard<std::mutex> lock(dxc_mutex);
+      words = linux_dxc_spirv(hlsl, args, &dxc_error);
+    }
     if (!words.empty()) return words;
     host::log("vulkan: DXC could not compile a shader (%s), trying glslangValidator", dxc_error.substr(0, 300).c_str());
   }
 #endif
   const auto dir = shader_cache_dir();
-  const std::string stem = (dir / ("tmp-" + std::to_string(getpid()))).string();
+  static std::atomic<unsigned> next_compile{0};
+  const std::string stem = (dir / ("tmp-" + std::to_string(getpid()) + "-" + std::to_string(next_compile++))).string();
   const std::string in = stem + ".hlsl", out = stem + ".spv", log = stem + ".log";
   { std::ofstream f(in, std::ios::binary); f << hlsl; }
   // The release ships glslangValidator in bin/ beside the program (as the OpenGL renderer uses it);
@@ -309,10 +321,10 @@ std::vector<uint32_t> compile_hlsl(const std::string& hlsl, bool vertex, std::st
   }();
   const std::string command = tool + " -D -V -e " + entry + " -S " + (vertex ? "vert" : "frag") +
       " --target-env vulkan1.3 --auto-map-locations --shift-UBO-binding 0 --shift-texture-binding " + (present ? "1" : "2") +
-      " --shift-sampler-binding " + (present ? "5" : "3") + (present && vertex ? " --invert-y" : "") + " -o '" +
+      " --shift-sampler-binding " + (present ? "2" : "3") + (present && vertex ? " --invert-y" : "") + " -o '" +
       out + "' '" + in + "' > '" + log + "' 2>&1";
   const int code = std::system(command.c_str());
-  std::vector<uint32_t> words = code == 0 ? read_spirv(out) : std::vector<uint32_t>{};
+  std::vector<uint32_t> words = code == 0 ? read_compiled_spirv(out) : std::vector<uint32_t>{};
   if (words.empty()) { std::ifstream f(log); *error = std::string((std::istreambuf_iterator<char>(f)), {}); if (error->empty()) *error = "glslangValidator is not installed"; }
   std::error_code ec; std::filesystem::remove(in, ec); std::filesystem::remove(out, ec); std::filesystem::remove(log, ec);
   return words;
@@ -325,26 +337,53 @@ uint64_t spirv_hash(const std::string& hlsl, bool vertex, const char* entry = "m
   return hash ^ (hash_bytes(entry, std::strlen(entry)) * 31 + (present ? 0x7071ull : 0));
 }
 std::filesystem::path spirv_path(uint64_t hash, bool vertex) {
-  char name[40]; std::snprintf(name, sizeof name, "%s-%016llx.spv", vertex ? "vs" : "ps", (unsigned long long)hash);
+  char name[40]; std::snprintf(name, sizeof name, "%s-%016llx.spvc", vertex ? "vs" : "ps", (unsigned long long)hash);
   return shader_cache_dir() / name;
 }
 std::vector<uint32_t> spirv_for(const std::string& hlsl, bool vertex, const char* entry = "main", bool present = false) {
   const auto path = spirv_path(spirv_hash(hlsl, vertex, entry, present), vertex);
-  std::vector<uint32_t> words = read_spirv(path);
-  if (!words.empty()) return words;
-  // One compile at a time: the render thread and the pipeline worker both come here, the shader
-  // compiler is one instance (Windows) or works through files named after the process (Linux), and
-  // two compiles of the same shader would write the same cache file.
-  static std::mutex compile_mutex;
-  std::lock_guard<std::mutex> lock(compile_mutex);
-  words = read_spirv(path);
+  // The offline recorder uses these sources to build both compiler variants from the same draws.
+  static const char* sources = host::test_env::getenv("MELEE_TEST_VK_SHADER_SOURCES");
+  if (sources) {
+    auto source = std::filesystem::u8path(sources) / path.filename();
+    source.replace_extension(".hlsl");
+    if (std::error_code ec; !std::filesystem::exists(source, ec))
+      std::ofstream(source, std::ios::binary) << hlsl;
+  }
+  std::vector<uint32_t> words = spirv_cache::read(path);
   if (!words.empty()) return words;
   std::string error;
   words = compile_hlsl(hlsl, vertex, &error, entry, present);
   if (words.empty()) throw std::runtime_error("vulkan: shader compile failed: " + error.substr(0, 600));
-  std::ofstream f(path, std::ios::binary);
-  f.write(reinterpret_cast<const char*>(words.data()), (std::streamsize)(words.size() * 4));
+  spirv_cache::write(path, words);
   return words;
+}
+
+const char* shader_compiler() {
+#if defined(_WIN32)
+  return "dxc";
+#elif defined(__linux__)
+  return linux_dxc_available() ? "dxc" : "glslang";
+#else
+  return "glslang";
+#endif
+}
+
+uint64_t seed_identity() {
+#ifndef GX_VK_SHADER_ABI
+#define GX_VK_SHADER_ABI "unversioned"
+#endif
+  constexpr std::string_view abi = GX_VK_SHADER_ABI;
+  return hash_bytes(abi.data(), abi.size());
+}
+
+uint64_t recipe_identity() {
+#ifndef MELEE_PORT_VERSION
+#define MELEE_PORT_VERSION "dev"
+#endif
+  constexpr std::string_view version = MELEE_PORT_VERSION;
+  const std::string_view compiler = shader_compiler();
+  return seed_identity() ^ hash_bytes(version.data(), version.size()) ^ hash_bytes(compiler.data(), compiler.size());
 }
 
 // The fixed passes: an EFB region into a copy texture, and the frame onto the window.
@@ -381,6 +420,64 @@ float4 main(V i) : SV_Target {
 #endif
 )";
 struct BlitConstants { float rect[4]; float box[4]; int32_t kind[4]; };
+
+#ifdef _WIN32
+const char* kSdrToScRgbShader = R"(
+[[vk::push_constant]] struct PC { float4 rect; float4 box; int4 kind; } pc;
+[[vk::binding(0)]] Texture2D src;
+float4 main(float4 pos : SV_Position) : SV_Target {
+  float3 s = src.Load(int3(int2(pos.xy), 0)).rgb;
+  float3 color = lerp(s / 12.92, pow((s + 0.055) / 1.055, 2.4), step(0.04045, s));
+  return float4(color * pc.box.x, 1);
+}
+)";
+
+std::optional<bool> desktop_hdr(IDXGIFactory1* factory, HMONITOR monitor, Microsoft::WRL::ComPtr<IDXGIOutput>& selected) {
+  using Microsoft::WRL::ComPtr;
+  ComPtr<IDXGIAdapter1> adapter;
+  for (UINT a = 0; factory->EnumAdapters1(a, adapter.ReleaseAndGetAddressOf()) == S_OK; ++a) {
+    ComPtr<IDXGIOutput> output;
+    for (UINT o = 0; adapter->EnumOutputs(o, output.ReleaseAndGetAddressOf()) == S_OK; ++o) {
+      DXGI_OUTPUT_DESC desc{};
+      if (FAILED(output->GetDesc(&desc)) || desc.Monitor != monitor) continue;
+      selected = output;
+      ComPtr<IDXGIOutput6> output6;
+      DXGI_OUTPUT_DESC1 color{};
+      if (SUCCEEDED(output.As(&output6)) && SUCCEEDED(output6->GetDesc1(&color)))
+        return color.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+      return std::nullopt;
+    }
+  }
+  return std::nullopt;
+}
+
+float desktop_sdr_white(HMONITOR monitor) {
+  MONITORINFOEXW info{};
+  info.cbSize = sizeof(info);
+  if (!GetMonitorInfoW(monitor, &info)) return 1.0f;
+  // DisplayConfig names the desktop source and takes the white-level query on the physical target.
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    UINT32 paths = 0, modes = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &paths, &modes) != ERROR_SUCCESS) break;
+    std::vector<DISPLAYCONFIG_PATH_INFO> path(paths);
+    std::vector<DISPLAYCONFIG_MODE_INFO> mode(modes);
+    const LONG result = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &paths, path.data(), &modes, mode.data(), nullptr);
+    if (result == ERROR_INSUFFICIENT_BUFFER) continue;   // topology changed during the query
+    if (result != ERROR_SUCCESS) break;
+    for (UINT32 i = 0; i < paths; ++i) {
+      const auto& source = path[i].sourceInfo;
+      const auto& target = path[i].targetInfo;
+      DISPLAYCONFIG_SOURCE_DEVICE_NAME name{{DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(name), source.adapterId, source.id}};
+      if (DisplayConfigGetDeviceInfo(&name.header) != ERROR_SUCCESS || lstrcmpiW(name.viewGdiDeviceName, info.szDevice) != 0) continue;
+      DISPLAYCONFIG_SDR_WHITE_LEVEL white{{DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, sizeof(white), target.adapterId, target.id}};
+      if (DisplayConfigGetDeviceInfo(&white.header) == ERROR_SUCCESS && white.SDRWhiteLevel != 0)
+        return white.SDRWhiteLevel / 1000.0f;   // Windows reports thousandths of the scRGB reference white (80 nits)
+    }
+    break;
+  }
+  return 1.0f;
+}
+#endif
 
 // ---- Memory -------------------------------------------------------------------------------------
 
@@ -466,6 +563,13 @@ struct PipelineKey {
 };
 struct PipelineKeyHash { size_t operator()(const PipelineKey& k) const { return size_t(k.vs ^ (k.ps * 31) ^ (uint64_t(k.state) << 7)); } };
 
+// MoltenVK lost its Metal device in repeated trials when it shared the prepared handles.
+#ifdef __APPLE__
+constexpr bool kReusePreparedPrograms = false;
+#else
+constexpr bool kReusePreparedPrograms = true;
+#endif
+
 // Set while a Vulkan renderer runs: the settings panel then needs no probe instance.
 bool g_vulkan_running = false;
 
@@ -475,16 +579,16 @@ bool g_vulkan_running = false;
 // than a frame behind. The swapchain keeps three images so acquiring one never waits on the display
 // (the present wait below holds the queue instead, after the frame is recorded and submitted).
 constexpr int kFrames = 2;
-// Pipeline state bit: the draw also writes motion vectors and the HUD mask (attachments 1 and 2),
-// for the upscaler. Bits 19 to 22 hold the sample count.
-constexpr uint32_t kStateUpscaleOutputs = 1u << 26;
 inline VkSampleCountFlagBits state_samples(uint32_t state) { return VkSampleCountFlagBits((state >> 19) & 0xF); }
 constexpr VkDeviceSize kRingBytes = 96ull << 20;   // vertices, indices, constants and uploads of one frame
 
 class VulkanBackend final : public Backend {
  public:
-  VulkanBackend(const VulkanWindow& window, int client_w, int client_h, const RenderOptions& options)
-      : window_(window), opts_(options), client_w_(std::max(client_w, 1)), client_h_(std::max(client_h, 1)) {
+  VulkanBackend(const VulkanWindow& window, int client_w, int client_h, RenderOptions& options, bool replacing)
+      : window_(window), opts_(options), replacing_(replacing), client_w_(std::max(client_w, 1)), client_h_(std::max(client_h, 1)) {}
+
+  void initialize(uint32_t presented = 0) {
+    presented_ = presented;
     create_instance();
     create_device();
     heap_.init(device_, physical_);
@@ -504,14 +608,18 @@ class VulkanBackend final : public Backend {
 #ifdef _WIN32
     track_vblank();
 #endif
+    if (const char* fault = host::test_env::getenv("MELEE_TEST_VULKAN_FAULT"); fault && *fault == '3')
+      throw std::runtime_error("vulkan: the renderer could not finish starting (MELEE_TEST_VULKAN_FAULT)");
+    // A recording draws its own picture of the requested size, whatever size the hidden window got.
+    if (opts_.replay_recording) { client_w_ = opts_.replay_recording->width; client_h_ = opts_.replay_recording->height; }
     scale_ = pick_scale();
     create_efb();
     start_cache_saver();   // before the prewarm: a first start that is cut short keeps what it built
     prewarm_pipelines();
-    blit_vs_ = module(spirv_for(std::string("#define VERTEX 1\n") + kBlitShader, true));
+    if (!blit_vs_) blit_vs_ = module(spirv_for(std::string("#define VERTEX 1\n") + kBlitShader, true));
     blit_ps_ = module(spirv_for(kBlitShader, false));
     copy_pipeline_ = blit_pipeline(VK_FORMAT_R8G8B8A8_UNORM);
-    present_pipeline_ = blit_pipeline(swap_format_);
+    present_pipeline_ = blit_pipeline(draw_format_);
     create_present_pass();
     VkSamplerCreateInfo s{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     s.magFilter = s.minFilter = VK_FILTER_LINEAR; s.addressModeU = s.addressModeV = s.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -520,15 +628,14 @@ class VulkanBackend final : public Backend {
     s.magFilter = s.minFilter = VK_FILTER_NEAREST;
     check(vkCreateSampler(device_, &s, nullptr, &nearest_), "sampler");
     create_white();
-    g_vulkan_running = true;
-    if (!opts_.prewarm_only) { std::error_code ec; std::filesystem::remove(shader_cache_dir() / "startup.pending", ec); }
 #ifdef GX_PC_SETTINGS
     if (opts_.pc_settings) create_settings_ui();
 #endif
     host::log("vulkan: %s, internal resolution EFB x%d (window %dx%d), %s", device_name_.c_str(), scale_, client_w_, client_h_,
               present_mode_ == VK_PRESENT_MODE_FIFO_KHR ? "vsync" : present_mode_ == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox" : "immediate");
     if (opts_.prewarm_only) { cache_dirty_ = true; cache_saver_.mark_dirty(); }
-    start_pipeline_worker();   // last: a constructor that throws after this would leave the thread joinable
+    g_vulkan_running = true;
+    if (!opts_.prewarm_only) vulkan_forget_failed_starts();
   }
 
   PrewarmStats prewarm_stats() const override {
@@ -536,7 +643,9 @@ class VulkanBackend final : public Backend {
   }
   bool supports_game_reset() const override { return true; }
   void reset_game_state() override {
-    vkDeviceWaitIdle(device_);
+    deferred_frames_.clear();
+    deferred_bytes_ = 0;
+    idle();
     for (auto& t : textures_) destroy(t.second);
     for (auto& c : copies_) destroy(c.second);
     textures_.clear(); copies_.clear(); pending_hd_.clear();
@@ -548,18 +657,21 @@ class VulkanBackend final : public Backend {
     }
   }
   ~VulkanBackend() override {
-    if (!device_) return;
-    stop_pipeline_worker();   // before anything it uses goes; what it finished joins the maps emptied below
 #ifdef _WIN32
-    fg_presenter_wait(); fg_presenter_stop();
+    if (present_timer_) CloseHandle(present_timer_);
 #endif
+    if (!device_) { destroy_instance(); return; }
+    stop_prewarm_ = true;
+    join_prewarm();
+    stop_pipeline_worker();
     vkDeviceWaitIdle(device_);
     // The last save, on the saver thread, while the pipeline cache and the device still exist.
     cache_saver_.stop();
-    log_pipeline_stats("session", cache_saver_.saved_bytes());
+    if (deferred_peak_) host::log("vulkan: deferred frame queue peaked at %zu (%zu forced)", deferred_peak_, forced_deferred_);
+    if (g_vulkan_running) log_pipeline_stats("session", cache_saver_.saved_bytes());
+    g_vulkan_running = false;
 #ifdef _WIN32
     vblank_.stop();
-    if (present_timer_) { CloseHandle(present_timer_); present_timer_ = nullptr; }
 #endif
     // Quitting: keep the caches and leave the device to Windows. NVIDIA's driver crashed inside
     // vkDestroyDevice as the game closed (RTX 3060, 0.9.96 reports), after everything was saved.
@@ -567,39 +679,32 @@ class VulkanBackend final : public Backend {
 #ifdef GX_PC_SETTINGS
     destroy_settings_ui();
 #endif
+    for (auto& p : programs_) if (p.handle) vkDestroyPipeline(device_, p.handle, nullptr);
     for (auto& p : pipelines_) vkDestroyPipeline(device_, p.second, nullptr);
     for (auto& m : modules_) vkDestroyShaderModule(device_, m.second, nullptr);
     for (auto& t : textures_) destroy(t.second);
     for (auto& c : copies_) destroy(c.second);
     for (auto& f : frames_) { for (auto& img : f.dead) destroy(img); f.dead.clear(); }
     destroy(efb_color_); destroy(efb_depth_); destroy(msaa_color_); destroy(msaa_depth_); destroy(white_);
-    destroy(mvec_img_); destroy(hud_img_); destroy(upscale_out_);
-#ifdef _WIN32
-    destroy(fg_out_); destroy(fg_real_);
-    for (VkFence fence : fg_fences_) if (fence) vkDestroyFence(device_, fence, nullptr);
-    for (VkSemaphore sem : fg_acquired_) if (sem) vkDestroySemaphore(device_, sem, nullptr);
-    if (fg_pool_) vkDestroyCommandPool(device_, fg_pool_, nullptr);
-    fsr::vk_shutdown();
-#endif
-    for (auto& v : video_images_) destroy(v);
+    for (auto& image : video_images_) destroy(image);
     if (efb_blit_) vkDestroyPipeline(device_, efb_blit_, nullptr);
     for (auto& s : samplers_) vkDestroySampler(device_, s.second, nullptr);
     vkDestroySampler(device_, linear_, nullptr); vkDestroySampler(device_, nearest_, nullptr);
     vkDestroyPipeline(device_, copy_pipeline_, nullptr); vkDestroyPipeline(device_, present_pipeline_, nullptr);
+    if (scrgb_pipeline_) vkDestroyPipeline(device_, scrgb_pipeline_, nullptr);
+    if (scrgb_ps_) vkDestroyShaderModule(device_, scrgb_ps_, nullptr);
     if (present_plain_) vkDestroyPipeline(device_, present_plain_, nullptr);
-    if (present_plain_rgba_) vkDestroyPipeline(device_, present_plain_rgba_, nullptr);
-    destroy(shader_source_);
-    user_shader::vk_release();   // the GPU is idle: the preset's resources go before the device
-    if (present_crt_) vkDestroyPipeline(device_, present_crt_, nullptr);
-    for (VkShaderModule m : {present_vs_, present_ps_, present_crt_ps_}) if (m) vkDestroyShaderModule(device_, m, nullptr);
+    for (VkShaderModule m : {present_vs_, present_ps_}) if (m) vkDestroyShaderModule(device_, m, nullptr);
     if (present_layout_) vkDestroyPipelineLayout(device_, present_layout_, nullptr);
     if (present_set_layout_) vkDestroyDescriptorSetLayout(device_, present_set_layout_, nullptr);
     vkDestroyShaderModule(device_, blit_vs_, nullptr); vkDestroyShaderModule(device_, blit_ps_, nullptr);
     release_exclusive();
     destroy_swapchain();
     if (capture_buffer_.buffer) { vkDestroyBuffer(device_, capture_buffer_.buffer, nullptr); vkFreeMemory(device_, capture_buffer_.memory, nullptr); }
+    destroy(record_target_);
     for (Geometry& g : geometry_) destroy_geometry(g);
     for (auto& f : frames_) {
+      for (auto& b : f.dead_buffers) { vkDestroyBuffer(device_, b.first, nullptr); vkFreeMemory(device_, b.second, nullptr); }
       vkDestroyFence(device_, f.fence, nullptr);
       vkDestroySemaphore(device_, f.acquired, nullptr);
       vkDestroyDescriptorPool(device_, f.pool, nullptr);
@@ -612,6 +717,11 @@ class VulkanBackend final : public Backend {
     if (pipeline_cache_) vkDestroyPipelineCache(device_, pipeline_cache_, nullptr);
     heap_.destroy();
     vkDestroyDevice(device_, nullptr);
+    destroy_instance();
+  }
+
+  void destroy_instance() {
+    if (!instance_) return;
     if (surface_) vkDestroySurfaceKHR(instance_, surface_, nullptr);
     if (messenger_ && vkDestroyDebugUtilsMessengerEXT) vkDestroyDebugUtilsMessengerEXT(instance_, messenger_, nullptr);
     vkDestroyInstance(instance_, nullptr);
@@ -622,7 +732,7 @@ class VulkanBackend final : public Backend {
   void resize(int w, int h) override { if (w > 0 && h > 0 && (w != client_w_ || h != client_h_)) { client_w_ = w; client_h_ = h; swapchain_dirty_ = true; } }
   void presentation_stats(uint32_t* frames, uint32_t* pipes, uint32_t* textures) const override {
     if (frames) *frames = presented_;
-    if (pipes) *pipes = (uint32_t)pipelines_.size();
+    if (pipes) *pipes = (uint32_t)(pipelines_.size() + prepared_count_.load());
     if (textures) *textures = (uint32_t)(textures_.size() + copies_.size());
   }
   // The pacing contract the Direct3D renderers keep with the presentation loop (threaded_backend.cpp):
@@ -634,7 +744,7 @@ class VulkanBackend final : public Backend {
     char line[320];
     const double f = (double)std::max<uint64_t>(1, stat_frames_);
     std::snprintf(line, sizeof line, "vulkan per presented frame: acquire %.3f, present wait %.3f, deadline %.3f, present %.3f ms | %zu pipelines, %zu shader modules, %s",
-                  1e3 * stat_acquire_ / f, 1e3 * stat_wait_ / f, 1e3 * stat_spin_ / f, 1e3 * stat_present_ / f, pipelines_.size(), modules_.size(),
+                  1e3 * stat_acquire_ / f, 1e3 * stat_wait_ / f, 1e3 * stat_spin_ / f, 1e3 * stat_present_ / f, (pipelines_.size() + prepared_count_.load()), modules_.size(),
                   present_mode_ == VK_PRESENT_MODE_FIFO_KHR ? "synced" : present_mode_ == VK_PRESENT_MODE_IMMEDIATE_KHR ? "immediate" : "mailbox");
     stat_acquire_ = stat_wait_ = stat_spin_ = stat_present_ = 0; stat_frames_ = 0;
     return line;
@@ -664,13 +774,12 @@ class VulkanBackend final : public Backend {
   }
   int variable_refresh() const override {
 #ifdef _WIN32
-    return vrr_.state();
+    return vrr_.state() >= 0 ? vrr_.state() : driver_vrr_;
 #else
     return timing_state_;
 #endif
   }
   bool display_counts_readable() const override { return vrr_readable_; }
-  int frame_generation_multiplier() const override { return fg_multiplier_.load(std::memory_order_relaxed); }
   void set_display_refresh(double hz, bool tear_free) override { vrr_nominal_hz_ = hz; tear_free_ = tear_free; }
   bool vblank_next(double after, double nominal_hz, double* when, double* period, std::string* why) override {
 #ifdef _WIN32
@@ -682,12 +791,72 @@ class VulkanBackend final : public Backend {
     return false;
 #endif
   }
+  void submit_and_recycle(Frame& frame) override {
+    // The threaded presenter calls submit_frame directly. Inline rendering can keep accepting
+    // frames from the first match retrace, including the entrance before rollback starts.
+    if (deferred_frames_.empty() &&
+        (!frame_in_match(frame) || host::options.fast || !opts_.capture_path.empty())) {
+      Backend::submit_and_recycle(frame);
+      return;
+    }
+    if (!workers_.front().joinable()) start_pipeline_workers();
+    cache_saver_.hold(frame_in_match(frame));
+    integrate_pipelines();
+    auto missing = request_pipelines(frame);
+    if (missing.empty() && deferred_frames_.empty()) {
+      Backend::submit_and_recycle(frame);
+      return;
+    }
+    const size_t bytes = deferred_size(frame);
+    while (!deferred_frames_.empty() &&
+           (deferred_frames_.size() >= 32 || deferred_bytes_ + bytes > (256u << 20))) {
+      render_deferred(true);
+      ++forced_deferred_;
+    }
+    deferred_frames_.push_back({std::move(frame), std::move(missing), bytes});
+    deferred_bytes_ += bytes;
+    deferred_peak_ = std::max(deferred_peak_, deferred_frames_.size());
+    const Frame& queued = deferred_frames_.back().frame;
+    frame = std::move(deferred_recycle_);
+    frame.clear();
+    // Reserve from the frame just queued. Reserving the usual full match buffers for every
+    // queued entrance frame can exhaust the byte limit before the worker finishes.
+    frame.reserve_gameplay_capacity(queued.vertices.size(), queued.draws.size(),
+                                    queued.segments.size(), queued.commands.size(), queued.copies.size());
+    const double deadline = host::now_seconds() + 0.006;
+    do {
+      const auto& oldest = deferred_frames_.front();
+      if (!std::all_of(oldest.pipelines.begin(), oldest.pipelines.end(), [&](const PipelineKey& key) {
+            return find_pipeline(key) || worker_failed_.count(key);
+          })) break;
+      // Execute EFB copies in order, even when catching up without an XFB present.
+      render_deferred(deferred_frames_.size() > 1 && host::now_seconds() - last_deferred_present_ < 1.0 / 60);
+    } while (!deferred_frames_.empty() && host::now_seconds() < deadline);
+  }
+
+  // Offline recording: the window pass is drawn into an image of the recording's size and read
+  // back; nothing is acquired from or presented to the swapchain.
+  bool record_frame(const Frame& frame, const DrawMatrices* overrides, std::vector<uint8_t>& rgb) override {
+    record_copy_ = true; record_done_ = false;
+    submit_frame(frame, overrides);
+    record_copy_ = false;
+    if (!record_done_) throw std::runtime_error("Vulkan replay frame had no output image");
+    check(vkWaitForFences(device_, 1, &frames_[slot_].fence, VK_TRUE, UINT64_MAX), "video readback");
+    const size_t w = record_target_.width, h = record_target_.height;
+    const int red = draw_format_ == VK_FORMAT_B8G8R8A8_UNORM ? 2 : 0;
+    rgb.resize(w * h * 3);
+    const uint8_t* source = capture_buffer_.mapped;
+    uint8_t* target = rgb.data();
+    for (size_t i = 0; i < w * h; ++i, source += 4, target += 3) {
+      target[0] = source[red]; target[1] = source[1]; target[2] = source[2 - red];
+    }
+    return true;
+  }
   void submit_frame(const Frame& frame) override { submit_frame(frame, nullptr); }
   void submit_frame(const Frame& frame, const DrawMatrices* overrides) override {
+    pipeline_trace_frame = {frame.sequence, frame.scene_major, frame.scene_minor, frame.source_match_frame};
     begin_frame(frame);
     cache_saver_.hold(frame_in_match(frame));   // timed cache saves wait for the next menu
-    exact_frame_ = !frame_in_match(frame) &&
-                   std::any_of(frame.copies.begin(), frame.copies.end(), [](const EfbCopy& c) { return !c.to_xfb; });
     const size_t original = frame.vertices.size();
     vertex_offsets_.assign(frame.draws.size(), kNoOverride);
     size_t extra = 0;
@@ -710,52 +879,14 @@ class VulkanBackend final : public Backend {
         if (vertex_offsets_[i] != kNoOverride)
           std::memcpy(f.ring.mapped + at + vertex_offsets_[i] * sizeof(Vertex), overrides[i].vertices, frame.draws[i].vertex_count * sizeof(Vertex));
     }
-    set_main_projection(frame_scene_draw(frame));
-    // Menu video backgrounds and the character select's True widescreen bands, decided as the
-    // Direct3D renderers do (this read major 1 minor 0, the main menu, so the CSS bands never stretched).
-    video_bg::set_enabled(opts_.video_backgrounds);
-    video_bg::begin_frame(frame.scene_major, frame.scene_minor);
-    set_css_scene(video_bg::learning::scene_slot(frame.scene_major, frame.scene_minor) == 0);
+    const auto css = border_art::css_layer(frame, opts_.video_backgrounds);
     bool presented = false;
-    // Menu video backgrounds (video_background.h): on the character select the decoded frame goes in
-    // between Melee's hardcoded animated backdrop (its leading untextured draws) and the textured
-    // UI; on the stage select it is composited right after the learned backdrop draw.
-    const EfbCopy* screen = nullptr;
-    for (const EfbCopy& c : frame.copies) if (c.to_xfb) screen = &c;
-    int fullscreen_slot = -1;
-    const std::shared_ptr<const video_bg::Frame> fullscreen = video_bg::fullscreen_frame(&fullscreen_slot);
-    const bool css_fullscreen = fullscreen && fullscreen_slot == 0 && screen;
-    unsigned leading_untextured = 0;
-    bool background_drawn = false;
     try {
       for (const auto& command : frame.commands) {
         if (command.kind == FrameCommand::Draw) {
           const DrawCall& dc = frame.draws.at(command.index);
-          if (css_fullscreen && !background_drawn) {
-            bool textured = false;
-            for (const TextureRef& texture : dc.textures) textured |= texture.used;
-            if (!textured) ++leading_untextured;
-            else if (video_bg::learning::should_insert_fullscreen_layer(fullscreen_slot, leading_untextured, textured)) {
-              draw_video_background(fullscreen, fullscreen_slot, *screen);
-              background_drawn = true;
-              if (!video_layer_logged_[0]) {
-                host::log("video backgrounds: CSS full-screen layer inserted after %u hardcoded background draws (Vulkan)", leading_untextured);
-                video_layer_logged_[0] = true;
-              }
-            }
-          }
-          // The native select's coins and hands start here: the Arena card goes under them.
-          if ((int64_t)(&command - frame.commands.data()) == frame.under_hand_command && screen) draw_under_hand(*screen);
-          draw_video_slot_ = -1;
+          if (&dc == css.before) draw_video_background(css.image, *css.screen);
           draw(frame, dc, overrides ? overrides + command.index : nullptr, vertex_offsets_[command.index]);
-          if (fullscreen && screen && fullscreen_slot == 1 && draw_video_slot_ == 1 && !background_drawn) {
-            draw_video_background(fullscreen, fullscreen_slot, *screen);
-            background_drawn = true;
-            if (!video_layer_logged_[1]) {
-              host::log("video backgrounds: SSS full-screen layer composited after learned backdrop draw (Vulkan)");
-              video_layer_logged_[1] = true;
-            }
-          }
         } else {
           const auto& c = frame.copies.at(command.index);
           if (c.to_xfb) { if (!skip_present_ && !presented) { present(c, frame.test_fill); presented = true; } }
@@ -763,12 +894,21 @@ class VulkanBackend final : public Backend {
           if (c.clear) clear(c);
         }
       }
-    } catch (const std::runtime_error& e) {
+    } catch (const RingOverflow& e) {
       // The per-frame buffer ran out (a small one on a driver that could not map the full size):
       // the rest of this frame is not drawn; what was recorded is still submitted.
       if (++ring_overflows_ <= 3) host::log("%s; the rest of this frame was skipped", e.what());
     }
-    end_frame(presented, frame.test_fill < 0);
+    const uint64_t previous_present = present_id_;
+    end_frame(presented, frame);
+    if (present_id_ != previous_present) {
+      static const char* path = host::test_env::getenv("MELEE_TEST_VK_PRESENT_TRACE");
+      if (path) {
+        static std::ofstream trace(path);
+        trace << frame.sequence << ',' << unsigned(frame.scene_major) << ',' << unsigned(frame.scene_minor)
+              << ',' << frame.source_match_frame << ',' << static_cast<uint64_t>(host::now_seconds() * 1000000.0) << std::endl;
+      }
+    }
     trim();
   }
 
@@ -785,10 +925,10 @@ class VulkanBackend final : public Backend {
   // this wait removes. Immediate and mailbox presents never wait for a blank, and the two frame
   // slots already hold the GPU to a frame behind; there NVIDIA's driver also never completed the
   // wait for a hidden window (three 100 ms timeouts, 2026-11-04 hidden runs, V-Sync off).
-  // Off unless MELEE_VULKAN_PRESENT_WAIT=1 (A/B measurement only): at a locked 60 Hz the wait took 8 to
-  // 15 ms of every frame and frames missed their slot (31 to 56 fps where the shipped renderer held
-  // 57 to 60, 2026-11-05), and its latency gain was never measured. Two frames in flight stay.
-  static bool present_wait_wanted() { static const bool on = [] { const char* v = std::getenv("MELEE_VULKAN_PRESENT_WAIT"); return v && *v == '1'; }(); return on; }
+  // The present wait stays off: at a locked 60 Hz it took 8 to 15 ms of every frame and frames missed
+  // their slot (31 to 56 fps where the shipped renderer held 57 to 60, 2026-11-05), and its latency
+  // gain was never measured. Two frames in flight stay.
+  static bool present_wait_wanted() { return false; }
   bool present_wait_active() const { return present_wait_on_ && present_wait_wanted() && present_mode_ == VK_PRESENT_MODE_FIFO_KHR; }
   void wait_previous_present() {
     if (!present_wait_active() || !last_present_id_) return;
@@ -797,6 +937,7 @@ class VulkanBackend final : public Backend {
     if (r == VK_SUCCESS) { present_wait_timeouts_ = 0; return; }
     if (r == VK_SUBOPTIMAL_KHR) { swapchain_dirty_ = true; present_wait_timeouts_ = 0; return; }
     if (r == VK_ERROR_OUT_OF_DATE_KHR || exclusive_lost(r)) { swapchain_dirty_ = true; return; }
+    if (r == VK_ERROR_DEVICE_LOST) check(r, "present wait");
     if (r == VK_TIMEOUT) {
       if (++present_wait_timeouts_ < 3) return;
       host::log("vulkan: the present wait timed out three frames in a row; presenting with the driver's own queue from now on");
@@ -830,11 +971,14 @@ class VulkanBackend final : public Backend {
   // The window over the whole monitor when fullscreen or exclusive fullscreen is wanted, as the
   // Direct3D renderers (apply_fullscreen_mode there); exclusive itself is the swapchain's (Windows).
   void apply_fullscreen_mode() {
-#ifdef _WIN32
-    fg_presenter_wait();
-#endif
+    if (host::window_keep_hidden()) return;
     const bool want_window = opts_.fullscreen || opts_.exclusive_fullscreen;
-    if (want_window != host::window_is_fullscreen()) host::window_set_fullscreen(want_window);
+    if (want_window != host::window_is_fullscreen()) {
+      host::window_set_fullscreen(want_window);
+#ifdef _WIN32
+      swapchain_dirty_ = true;   // the color path can change even when the client extent stays the same
+#endif
+    }
 #ifdef _WIN32
     if (opts_.exclusive_fullscreen && !fse_supported_ && !fse_logged_) {
       fse_logged_ = true;
@@ -849,6 +993,7 @@ class VulkanBackend final : public Backend {
     if (!vkAcquireFullScreenExclusiveModeEXT || !swapchain_ || fullscreen_state_.exclusive_active) return;
     VkResult r = VK_ERROR_INITIALIZATION_FAILED;
     fullscreen_state_.enter_exclusive([&] { r = vkAcquireFullScreenExclusiveModeEXT(device_, swapchain_); return r == VK_SUCCESS; });
+    if (r == VK_ERROR_DEVICE_LOST) check(r, "exclusive fullscreen");
     if (r == VK_SUCCESS) { host::log("vulkan: exclusive fullscreen"); return; }
     host::log("vulkan: exclusive fullscreen unavailable (%d); using borderless fullscreen", (int)r);
     fse_failed_ = true; want_exclusive_ = false; swapchain_dirty_ = true;   // made again without the chain
@@ -864,27 +1009,73 @@ class VulkanBackend final : public Backend {
     host::log("vulkan: exclusive fullscreen was taken away (another window came up); it is entered again");
     return true;
   }
-  void track_vblank() {
-    vblank_.track(MonitorFromWindow((HWND)window_.window, MONITOR_DEFAULTTONEAREST));
-    vblank_tracked_ = true;
-  }
-  // See Backend::variable_refresh and vrr_detect.h. Called every 32 presents; a window is a second.
-  // The refreshes come from the output's own vertical blanks (vblank_clock.h) since Vulkan has no
-  // DXGI frame statistics: a display that follows the frames blanks once per presented frame under
-  // its refresh, a fixed one at its full rate whatever the frame rate.
-  // No verdict on Windows: the output's vertical blank wait keeps ticking at the nominal rate under
-  // G-Sync too (his 200 Hz G-Sync screen, 2026-11-05: Direct3D 12's frame statistics said variable
-  // refresh, the blank count said "fixed, 201 a second"), so it cannot tell the two apart. Unknown
-  // is the honest answer, as before; the blank clock still serves fixed-refresh pacing (vblank_next).
-  void update_variable_refresh() {
-    vrr_readable_ = false;
+  bool update_desktop_hdr(HMONITOR monitor) {
+    const bool moved = monitor != desktop_monitor_;
+    const bool factory_current = desktop_factory_ && desktop_factory_->IsCurrent();
+    if (factory_current && !moved) return false;
+    desktop_monitor_ = monitor;
+    if (!factory_current)
+      CreateDXGIFactory1(IID_PPV_ARGS(desktop_factory_.ReleaseAndGetAddressOf()));
+    desktop_output_.Reset();
     vrr_.restart();
-    if (!vrr_unknown_logged_) {
-      vrr_unknown_logged_ = true;
-      host::log("display: Vulkan cannot tell variable refresh (G-Sync, FreeSync) from a fixed refresh on Windows; treated as unknown");
-    }
+    vrr_readable_ = false;
+    driver_vrr_ = -1;
+    next_vrr_check_ = 0;
+    const auto hdr = desktop_factory_ && monitor ? desktop_hdr(desktop_factory_.Get(), monitor, desktop_output_) : std::nullopt;
+    if (!moved && hdr == desktop_hdr_) return false;
+    desktop_hdr_ = hdr;
+    scrgb_rejected_ = false;
+    return true;
   }
-  bool vrr_unknown_logged_ = false;
+  void log_desktop_present(bool exclusive, bool scrgb) {
+    const std::string_view path = scrgb ? "scRGB (SDR content)" : opts_.vulkan_legacy_sdr ? "sRGB (forced)" :
+        exclusive ? "sRGB (exclusive)" : !host::window_is_fullscreen() ? "sRGB (windowed)" :
+        desktop_hdr_.value_or(false) ? "sRGB (scRGB unavailable)" : "sRGB";
+    if (path == logged_color_path_ && desktop_hdr_ == logged_desktop_hdr_) return;
+    logged_color_path_ = path;
+    logged_desktop_hdr_ = desktop_hdr_;
+    host::log("vulkan: desktop HDR %s, presentation %s", desktop_hdr_ ? (*desktop_hdr_ ? "on" : "off") : "unknown", path.data());
+  }
+  void track_vblank() {
+    const HMONITOR monitor = MonitorFromWindow((HWND)window_.window, MONITOR_DEFAULTTONEAREST);
+    vblank_.track(monitor);
+    vblank_tracked_ = true;
+    if (update_desktop_hdr(monitor)) swapchain_dirty_ = true;
+    if (frames_[0].sdr_picture.image && desktop_hdr_.value_or(false)) desktop_white_scale_ = desktop_sdr_white(monitor);
+  }
+  // WaitForVBlank can keep nominal time even under G-Sync. Use the same counters
+  // as Direct3D if DXGI supplies them. A composed window usually has no statistics.
+  Microsoft::WRL::ComPtr<IDXGIOutput> desktop_output_;
+  int driver_vrr_ = -1;
+  double next_vrr_check_ = 0;
+  void update_variable_refresh() {
+    const int previous = variable_refresh();
+    if (update_desktop_hdr(MonitorFromWindow((HWND)window_.window, MONITOR_DEFAULTTONEAREST))) swapchain_dirty_ = true;
+    DXGI_FRAME_STATISTICS st{};
+    vrr_readable_ = desktop_output_ && SUCCEEDED(desktop_output_->GetFrameStatistics(&st)) && st.SyncQPCTime.QuadPart > 0;
+    const double now = host::now_seconds();
+    const bool first = next_vrr_check_ == 0;
+    // Inline mode has no presentation loop to pass down the monitor rate.
+    const double nominal = vrr_nominal_hz_ > 0 ? vrr_nominal_hz_ : host::window_refresh_rate();
+    if (vrr_readable_) {
+      static const double hz = [] { LARGE_INTEGER f{}; QueryPerformanceFrequency(&f); return double(f.QuadPart); }();
+      vrr_.add({st.PresentCount, st.SyncRefreshCount, st.SyncQPCTime.QuadPart / hz}, nominal);
+      driver_vrr_ = -1;
+      next_vrr_check_ = now;
+    } else {
+      vrr_.restart();
+      if (now >= next_vrr_check_) {
+        driver_vrr_ = vrr::driver_vrr(desktop_output_.Get());
+        next_vrr_check_ = now + 5;
+      }
+    }
+    const int state = variable_refresh();
+    if (first || previous != state)
+      host::log("display: Vulkan variable refresh %s (%s, %.2f Hz)", state < 0 ? "unknown" : state ? "on" : "off",
+                vrr_readable_ ? "DXGI output statistics" : "display driver", nominal);
+    if (vrr_nominal_hz_ <= 0) tear_free_ = state == 1;
+    RenderOptions::live_variable_refresh().store(state, std::memory_order_relaxed);
+  }
   void timing_reset() {}
 #else
   void release_exclusive() {}
@@ -998,6 +1189,12 @@ class VulkanBackend final : public Backend {
     }
     VkInstanceCreateFlags flags = 0;
     if (offered.count(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME)) { extensions.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME); surface_caps2_on_ = true; }
+#ifdef _WIN32
+    if (!opts_.vulkan_legacy_sdr && offered.count(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME)) {
+      extensions.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
+      swapchain_colorspace_on_ = true;
+    }
+#endif
     if (offered.count(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME)) { extensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME); flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR; }
     // MELEE_VULKAN_VALIDATION=1 (tests and reports): Khronos' validation layer, its messages in the
     // log. Only when the layer is installed (the Vulkan SDK); a player never has it on by accident.
@@ -1044,6 +1241,9 @@ class VulkanBackend final : public Backend {
   }
 
   void create_device() {
+    if (const char* fault = host::test_env::getenv("MELEE_TEST_VULKAN_FAULT");
+        fault && (*fault == '2' || (replacing_ && *fault == '5')))
+      throw std::runtime_error("vulkan: no device could be created (MELEE_TEST_VULKAN_FAULT)");
     uint32_t count = 0; vkEnumeratePhysicalDevices(instance_, &count, nullptr);
     std::vector<VkPhysicalDevice> devices(count); vkEnumeratePhysicalDevices(instance_, &count, devices.data());
     int best = -1;
@@ -1063,21 +1263,11 @@ class VulkanBackend final : public Backend {
     if (!physical_) throw std::runtime_error("vulkan: no Vulkan 1.3 GPU that can draw to this window");
     VkPhysicalDeviceFeatures available{}; vkGetPhysicalDeviceFeatures(physical_, &available);
     VkPhysicalDeviceFeatures features{};
-    features.samplerAnisotropy = available.samplerAnisotropy; features.fillModeNonSolid = available.fillModeNonSolid;
-    anisotropy_supported_ = available.samplerAnisotropy; wire_supported_ = available.fillModeNonSolid;
+    features.samplerAnisotropy = available.samplerAnisotropy;
+    anisotropy_supported_ = available.samplerAnisotropy;
     // Reads past the end of a buffer return zeros instead of faulting: on AMD's Linux driver such a
     // read lost the device ("GPUVM fault", then "submit failed") as a Training stage loaded.
     features.robustBufferAccess = available.robustBufferAccess;
-    // What AMD FSR's compute shaders use (gx_fsr_vk.cpp), where the GPU has it: typed storage-image
-    // access without a declared format, 16-bit types, image gathers, subgroup size control. The game's
-    // own drawing uses none of it, so enabling it changes nothing for the picture.
-    features.shaderStorageImageReadWithoutFormat = available.shaderStorageImageReadWithoutFormat;
-    features.shaderStorageImageWriteWithoutFormat = available.shaderStorageImageWriteWithoutFormat;
-    features.shaderInt16 = available.shaderInt16;
-    features.shaderImageGatherExtended = available.shaderImageGatherExtended;
-    // Different blending per attachment: the upscaler's pipelines blend the picture and write motion
-    // vectors and the HUD mask unblended (as Direct3D 12's IndependentBlendEnable).
-    features.independentBlend = available.independentBlend;
     VkPhysicalDeviceVulkan12Features v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceVulkan13Features v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     if (vkGetPhysicalDeviceFeatures2) {
@@ -1087,9 +1277,6 @@ class VulkanBackend final : public Backend {
       VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
       f2.pNext = &have12;
       vkGetPhysicalDeviceFeatures2(physical_, &f2);
-      v12.shaderFloat16 = have12.shaderFloat16;
-      v13.subgroupSizeControl = have13.subgroupSizeControl;
-      v13.computeFullSubgroups = have13.computeFullSubgroups;
       // The shader compiler turns HLSL's discard into demote-to-helper for Vulkan 1.3 (DXC), which
       // needs this feature; drivers drew it without, but the shaders were invalid.
       v13.shaderDemoteToHelperInvocation = have13.shaderDemoteToHelperInvocation;
@@ -1122,11 +1309,6 @@ class VulkanBackend final : public Backend {
         present_id_on_ = present_wait_on_ = true;
       }
     }
-    // NVIDIA's Reflex frame report on Vulkan, for the render latency readout (markers carry present ids).
-    if (present_id_on_ && offered.count(VK_NV_LOW_LATENCY_2_EXTENSION_NAME)) {
-      extensions.push_back(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
-      low_latency_on_ = true;
-    }
 #ifdef _WIN32
     if (surface_caps2_on_ && offered.count(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME)) { extensions.push_back(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME); fse_supported_ = true; }
 #else
@@ -1135,24 +1317,8 @@ class VulkanBackend final : public Backend {
     if (offered.count(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) { extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME); memory_budget_on_ = true; }
     // Each draw's constants, textures and samplers written straight into the command buffer
     // (vkCmdPushDescriptorSetKHR) instead of a descriptor set allocated and written for every draw:
-    // less work per draw, and no limit on draws a frame. MELEE_VULKAN_PUSH_DESCRIPTORS=0 for A/B.
-    static const bool push_wanted = [] { const char* v = std::getenv("MELEE_VULKAN_PUSH_DESCRIPTORS"); return !(v && *v == '0'); }();
-    if (push_wanted && offered.count(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) { extensions.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME); push_descriptors_on_ = true; }
-    // AMD FSR's compute shaders use compute-shader derivatives (KHR, or NVIDIA's earlier name for it).
-    VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR derivatives{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR};
-    const char* derivatives_ext = offered.count(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME) ? VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME
-                                : offered.count(VK_NV_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME) ? VK_NV_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME : nullptr;
-    if (derivatives_ext && vkGetPhysicalDeviceFeatures2) {
-      VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-      f2.pNext = &derivatives;
-      vkGetPhysicalDeviceFeatures2(physical_, &f2);
-      derivatives.pNext = nullptr;
-      if (derivatives.computeDerivativeGroupLinear || derivatives.computeDerivativeGroupQuads) {
-        extensions.push_back(derivatives_ext);
-        derivatives.pNext = v13.pNext;   // in front of what the chain already holds (present id and wait)
-        v13.pNext = &derivatives;
-      }
-    }
+    // less work per draw, and no limit on draws a frame.
+    if (offered.count(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) { extensions.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME); push_descriptors_on_ = true; }
     if (offered.count("VK_KHR_portability_subset")) extensions.push_back("VK_KHR_portability_subset");
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo queue{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -1165,28 +1331,20 @@ class VulkanBackend final : public Backend {
     vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
     if (!vkWaitForPresentKHR) present_wait_on_ = false;
     if (!vkCmdPushDescriptorSetKHR) push_descriptors_on_ = false;
-    if (low_latency_on_) {
-      set_latency_sleep_mode_ = (PFN_vkSetLatencySleepModeNV)vkGetDeviceProcAddr(device_, "vkSetLatencySleepModeNV");
-      set_latency_marker_ = (PFN_vkSetLatencyMarkerNV)vkGetDeviceProcAddr(device_, "vkSetLatencyMarkerNV");
-      get_latency_timings_ = (PFN_vkGetLatencyTimingsNV)vkGetDeviceProcAddr(device_, "vkGetLatencyTimingsNV");
-      low_latency_on_ = set_latency_sleep_mode_ && set_latency_marker_ && get_latency_timings_;
-    }
-    host::log("vulkan: render latency readout %s", low_latency_on_ ? "available (VK_NV_low_latency2)"
-                                                                   : "not offered (needs an NVIDIA driver with VK_NV_low_latency2)");
     host::log("vulkan: draw bindings %s", push_descriptors_on_ ? "pushed with each draw" : "in a descriptor set per draw");
     host::log("vulkan: pacing: %s; exclusive fullscreen %s; display timing %s",
-              present_wait_on_ && present_wait_wanted() ? "synced presents hold one frame in line for the display (present wait, MELEE_VULKAN_PRESENT_WAIT=1)"
-              : present_wait_on_ ? "two frames in flight, the driver's own present queue (present wait available, off)" : "two frames in flight, the driver's own present queue",
+              present_wait_on_ ? "two frames in flight, the driver's own present queue (present wait available, off)" : "two frames in flight, the driver's own present queue",
               fse_supported_ ? "available" : "not offered", display_timing_on_ ? "available" : "not offered");
     // A start that died while building pipelines (a 0.9.86 Intel Mesa player segfaulted inside
     // vkCreateGraphicsPipelines, every start) left this marker behind: the cached pipelines, recipes
     // and SPIR-V are then cleared and built anew, so a bad cache costs one crash, not every start.
-    // The marker counts the unfinished starts: at two, main.cpp starts on the default renderer.
+    // Startup uses the marker to select the fallback renderer after repeated failures.
     if (!opts_.prewarm_only) {
       std::error_code ec;
       const auto marker = shader_cache_dir() / "startup.pending";
       const int failed = vulkan_failed_starts();
       if (failed > 0) {
+        seed_allowed_ = false;
         host::log("vulkan: the last start did not finish; clearing the Vulkan shader cache");
         for (const auto& entry : std::filesystem::directory_iterator(shader_cache_dir(), ec))
           if (entry.path().filename() != "prewarm.lock") std::filesystem::remove(entry.path(), ec);
@@ -1194,13 +1352,31 @@ class VulkanBackend final : public Backend {
       std::ofstream(marker, std::ios::binary) << (failed + 1);
     }
     VkPipelineCacheCreateInfo cache{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-    std::ifstream f(shader_cache_dir() / "pipelines.bin", std::ios::binary);
-    std::string data((std::istreambuf_iterator<char>(f)), {});
+    const auto data = read_driver_cache();
     cache.initialDataSize = data.size(); cache.pInitialData = data.empty() ? nullptr : data.data();
     if (vkCreatePipelineCache(device_, &cache, nullptr, &pipeline_cache_) != VK_SUCCESS) {
       cache.initialDataSize = 0; cache.pInitialData = nullptr;
       vkCreatePipelineCache(device_, &cache, nullptr, &pipeline_cache_);
     }
+  }
+
+  static constexpr size_t kMaxDriverCacheBytes = 128u << 20;
+  std::vector<uint8_t> read_driver_cache() {
+    std::ifstream file(shader_cache_dir() / "pipelines.bin", std::ios::binary | std::ios::ate);
+    if (!file) return {};
+    const auto size = file.tellg();
+    VkPipelineCacheHeaderVersionOne header{};
+    if (size < static_cast<std::streamoff>(sizeof header) || size > static_cast<std::streamoff>(kMaxDriverCacheBytes)) return {};
+    file.seekg(0);
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(physical_, &properties);
+    if (!file.read(reinterpret_cast<char*>(&header), sizeof header) || header.headerSize != sizeof header ||
+        header.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE || header.vendorID != properties.vendorID ||
+        header.deviceID != properties.deviceID || std::memcmp(header.pipelineCacheUUID, properties.pipelineCacheUUID, VK_UUID_SIZE)) return {};
+    std::vector<uint8_t> bytes(static_cast<size_t>(size));
+    file.seekg(0);
+    if (!file.read(reinterpret_cast<char*>(bytes.data()), size)) return {};
+    return bytes;
   }
 
   // ---- Saving the caches while the game runs (pipeline_cache_store.h) ----
@@ -1213,6 +1389,7 @@ class VulkanBackend final : public Backend {
   std::mutex recipes_mutex_;              // recipes_: the render thread appends, the saver thread copies
   size_t recipes_saved_ = 0;              // saver thread
   std::atomic<bool> recipes_ready_{false};   // after the prewarm: a list saved halfway would drop recipes
+  bool seed_allowed_ = true;
   using Recipe = vk_recipes::Recipe;      // the file format (vulkan_recipes.h, unit-tested)
 
   void start_cache_saver() {
@@ -1239,11 +1416,11 @@ class VulkanBackend final : public Backend {
     for (int attempt = 0; attempt < 4; ++attempt) {
       size_t size = 0;
       if (vkGetPipelineCacheData(device_, pipeline_cache_, &size, nullptr) != VK_SUCCESS) break;
-      if (!size) return cache_store::Produce::Nothing;
+      if (!size || size > kMaxDriverCacheBytes) return cache_store::Produce::Nothing;
       size += size / 8;   // room for what the worker adds before the copy
       out.resize(size);
       const VkResult copied = vkGetPipelineCacheData(device_, pipeline_cache_, &size, out.data());
-      if (copied == VK_SUCCESS) { out.resize(size); return cache_store::Produce::Write; }
+      if (copied == VK_SUCCESS && size <= kMaxDriverCacheBytes) { out.resize(size); return cache_store::Produce::Write; }
       if (copied != VK_INCOMPLETE) break;
     }
     return cache_store::Produce::Failed;
@@ -1253,10 +1430,11 @@ class VulkanBackend final : public Backend {
     std::lock_guard<std::mutex> lock(recipes_mutex_);
     if (recipes_.empty() || recipes_.size() == recipes_saved_) return cache_store::Produce::Nothing;
     recipes_saved_ = recipes_.size();
-    const uint32_t head[2] = {vk_recipes::kMagic, (uint32_t)std::min(recipes_.size(), kMaxRecipes)};
-    out.resize(sizeof head + head[1] * sizeof(Recipe));
-    std::memcpy(out.data(), head, sizeof head);
-    std::memcpy(out.data() + sizeof head, recipes_.data(), head[1] * sizeof(Recipe));
+    const size_t bytes = recipes_.size() * sizeof(Recipe);
+    const auto head = vk_recipes::header(vk_recipes::kMagic, (uint32_t)recipes_.size(), recipe_identity(), recipes_.data(), bytes);
+    out.resize(sizeof head + bytes);
+    std::memcpy(out.data(), &head, sizeof head);
+    std::memcpy(out.data() + sizeof head, recipes_.data(), bytes);
     return cache_store::Produce::Write;
   }
   void remember_recipe(const Recipe& r) {   // render thread
@@ -1282,11 +1460,12 @@ class VulkanBackend final : public Backend {
     if (!swapchain_ || swapchain_dirty_ || swap_images_.empty()) return;
     slot_ = (slot_ + 1) % kFrames;
     Frame_& f = frames_[slot_];
-    vkWaitForFences(device_, 1, &f.fence, VK_TRUE, UINT64_MAX);
+    check(vkWaitForFences(device_, 1, &f.fence, VK_TRUE, UINT64_MAX), "frame fence");
     uint32_t image = 0;
     // Never waits for an image: a hidden or covered window may not give one back for a long time,
     // and the prewarm must not slow down for a frame nobody sees.
     const VkResult acquired = vkAcquireNextImageKHR(device_, swapchain_, 0, f.acquired, VK_NULL_HANDLE, &image);
+    if (acquired == VK_ERROR_DEVICE_LOST) check(acquired, "progress acquire");
     if (acquired == VK_ERROR_OUT_OF_DATE_KHR) { swapchain_dirty_ = true; return; }
     if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR) return;   // not ready (hidden, minimized): skip this one
     vkResetCommandPool(device_, f.commands, 0);
@@ -1295,9 +1474,13 @@ class VulkanBackend final : public Backend {
     check(vkBeginCommandBuffer(f.cmd, &begin), "begin progress");
     const VkImage target = swap_images_[image];
     raw_barrier(f.cmd, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    auto rgba = [](uint32_t c) {
+    auto rgba = [scale = f.sdr_picture.image ? desktop_white_scale_ : 0.0f](uint32_t c) {
       VkClearValue v{};
       v.color = {{((c >> 24) & 255) / 255.0f, ((c >> 16) & 255) / 255.0f, ((c >> 8) & 255) / 255.0f, (c & 255) / 255.0f}};
+      if (scale > 0.0f) for (int i = 0; i < 3; ++i) {
+        const float s = v.color.float32[i];
+        v.color.float32[i] = scale * (s <= 0.04045f ? s / 12.92f : std::pow((s + 0.055f) / 1.055f, 2.4f));
+      }
       return v;
     };
     VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -1325,12 +1508,13 @@ class VulkanBackend final : public Backend {
     submit.waitSemaphoreCount = 1; submit.pWaitSemaphores = &f.acquired; submit.pWaitDstStageMask = &wait_stage;
     submit.commandBufferCount = 1; submit.pCommandBuffers = &f.cmd;
     submit.signalSemaphoreCount = 1; submit.pSignalSemaphores = &swap_done_[image];
-    vkResetFences(device_, 1, &f.fence);
+    check(vkResetFences(device_, 1, &f.fence), "frame fence");
     check(vkQueueSubmit(queue_, 1, &submit, f.fence), "submit progress");
     VkPresentInfoKHR p{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     p.waitSemaphoreCount = 1; p.pWaitSemaphores = &swap_done_[image];
     p.swapchainCount = 1; p.pSwapchains = &swapchain_; p.pImageIndices = &image;
     const VkResult presented = vkQueuePresentKHR(queue_, &p);
+    if (presented == VK_ERROR_DEVICE_LOST) check(presented, "progress present");
     if (presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR) swapchain_dirty_ = true;
   }
 
@@ -1395,15 +1579,20 @@ class VulkanBackend final : public Backend {
   // successful vkMapMemory and hand back MAP_FAILED for a large allocation, so the pointer is checked,
   // other host-visible memory types are tried, and the per-frame ring may shrink (to 24 MB) before
   // giving up, which makes the game fall back to another renderer instead of writing through it.
-  Buffer mapped_buffer(VkDeviceSize size, VkBufferUsageFlags usage, bool may_shrink) {
+  // prefer: tried first on top of host-visible and coherent. A buffer the CPU reads back asks for
+  // cached memory: the first mappable type can be video memory, slow to read (a 960x720 recording
+  // took 250 ms an image from it on an RTX 5060 Ti).
+  Buffer mapped_buffer(VkDeviceSize size, VkBufferUsageFlags usage, bool may_shrink, VkMemoryPropertyFlags prefer = 0) {
     VkPhysicalDeviceMemoryProperties props; vkGetPhysicalDeviceMemoryProperties(physical_, &props);
-    const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const VkMemoryPropertyFlags visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     for (VkDeviceSize bytes = size; bytes >= (may_shrink ? (24ull << 20) : size); bytes /= 2) {
       Buffer b; b.size = bytes;
       VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; bi.size = bytes; bi.usage = usage;
       check(vkCreateBuffer(device_, &bi, nullptr, &b.buffer), "buffer");
       VkMemoryRequirements req; vkGetBufferMemoryRequirements(device_, b.buffer, &req);
+      for (int pass = prefer ? 0 : 1; pass < 2; ++pass)
       for (uint32_t t = 0; t < props.memoryTypeCount; ++t) {
+        const VkMemoryPropertyFlags want = pass ? visible : visible | prefer;
         if (!(req.memoryTypeBits & (1u << t)) || (props.memoryTypes[t].propertyFlags & want) != want) continue;
         VkMemoryAllocateInfo mi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, req.size, t};
         if (vkAllocateMemory(device_, &mi, nullptr, &b.memory) != VK_SUCCESS) continue;
@@ -1433,10 +1622,13 @@ class VulkanBackend final : public Backend {
     uint32_t n = 0; vkGetPhysicalDeviceSurfaceFormatsKHR(physical_, surface_, &n, nullptr);
     std::vector<VkSurfaceFormatKHR> formats(n); vkGetPhysicalDeviceSurfaceFormatsKHR(physical_, surface_, &n, formats.data());
     VkSurfaceFormatKHR format = formats.empty() ? VkSurfaceFormatKHR{VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR} : formats[0];
-    for (const auto& f : formats)
-      if ((f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM) && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { format = f; break; }
-    if (swap_format_ != VK_FORMAT_UNDEFINED && format.format != swap_format_) format.format = swap_format_;   // the present pipeline was built for it
-    swap_format_ = format.format;
+    const auto is_sdr8 = [](const auto& f) {
+      return (f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM) && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    };
+    auto sdr8 = std::find_if(formats.begin(), formats.end(), [&](const auto& f) { return f.format == draw_format_ && is_sdr8(f); });
+    if (sdr8 == formats.end()) sdr8 = std::find_if(formats.begin(), formats.end(), is_sdr8);
+    if (sdr8 != formats.end()) format = *sdr8;
+    else for (const auto& f : formats) if (f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { format = f; break; }
     // Exclusive fullscreen (Windows, VK_EXT_full_screen_exclusive): the swapchain is made with the
     // application-controlled chain and the mode acquired after it; a refusal falls back to borderless
     // fullscreen for the session, as the Direct3D renderers do.
@@ -1448,6 +1640,7 @@ class VulkanBackend final : public Backend {
     fse.fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_APPLICATION_CONTROLLED_EXT;
     fse_win32.hmonitor = MonitorFromWindow((HWND)window_.window, MONITOR_DEFAULTTONEAREST);
     fse.pNext = &fse_win32;
+    update_desktop_hdr(fse_win32.hmonitor);
     if (exclusive && vkGetPhysicalDeviceSurfacePresentModes2EXT) {
       VkPhysicalDeviceSurfaceInfo2KHR si{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR, &fse, surface_};
       if (vkGetPhysicalDeviceSurfacePresentModes2EXT(physical_, &si, &n, nullptr) == VK_SUCCESS && n) {
@@ -1465,6 +1658,8 @@ class VulkanBackend final : public Backend {
     // refresh and a frame that comes a little early waits instead of tearing. Otherwise IMMEDIATE,
     // which is what DXGI_PRESENT_ALLOW_TEARING gives the Direct3D renderers; MAILBOX only where
     // IMMEDIATE is not offered. A change of either asks for the swapchain again (present()).
+    if (present_synced_ != synced_wanted() && swapchain_)
+      host::log("vulkan: switching presentation to %s", synced_wanted() ? "FIFO (tear-free)" : "unsynced");
     present_synced_ = synced_wanted();
     present_mode_ = VK_PRESENT_MODE_FIFO_KHR;
     if (!present_synced_) present_mode_ = has(VK_PRESENT_MODE_IMMEDIATE_KHR) ? VK_PRESENT_MODE_IMMEDIATE_KHR : has(VK_PRESENT_MODE_MAILBOX_KHR) ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR;
@@ -1481,32 +1676,58 @@ class VulkanBackend final : public Backend {
     info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR; info.presentMode = present_mode_; info.clipped = VK_TRUE;
     info.oldSwapchain = swapchain_;
     VkSwapchainKHR created = VK_NULL_HANDLE;
-    VkSwapchainLatencyCreateInfoNV latency{VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV};
-    if (low_latency_on_) { latency.latencyModeEnable = VK_TRUE; latency.pNext = info.pNext; info.pNext = &latency; }
-    VkResult made = vkCreateSwapchainKHR(device_, &info, nullptr, &created);
-    if (made != VK_SUCCESS && low_latency_on_) {
-      // A driver that will not take it with this present mode: the swapchain as before, no readout.
-      info.pNext = latency.pNext; low_latency_on_ = false;
-      host::log("vulkan: render latency readout off (the swapchain refused it: %d)", (int)made);
-      made = vkCreateSwapchainKHR(device_, &info, nullptr, &created);
+    bool scrgb = false;
+#ifdef _WIN32
+    scrgb = swapchain_colorspace_on_ && !scrgb_rejected_ && desktop_hdr_.value_or(false) &&
+        host::window_is_fullscreen() && !exclusive && sdr8 != formats.end() && std::any_of(formats.begin(), formats.end(), [](const auto& f) {
+          return f.format == VK_FORMAT_R16G16B16A16_SFLOAT && f.colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
+        });
+    if (scrgb && !scrgb_pipeline_) {
+      try {
+        if (!blit_vs_) blit_vs_ = module(spirv_for(std::string("#define VERTEX 1\n") + kBlitShader, true));
+        if (!scrgb_ps_) scrgb_ps_ = module(spirv_for(kSdrToScRgbShader, false));
+        scrgb_pipeline_ = blit_pipeline(VK_FORMAT_R16G16B16A16_SFLOAT, scrgb_ps_);
+      } catch (const std::exception&) {
+        scrgb_rejected_ = true;
+        scrgb = false;
+      }
     }
-    check(made, "swapchain");
-    if (low_latency_on_) {
-      // Reports only: the low-latency sleep stays off, so pacing is exactly as without it.
-      VkLatencySleepModeInfoNV mode{VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV};
-      mode.lowLatencyMode = VK_FALSE; mode.lowLatencyBoost = VK_FALSE; mode.minimumIntervalUs = 0;
-      set_latency_sleep_mode_(device_, created, &mode);
+    if (scrgb) {
+      // The game draws its usual SDR picture, then tags the SDR values in the desktop's own color space.
+      VkSwapchainCreateInfoKHR color = info;
+      color.imageFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+      color.imageColorSpace = VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
+      color.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+      const VkResult result = vkCreateSwapchainKHR(device_, &color, nullptr, &created);
+      if (result != VK_SUCCESS) {
+        // Even a failed create retires oldSwapchain, so destroy it before retrying with the SDR pair.
+        release_exclusive();
+        destroy_swapchain();
+        info.oldSwapchain = VK_NULL_HANDLE;
+        if (result == VK_ERROR_DEVICE_LOST || result == VK_ERROR_SURFACE_LOST_KHR) check(result, "scRGB swapchain");
+        scrgb_rejected_ = true;
+        scrgb = false;
+      } else {
+        desktop_white_scale_ = desktop_sdr_white(fse_win32.hmonitor);
+      }
     }
+#endif
+    if (!scrgb) check(vkCreateSwapchainKHR(device_, &info, nullptr, &created), "swapchain");
     release_exclusive();   // the old swapchain's, before it goes
     destroy_swapchain();
     swapchain_ = created; swap_extent_ = extent;
+    update_draw_format(format.format);
+    if (scrgb) for (auto& f : frames_) {
+      f.sdr_picture = make_image(extent.width, extent.height, 1, draw_format_,
+          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    }
     present_id_ = last_present_id_ = 0; present_wait_timeouts_ = 0;   // present ids count per swapchain
     timing_reset();
     vkGetSwapchainImagesKHR(device_, swapchain_, &n, nullptr);
     swap_images_.resize(n); vkGetSwapchainImagesKHR(device_, swapchain_, &n, swap_images_.data());
     for (VkImage image : swap_images_) {
       VkImageViewCreateInfo v{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-      v.image = image; v.viewType = VK_IMAGE_VIEW_TYPE_2D; v.format = swap_format_;
+      v.image = image; v.viewType = VK_IMAGE_VIEW_TYPE_2D; v.format = scrgb ? VK_FORMAT_R16G16B16A16_SFLOAT : draw_format_;
       v.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
       VkImageView view; check(vkCreateImageView(device_, &v, nullptr, &view), "swapchain view");
       swap_views_.push_back(view);
@@ -1519,10 +1740,12 @@ class VulkanBackend final : public Backend {
     if (settings_ready_) ImGui_ImplVulkan_SetMinImageCount(info.minImageCount);
 #endif
 #ifdef _WIN32
+    log_desktop_present(exclusive, scrgb);
     if (exclusive) acquire_exclusive();   // last: a refusal marks the swapchain dirty, to be made again plain
 #endif
   }
   void destroy_swapchain() {
+    for (auto& f : frames_) destroy(f.sdr_picture);
     for (VkImageView v : swap_views_) vkDestroyImageView(device_, v, nullptr);
     for (VkSemaphore s : swap_done_) vkDestroySemaphore(device_, s, nullptr);
     swap_views_.clear(); swap_done_.clear(); swap_images_.clear();
@@ -1531,15 +1754,11 @@ class VulkanBackend final : public Backend {
   }
 
   int pick_scale() const {
-    if (forced_scale_ > 0) return forced_scale_;   // the upscaler's render size (configure_upscaler)
     const int ssaa = std::clamp(opts_.ssaa, 1, 4);
     const int max_scale = 16;
     if (opts_.efb_scale > 0) return std::clamp(opts_.efb_scale * ssaa, 1, max_scale);
     const float aspect = 73.0f / 60.0f;
-    float vw = (float)client_w_, vh = vw / aspect;
-    if (vh > client_h_) { vh = (float)client_h_; vw = vh * aspect; }
-    const int s = std::max((int)std::ceil(vw / (480.0f * aspect)), (int)std::ceil(vh / 480.0f));
-    return std::clamp(s * ssaa, 1, max_scale);
+    return auto_efb_scale((float)client_w_, (float)client_h_, aspect, ssaa, max_scale);
   }
 
   VkSampleCountFlagBits supported_samples(int wanted) const {
@@ -1574,12 +1793,8 @@ class VulkanBackend final : public Backend {
     img = Image{};
   }
   // An image the GPU may still read this frame or the frames in flight goes when this slot comes round again.
-  // The GPU idle, with the frame generation presenter's present out first (it uses the queue).
   void idle() {
-#ifdef _WIN32
-    fg_presenter_wait();
-#endif
-    vkDeviceWaitIdle(device_);
+    check(vkDeviceWaitIdle(device_), "wait idle");
   }
   void retire(Image& img) { if (img.image) frames_[slot_].dead.push_back(img); img = Image{}; }
 
@@ -1608,12 +1823,8 @@ class VulkanBackend final : public Backend {
                             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
     // MSAA: the draws go to multisampled copies, resolved into the images above (colour averaged,
     // depth from sample 0) whenever an EFB pass ends, which is before every copy and present.
-    samples_ = upscaling_ ? VK_SAMPLE_COUNT_1_BIT : supported_samples(opts_.msaa);   // the upscaler reads single-sample targets
-    if (upscaling_) {
-      mvec_img_ = make_image(width_, height_, 1, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
-      hud_img_ = make_image(width_, height_, 1, VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
-      aux_clear_pending_ = true;
-    }
+    if (efb_blit_) { vkDestroyPipeline(device_, efb_blit_, nullptr); efb_blit_ = VK_NULL_HANDLE; }
+    samples_ = supported_samples(opts_.msaa);
     if (samples_ != VK_SAMPLE_COUNT_1_BIT) {
       msaa_color_ = make_image(width_, height_, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT, samples_);
       msaa_depth_ = make_image(width_, height_, 1, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, samples_);
@@ -1636,6 +1847,7 @@ class VulkanBackend final : public Backend {
     VkSemaphore acquired = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     Buffer ring;
+    Image sdr_picture;   // only allocated when the swapchain needs an scRGB conversion pass
     std::vector<Image> dead;
     std::vector<std::pair<VkBuffer, VkDeviceMemory>> dead_buffers;
     bool uploads = false;
@@ -1644,83 +1856,37 @@ class VulkanBackend final : public Backend {
   };
   static constexpr uint32_t kTimers = 4;
 
+  struct RingOverflow : std::runtime_error { using std::runtime_error::runtime_error; };
+
   VkDeviceSize ring_alloc(VkDeviceSize bytes, VkDeviceSize align) {
     Buffer& r = frames_[slot_].ring;
     const VkDeviceSize at = (r.used + align - 1) / align * align;
-    if (at + bytes > r.size) throw std::runtime_error("vulkan: a frame needed more than the per-frame buffer");
+    if (at + bytes > r.size) throw RingOverflow("vulkan: a frame needed more than the per-frame buffer");
     r.used = at + bytes;
     return at;
   }
 
-  // One stage of this frame for the driver's frame report (VK_NV_low_latency2), under the present id
-  // the frame will be shown with. No-op without the extension.
-  void latency_marker(VkLatencyMarkerNV marker) {
-    if (!low_latency_on_ || swapchain_ == VK_NULL_HANDLE || latency_frame_id_ == 0) return;
-    VkSetLatencyMarkerInfoNV info{VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV};
-    info.presentID = latency_frame_id_; info.marker = marker;
-    set_latency_marker_(device_, swapchain_, &info);
-  }
-  // The driver's recent frame reports, averaged as Direct3D 12's Reflex reading is
-  // (gx_streamline.cpp update_reflex_stats): simulation start to GPU finished, and each stage's share.
-  void update_latency_stats() {
-    if (!low_latency_on_ || swapchain_ == VK_NULL_HANDLE) return;
-    VkLatencyTimingsFrameReportNV reports[64];
-    for (auto& r : reports) { r = {}; r.sType = VK_STRUCTURE_TYPE_LATENCY_TIMINGS_FRAME_REPORT_NV; }
-    VkGetLatencyMarkerInfoNV info{VK_STRUCTURE_TYPE_GET_LATENCY_MARKER_INFO_NV};
-    info.timingCount = 64; info.pTimings = reports;
-    get_latency_timings_(device_, swapchain_, &info);
-    double total = 0, sim = 0, submit = 0, drv = 0, queue = 0, gpu = 0;
-    int n = 0, ns = 0, nu = 0, nd = 0, nq = 0, ng = 0;
-    auto span = [](uint64_t a, uint64_t b) { return b > a ? (double)(b - a) : -1.0; };
-    for (uint32_t i = 0; i < info.timingCount && i < 64; ++i) {
-      const auto& r = reports[i];
-      if (r.simStartTimeUs && r.gpuRenderEndTimeUs > r.simStartTimeUs) { total += (double)(r.gpuRenderEndTimeUs - r.simStartTimeUs); ++n; }
-      double v;
-      if ((v = span(r.simStartTimeUs, r.simEndTimeUs)) >= 0) { sim += v; ++ns; }
-      if ((v = span(r.renderSubmitStartTimeUs, r.renderSubmitEndTimeUs)) >= 0) { submit += v; ++nu; }
-      if ((v = span(r.driverStartTimeUs, r.driverEndTimeUs)) >= 0) { drv += v; ++nd; }
-      if ((v = span(r.osRenderQueueStartTimeUs, r.osRenderQueueEndTimeUs)) >= 0) { queue += v; ++nq; }
-      if ((v = span(r.gpuRenderStartTimeUs, r.gpuRenderEndTimeUs)) >= 0) { gpu += v; ++ng; }
-    }
-    // Said every 600 frames (the call comes on frames 2, 32, 62, ...), as Direct3D 12 says Reflex's.
-    const bool say = frame_counter_ % 600 == 2;
-    if (!n) {
-      if (say) host::log("vulkan: render latency: no frame reports yet (%u returned)", info.timingCount);
-      return;
-    }
-    streamline::ReflexBreakdown b;
-    b.sim = ns ? (float)(sim / ns / 1000.0) : 0; b.render_submit = nu ? (float)(submit / nu / 1000.0) : 0;
-    b.driver = nd ? (float)(drv / nd / 1000.0) : 0; b.os_queue = nq ? (float)(queue / nq / 1000.0) : 0;
-    b.gpu_render = ng ? (float)(gpu / ng / 1000.0) : 0;
-    streamline::publish_latency((float)(total / n / 1000.0), b);
-    if (say) host::log("vulkan: render latency %.2f ms (%d frame reports; sim %.2f, submit %.2f, driver %.2f, queue %.2f, gpu %.2f)",
-                       total / n / 1000.0, n, b.sim, b.render_submit, b.driver, b.os_queue, b.gpu_render);
-  }
-
   void begin_frame(const Frame& frame) {
+    if (worker_lost_) throw DeviceLost("pipeline worker");
+    finish_prewarm();
+    frame_widescreen_aspect_ = frame.widescreen_aspect;
     slot_ = (slot_ + 1) % kFrames;
     Frame_& f = frames_[slot_];
     present_wait_ = 0; acquire_wait_ = 0;   // a frame that presents nothing waited for nothing
     // The frames still running on the GPU when this one starts: the queue depth the player feels.
     unsigned queued = 0;
     for (const auto& other : frames_) if (vkGetFenceStatus && vkGetFenceStatus(device_, other.fence) == VK_NOT_READY) ++queued;
-    vkWaitForFences(device_, 1, &f.fence, VK_TRUE, UINT64_MAX);
+    check(vkWaitForFences(device_, 1, &f.fence, VK_TRUE, UINT64_MAX), "frame fence");
     slot_submission_[slot_] = ++submissions_;   // this slot's earlier submission has finished
     read_gpu_timers(slot_);
     if (++frame_counter_ % 300 == 0) {
       // As Direct3D 12's line: what a "gets laggier the longer I play" report needs.
       host::log("gpu: %.2f ms/frame (present pass %.2f), %u frames queued, solver pairs %zu, textures %zu, pipelines %zu",
                 gpu_frame_samples_ ? gpu_frame_ms_ / gpu_frame_samples_ : 0.0, gpu_present_samples_ ? gpu_present_ms_ / gpu_present_samples_ : 0.0,
-                queued, solver_pair_counter().load(std::memory_order_relaxed), textures_.size() + copies_.size(), pipelines_.size());
+                queued, solver_pair_counter().load(std::memory_order_relaxed), textures_.size() + copies_.size(), (pipelines_.size() + prepared_count_.load()));
       gpu_frame_ms_ = gpu_present_ms_ = 0; gpu_frame_samples_ = gpu_present_samples_ = 0;
     }
     if (frame_counter_ % 30 == 1) update_vram();
-    if (frame_counter_ % 30 == 2) update_latency_stats();
-    // This frame's stages, under the id it will be presented with (as Direct3D 12 marks them).
-    latency_frame_id_ = present_id_ + 1;
-    latency_marker(VK_LATENCY_MARKER_SIMULATION_START_NV);
-    latency_marker(VK_LATENCY_MARKER_SIMULATION_END_NV);
-    latency_marker(VK_LATENCY_MARKER_RENDERSUBMIT_START_NV);
     for (auto& img : f.dead) destroy(img);
     f.dead.clear();
     for (auto& b : f.dead_buffers) { vkDestroyBuffer(device_, b.first, nullptr); vkFreeMemory(device_, b.second, nullptr); }
@@ -1730,7 +1896,6 @@ class VulkanBackend final : public Backend {
     f.ring.used = 0; f.uploads = false;
     ++sequence_;
     swap_in_ready_replacements();
-    if (async_pipelines_) integrate_pipelines();
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(vkBeginCommandBuffer(f.upload, &begin), "begin upload");
@@ -1751,59 +1916,30 @@ class VulkanBackend final : public Backend {
 #ifdef GX_PC_SETTINGS
     if (settings_ui_ready()) {
       if (settings_textures_dirty()) drop_textures();
-      settings_set_game_aspect(presented_aspect(opts_, client_w_, client_h_, frame_widenable_));
+      settings_set_game_aspect(presented_aspect(opts_, frame_widescreen_aspect_));
       settings_set_hud_snapshot(frame);
       const bool old_vsync = opts_.vsync;
-      // With a shader preset the Coming soon stickers go into the picture, under the preset (as Direct3D).
-      coming_soon_overlay::set_in_picture(shader_was_on_ && imgui_picture_pipeline_ != VK_NULL_HANDLE);
-      arena_panel::set_under_hand(frame.under_hand_command >= 0 && !card_failed_, 640.0f * (float)scale_);   // drawn in the command loop
       if (settings_frame(settings_state_, opts_)) {
         apply_fullscreen_mode();
         if (opts_.vsync != old_vsync) swapchain_dirty_ = true;
       }
     }
 #endif
-    // Alt+Enter, and coming back from Alt+Tab in exclusive fullscreen (Windows left it; it is
-    // entered again), as the Direct3D renderers handle them.
+    // Fullscreen shortcuts (Alt+Enter, F11, and on Windows eligible F) and restoring exclusive
+    // fullscreen after Alt+Tab, as in the Direct3D renderers.
     if (host::window_take_fullscreen_toggle()) {
       if (opts_.exclusive_fullscreen) opts_.exclusive_fullscreen = false;
       else opts_.fullscreen = !host::window_is_fullscreen();
       apply_fullscreen_mode();
     }
     if (host::window_take_activation() && opts_.exclusive_fullscreen) apply_fullscreen_mode();
-    configure_upscaler();
-    aux_clear_pending_ = true;
-    in_match_ = frame_in_match(frame);
-    if (in_match_ != was_in_match_) { upscale_reset_ = true; was_in_match_ = in_match_; }
-#ifdef GX_PC_SETTINGS
-    // As Direct3D: decided after the panel ran (settings_frame above), where the Lab view chose whether it
-    // covers this frame; only a match is ever skipped, so menus draw as usual.
-    lab_skip_scene_ = settings_ui_ready() && opts_.lab_skip_scene && in_match_ && lab::covering();
-#endif
-#ifdef _WIN32
-    {
-      bool ui_drawn = false;   // the settings panel open: frames are shown as rendered (no generated panel)
-#ifdef GX_PC_SETTINGS
-      if (settings_ui_ready()) if (const ImDrawData* d = ImGui::GetDrawData()) ui_drawn = d->TotalVtxCount > 0;
-#endif
-      update_fsr_frame_generation(ui_drawn);
-    }
-#endif
-#ifdef _WIN32
-    if (upscaling_) streamline::jitter(presented_, &jitter_x_, &jitter_y_);
-    else jitter_x_ = jitter_y_ = 0.0f;
-#endif
     // The internal scale follows the window (auto scale) and the MSAA setting, whoever changed them:
-    // the panel, Alt+Enter, or a drag of the window edge (resize()).
+    // the panel, a fullscreen shortcut, or a drag of the window edge (resize()).
     if (pick_scale() != scale_ || opts_.msaa != msaa_applied_) rebuild_efb();
-    const int lightweight = opts_.lightweight;
-    set_lightweight_level(lightweight);
-    publish_look(opts_);
-    frame_widenable_ = frame_has_widenable_scene(frame);
-    effects_filter_ = effects_filter(frame, lightweight_effects_level(opts_.effects_level, lightweight));
-    lightweight_filter_ = lightweight_filter(frame, lightweight);
+    publish_arcade_look(opts_.arcade_look);
+    match_scene_filter_ = match_scene_filter(frame);
 #ifdef GX_PC_SETTINGS
-    if (texpack::configure(opts_.custom_textures, opts_.dump_textures) || texpack::take_cosmetics_changed()) drop_textures();
+    if (texture_replacements::configure(opts_.custom_textures) || texture_replacements::take_cosmetics_changed()) drop_textures();
 #endif
     if (opts_.anisotropy != anisotropy_applied_) {
       anisotropy_applied_ = opts_.anisotropy;
@@ -1819,11 +1955,8 @@ class VulkanBackend final : public Backend {
     }
   }
 
-  void end_frame(bool presented, bool real_frame) {
+  void end_frame(bool presented, const Frame& frame) {
     Frame_& f = frames_[slot_];
-#ifdef _WIN32
-    fg_presenter_wait();
-#endif
     end_efb();
     if (f.timers) { vkCmdWriteTimestamp(f.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, f.timers, 3); f.timer_mask |= 8; }
     check(vkEndCommandBuffer(f.upload), "end upload");
@@ -1836,22 +1969,12 @@ class VulkanBackend final : public Backend {
       submit.waitSemaphoreCount = 1; submit.pWaitSemaphores = &f.acquired; submit.pWaitDstStageMask = &wait_stage;
       submit.signalSemaphoreCount = 1; submit.pSignalSemaphores = &swap_done_[image_index_];
     }
-    VkLatencySubmissionPresentIdNV latency_submit{VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV};
-    if (low_latency_on_ && presented && acquired_ && latency_frame_id_) { latency_submit.presentID = latency_frame_id_; submit.pNext = &latency_submit; }
-    vkResetFences(device_, 1, &f.fence);
-    const VkResult submitted = vkQueueSubmit(queue_, 1, &submit, f.fence);
-    latency_marker(VK_LATENCY_MARKER_RENDERSUBMIT_END_NV);
-    if (submitted == VK_ERROR_DEVICE_LOST) {
-      cache_store::freeze();   // first: the saver must not write a cache read from a lost device
-      // The driver lost the GPU (a Linux AMD player: "GPUVM fault" as every Training stage loaded, on
-      // 0.9.93 and 0.9.95; OpenGL drew it). Counted as two failed starts: the next launch starts on the
-      // default renderer (main.cpp) instead of losing the device again.
-      if (!opts_.prewarm_only) {
-        std::ofstream(shader_cache_dir() / "startup.pending", std::ios::binary) << 2;
-        host::log("vulkan: the GPU was lost; the next start uses the default renderer (pick Vulkan in the settings to try it again)");
-      }
-    }
-    check(submitted, "submit");
+    check(vkResetFences(device_, 1, &f.fence), "frame fence");
+    // Dev-only, once in a live match: 4 loses the device, 5 also refuses its replacement.
+    static const char* fault = host::test_env::automated_getenv("MELEE_TEST_VULKAN_FAULT");
+    const bool lose = !replacing_ && fault && (*fault == '4' || *fault == '5') &&
+                      presented && frame_in_match(frame) && frame.source_match_frame >= 180;
+    check(lose ? VK_ERROR_DEVICE_LOST : vkQueueSubmit(queue_, 1, &submit, f.fence), "submit");
     if (presented && acquired_) {
       // As Direct3D 12: a shown frame waits for its place in the display queue after it is recorded
       // and submitted (the CPU records this frame while the GPU runs the last one), then for the
@@ -1874,10 +1997,7 @@ class VulkanBackend final : public Backend {
       if (display_timing_on_) { present_times.swapchainCount = 1; present_times.pTimes = &present_time; *tail = &present_times; tail = &present_times.pNext; }
 #endif
       (void)tail;
-      if (present_id_on_) latency_frame_id_ = id;   // the swapchain may have been made again since begin_frame
-      latency_marker(VK_LATENCY_MARKER_PRESENT_START_NV);
       const VkResult r = [&] { host::perf::Scope wait_cost(host::perf::Stage::Wait); return vkQueuePresentKHR(queue_, &p); }();
-      latency_marker(VK_LATENCY_MARKER_PRESENT_END_NV);
       const double present_end = host::now_seconds();
       present_wait_ = acquire_wait_ + (present_end - wait_start);
       stat_acquire_ += acquire_wait_; stat_wait_ += spin_start - wait_start; stat_spin_ += present_call - spin_start;
@@ -1887,8 +2007,7 @@ class VulkanBackend final : public Backend {
       else if (r != VK_SUCCESS) check(r, "present");
       ++presented_;
       if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
-        yougame::parity::signals.presented(real_frame);
-        if (real_frame) host::startup_first_frame();
+        if (frame.test_fill < 0) host::startup_first_frame();
 #ifndef _WIN32
         host::window_presented(presented_);
 #endif
@@ -1898,14 +2017,8 @@ class VulkanBackend final : public Backend {
       if ((presented_ & 127) == 0) track_vblank();   // a move to another monitor restarts the clock there
 #endif
       if (capture_pending_) write_capture();
-#ifdef _WIN32
-      if (fsr_fg_generated_ && !fg_show_generated_only()) post_rendered_frame();
-#endif
     }
     acquired_ = false;
-#ifdef _WIN32
-    fsr_fg_generated_ = false;
-#endif
   }
 
   void begin_efb(bool clear_all = false) {
@@ -1931,24 +2044,9 @@ class VulkanBackend final : public Backend {
       depth.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT; depth.resolveImageView = efb_depth_.view;
       depth.resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
     }
-    VkRenderingAttachmentInfo colors[3] = {color};
-    uint32_t color_count = 1;
-    if (upscaling_ && mvec_img_.image && hud_img_.image) {
-      // Motion vectors and the HUD mask (attachments 1 and 2), cleared once a frame as on Direct3D 12.
-      barrier(f.cmd, mvec_img_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-      barrier(f.cmd, hud_img_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-      for (int i = 1; i <= 2; ++i) {
-        colors[i] = VkRenderingAttachmentInfo{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-        colors[i].imageView = i == 1 ? mvec_img_.view : hud_img_.view; colors[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        colors[i].loadOp = clear_all || aux_clear_pending_ ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-        colors[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE; colors[i].clearValue.color = {{0, 0, 0, 0}};
-      }
-      aux_clear_pending_ = false;
-      color_count = 3;
-    }
     VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
     info.renderArea = {{0, 0}, {width_, height_}}; info.layerCount = 1;
-    info.colorAttachmentCount = color_count; info.pColorAttachments = colors; info.pDepthAttachment = &depth;
+    info.colorAttachmentCount = 1; info.pColorAttachments = &color; info.pDepthAttachment = &depth;
     vkCmdBeginRendering(f.cmd, &info);
     rendering_ = true;
     bound_pipeline_ = VK_NULL_HANDLE;
@@ -1963,7 +2061,7 @@ class VulkanBackend final : public Backend {
     idle();
     host::log("vulkan: internal scale %d -> %d", scale_, pick_scale());
     end_efb();
-    retire(efb_color_); retire(efb_depth_); retire(msaa_color_); retire(msaa_depth_); retire(mvec_img_); retire(hud_img_);
+    retire(efb_color_); retire(efb_depth_); retire(msaa_color_); retire(msaa_depth_);
     for (auto& c : copies_) retire(c.second);
     copies_.clear();
     scale_ = pick_scale();
@@ -1993,7 +2091,7 @@ class VulkanBackend final : public Backend {
     for (auto it = pending_hd_.begin(); it != pending_hd_.end() && swapped < 6;) {
       auto tex = textures_.find(it->first);
       if (tex == textures_.end()) { it = pending_hd_.erase(it); continue; }
-      if (!texpack::ready(it->second)) { ++it; continue; }
+      if (!texture_replacements::ready(it->second)) { ++it; continue; }
       ++swapped;
       replacement_bytes_ -= std::min(replacement_bytes_, tex->second.charged);
       retire(tex->second);
@@ -2017,14 +2115,16 @@ class VulkanBackend final : public Backend {
     return m;
   }
 
-  VkPipeline blit_pipeline(VkFormat format) {
+  VkPipeline blit_pipeline(VkFormat format, VkShaderModule fragment = VK_NULL_HANDLE, bool efb = false) {
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, blit_vs_, "main", nullptr};
-    stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, blit_ps_, "main", nullptr};
+    stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT,
+                 fragment ? fragment : blit_ps_, "main", nullptr};
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineColorBlendAttachmentState blend{}; blend.colorWriteMask = 0xF;
     return build_pipeline(stages, vi, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE, blend,
-                          false, false, VK_COMPARE_OP_ALWAYS, blit_layout_, format, VK_FORMAT_UNDEFINED);
+                          false, false, VK_COMPARE_OP_ALWAYS, blit_layout_, format, efb ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_UNDEFINED,
+                          efb ? samples_ : VK_SAMPLE_COUNT_1_BIT);
   }
 
   VkPipeline build_pipeline(const VkPipelineShaderStageCreateInfo* stages, const VkPipelineVertexInputStateCreateInfo& vi,
@@ -2032,8 +2132,7 @@ class VulkanBackend final : public Backend {
                             const VkPipelineColorBlendAttachmentState& blend, bool depth_test, bool depth_write, VkCompareOp compare,
                             VkPipelineLayout layout, VkFormat color, VkFormat depth,
                             VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT,
-                            bool upscale_outputs = false, VkColorComponentFlags mvec_write = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT,
-                            VkColorComponentFlags hud_write = VK_COLOR_COMPONENT_R_BIT, VkPipelineCreationFeedback* feedback = nullptr) {
+                            VkPipelineCreationFeedback* feedback = nullptr) {
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     ia.topology = topology;
     VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
@@ -2045,17 +2144,12 @@ class VulkanBackend final : public Backend {
     VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     ds.depthTestEnable = depth_test; ds.depthWriteEnable = depth_write; ds.depthCompareOp = compare;
     VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-    // With the upscaler's outputs: motion vectors (attachment 1) and the HUD mask (2), never blended.
-    VkPipelineColorBlendAttachmentState blends[3] = {blend, {}, {}};
-    blends[1].colorWriteMask = mvec_write; blends[2].colorWriteMask = hud_write;
-    const VkFormat formats[3] = {color, VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R8_UNORM};
-    const uint32_t outputs = upscale_outputs ? 3 : 1;
-    cb.attachmentCount = outputs; cb.pAttachments = blends;
+    cb.attachmentCount = 1; cb.pAttachments = &blend;
     const VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
     VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
     dy.dynamicStateCount = 2; dy.pDynamicStates = dyn;
     VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
-    rendering.colorAttachmentCount = outputs; rendering.pColorAttachmentFormats = formats; rendering.depthAttachmentFormat = depth;
+    rendering.colorAttachmentCount = 1; rendering.pColorAttachmentFormats = &color; rendering.depthAttachmentFormat = depth;
     // Vulkan 1.3 core: whether the pipeline came out of the pipeline cache (for the cache_hits line).
     VkPipelineCreationFeedbackCreateInfo feedback_info{VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO};
     if (feedback) { *feedback = {}; feedback_info.pPipelineCreationFeedback = feedback; rendering.pNext = &feedback_info; }
@@ -2063,12 +2157,14 @@ class VulkanBackend final : public Backend {
     info.pNext = &rendering; info.stageCount = 2; info.pStages = stages; info.pVertexInputState = &vi;
     info.pInputAssemblyState = &ia; info.pViewportState = &vp; info.pRasterizationState = &rs; info.pMultisampleState = &ms;
     info.pDepthStencilState = &ds; info.pColorBlendState = &cb; info.pDynamicState = &dy; info.layout = layout;
+    const double start = pipeline_trace_start();
     VkPipeline p; check(vkCreateGraphicsPipelines(device_, pipeline_cache_, 1, &info, nullptr, &p), "pipeline");
+    if (!feedback) trace_pipeline(start, "blit", 0, 0, color);
     return p;
   }
 
   // The GX blend, depth and cull state of a draw, packed into the pipeline key.
-  static uint32_t pipeline_state(const DrawCall& dc, DrawTopology topology, bool wire) {
+  static uint32_t pipeline_state(const DrawCall& dc, DrawTopology topology) {
     const uint32_t blend = dc.bp.blendmode(), zmode = dc.bp.zmode(), cull = dc.bp.cullmode();
     uint32_t sf = bits(blend, 8, 3), df = bits(blend, 5, 3);
     if ((dc.bp.zcontrol() & 7) != 1) {   // no destination alpha in this EFB format: it reads as 1
@@ -2086,96 +2182,287 @@ class VulkanBackend final : public Backend {
     s |= bits(zmode, 1, 3) << 12;           // 12..14: compare
     s |= (cull & 3) << 15;                  // 15..16
     s |= (topology == DrawTopology::Lines ? 1u : 0u) << 17;
-    s |= (wire ? 1u : 0u) << 18;
     return s;
   }
 
-  VkPipeline pipeline(const DrawCall& dc, DrawTopology topology, bool wire) {
-    auto vs = make_vs_uid(dc); auto ps = make_ps_uid(dc);
-    if (upscaling_) vs.motion_vectors = ps.motion_vectors = 1;   // the shaders also write motion and the HUD mask
+  PipelineKey pipeline_key(const DrawCall& dc, DrawTopology topology, const VSUid& vs, const PSUid& ps) const {
     // Bits 19 and up: the EFB's sample count, so an MSAA change builds its own pipelines.
-    const PipelineKey key{vs.hash(), ps.hash(), pipeline_state(dc, topology, wire && wire_supported_) | (uint32_t(samples_) << 19) |
-                                                (upscaling_ ? kStateUpscaleOutputs : 0u)};
-    if (auto i = pipelines_.find(key); i != pipelines_.end()) return i->second;
-    const std::string vs_hlsl = generate_vertex_shader(vs), ps_hlsl = generate_pixel_shader(ps);
-    // A pipeline not built yet goes to the worker and this draw is skipped until it is there (a frame
-    // or two), as Dolphin's "skip drawing" does: compiling it here held the whole frame, a hitch at
-    // every new scene, effect and stage piece in a first session. A frame that copies the picture
-    // into a texture outside a match (a portrait, a stage screen) and a depth-texture draw still wait
-    // for theirs, since what they draw lasts in that texture for the whole scene.
-    if (async_pipelines_ && !exact_frame_ && !(dc.bp.ztex2() & 12) && !worker_failed_.count(key)) {
-      if (pending_pipelines_.insert(key).second) {
-        std::lock_guard<std::mutex> lock(jobs_mutex_);
-        jobs_.push_back({key, vs_hlsl, ps_hlsl});
-        jobs_cv_.notify_one();
-      }
-      return VK_NULL_HANDLE;
+    return {vs.hash(), ps.hash(), pipeline_state(dc, topology) | (uint32_t(samples_) << 19)};
+  }
+
+  // The owner builds the maps once. A draw can claim any unstarted job immediately,
+  // waiting only if a worker is already creating that very pipeline.
+  struct Program {
+    PipelineKey key;
+    VkShaderModule vs, ps;
+    std::once_flag once;
+    VkPipeline handle = VK_NULL_HANDLE;
+    Program(PipelineKey k, VkShaderModule v, VkShaderModule p) : key(k), vs(v), ps(p) {}
+  };
+  std::deque<Program> programs_;
+  std::unordered_map<PipelineKey, Program*, PipelineKeyHash> prepared_, prepared_programs_;
+  std::atomic<size_t> next_program_{0}, prepared_count_{0};
+  std::atomic<bool> stop_prewarm_{false};
+  std::vector<std::thread> prewarm_threads_;
+  std::exception_ptr prewarm_error_;
+  std::mutex prewarm_mutex_;
+
+  VkPipeline prepare(Program& p) {
+    std::call_once(p.once, [&] {
+      p.handle = make_game_pipeline(p.key, p.vs, p.ps);
+      ++prepared_count_;
+    });
+    return p.handle;
+  }
+
+  VkPipeline find_pipeline(const PipelineKey& key) {
+    if (auto found = prepared_.find(key); found != prepared_.end()) return prepare(*found->second);
+    if (auto found = pipelines_.find(key); found != pipelines_.end()) return found->second;
+    return VK_NULL_HANDLE;
+  }
+
+  Program* prepared_program(const Recipe& r) {
+    const auto it = prepared_programs_.find({r.vs_spv, r.ps_spv, r.state});
+    return it == prepared_programs_.end() ? nullptr : it->second;
+  }
+
+  VkPipeline alias_prepared_pipeline(const PipelineKey& key, const Recipe& recipe) {
+    if (auto* p = prepared_program(recipe)) {
+      prepared_.emplace(key, p);
+      return prepare(*p);
     }
+    return VK_NULL_HANDLE;
+  }
+
+  VkPipeline pipeline(const DrawCall& dc, DrawTopology topology) {
+    auto vs = make_vs_uid(dc); auto ps = make_ps_uid(dc);
+    const PipelineKey key = pipeline_key(dc, topology, vs, ps);
+    if (const auto ready = find_pipeline(key)) {
+      if (!seeded_recipes_.empty()) {
+        if (auto recipe = seeded_recipes_.find(key); recipe != seeded_recipes_.end()) {
+          remember_recipe(recipe->second);
+          seeded_recipes_.erase(recipe);
+        }
+      }
+      return ready;
+    }
+    const double start = pipeline_trace_start();
+    const std::string vs_hlsl = generate_vertex_shader(vs), ps_hlsl = generate_pixel_shader(ps);
+    const Recipe recipe{key.vs, key.ps, spirv_hash(vs_hlsl, true), spirv_hash(ps_hlsl, false), key.state, 0};
+    if (const auto alias = alias_prepared_pipeline(key, recipe)) {
+      remember_recipe(recipe);
+      return alias;
+    }
+    // Saved recipes prewarm known pipelines. A new GX state still needs its exact pipeline before
+    // recording the draw, including any EFB copy that can be sampled by later frames.
     VkPipeline p = game_pipeline(key, cached_module(key.vs, vs_hlsl, true), cached_module(key.ps, ps_hlsl, false));
-    if (recipes_.size() < kMaxRecipes) remember_recipe({key.vs, key.ps, spirv_hash(vs_hlsl, true), spirv_hash(ps_hlsl, false), key.state, 0});
+    trace_pipeline(start, "draw-total", key.vs, key.ps, key.state);
+    remember_recipe(recipe);
     return p;
   }
 
-  // Pipelines of earlier sessions, built before the first frame. A pipeline first needed mid-match
-  // compiled on the render thread and held that frame (a stutter at each new effect or stage piece),
-  // as on Direct3D 12 before its own prewarm. Each one the game builds is recorded with the SPIR-V
-  // files of its two shaders; at the next start those are read back and built through the pipeline
-  // cache. A recipe whose SPIR-V is gone (a cleared cache) is dropped.
+  // Each pipeline the game builds is recorded with its two SPIR-V files. At the next start the
+  // recipes are built through the driver's cache. A recipe whose SPIR-V is gone is dropped.
   // Recipe is declared with the cache saver above (vk_recipes::Recipe, the file format).
   static constexpr size_t kMaxRecipes = vk_recipes::kMax;
   std::vector<Recipe> recipes_;
+  std::unordered_map<PipelineKey, Recipe, PipelineKeyHash> seeded_recipes_;
 
   void prewarm_pipelines() {
-    prewarm_recipes();
-    // From here the recipe list is whole and may be saved. Nothing is written until a new pipeline
-    // arrives: the shipped recipes merged in below are read again at every start.
-    { std::lock_guard<std::mutex> lock(recipes_mutex_); recipes_saved_ = recipes_.size(); }
-    recipes_ready_ = true;
-    log_pipeline_stats("startup", cache_saver_.saved_bytes());
-  }
-  void prewarm_recipes() {
-    // The player's own recipes, then the ones the release ships (vk_recipes.shipped.bin, from a warmed
-    // run: tools/package_release.py). SPIR-V is the same on every GPU and driver, so a first session on
-    // Vulkan builds the common pipelines before its first frame instead of compiling them mid-match.
-    // The shipped file has its own name so an update never overwrites what the player's sessions saved.
-    const std::vector<Recipe> saved = vk_recipes::merge({shader_cache_dir() / "vk_recipes.bin", shader_cache_dir() / "vk_recipes.shipped.bin"});
-    if (saved.empty()) return;
-    // Another MSAA sample count or upscaling state than this session's draws to other images.
-    auto recipe_for_session = [&](const Recipe& r) {
-      return state_samples(r.state) == samples_ && ((r.state & kStateUpscaleOutputs) != 0) == upscaling_;
-    };
-    const auto start = std::chrono::steady_clock::now();
-    size_t built = 0, done = 0;
-    const size_t total = (size_t)std::count_if(saved.begin(), saved.end(), recipe_for_session);
-    progress_pacer_ = progress_frame::Pacer();
-    for (const Recipe& r : saved) {
-      const PipelineKey key{r.vs, r.ps, r.state};
-      // Not this session's state (above): kept for when it is used.
-      if (!recipe_for_session(r)) { remember_recipe(r); continue; }
-      show_progress(done++, total);
-      if (pipelines_.count(key)) continue;
-      // Wireframe needs fillModeNonSolid, which a recipe saved on another GPU may have had.
-      if (((r.state >> 18) & 1) && !wire_supported_) continue;
-      const uint64_t vk = key.vs ^ 0xA5A5000000000000ull, pk = key.ps ^ 0x5A5A000000000000ull;
-      VkShaderModule vm = VK_NULL_HANDLE, pm = VK_NULL_HANDLE;
-      if (auto i = modules_.find(vk); i != modules_.end()) vm = i->second;
-      else if (auto w = read_spirv(spirv_path(r.vs_spv, true)); !w.empty()) { vm = module(w); modules_.emplace(vk, vm); }
-      if (auto i = modules_.find(pk); i != modules_.end()) pm = i->second;
-      else if (auto w = read_spirv(spirv_path(r.ps_spv, false)); !w.empty()) { pm = module(w); modules_.emplace(pk, pm); }
-      if (!vm || !pm) continue;
-      game_pipeline(key, vm, pm);
-      remember_recipe(r);
-      ++built;
+    const auto dir = shader_cache_dir();
+    const auto saved = vk_recipes::read(dir / "vk_recipes.bin", recipe_identity());
+    const size_t built = prewarm_recipes(saved, nullptr);
+    size_t seeded = 0;
+    if (!built && seed_allowed_) {
+      // Sys is part of the install. The writable shader cache remains empty on a fresh install
+      // and uses the same isolated path as the rest of the game's cache in agent runs.
+      const auto name = std::string("vulkan-") + shader_compiler() + ".seed";
+      auto seed = vk_recipes::read_seed(std::filesystem::u8path(host::options.sys_dir) / name, seed_identity());
+      seeded = prewarm_recipes(seed.recipes, &seed);
+      if (!seeded) {
+        const auto path = dir / "vk_recipes.shipped.bin";
+        const auto packaged = vk_recipes::read(path, recipe_identity());
+        seeded = prewarm_recipes(packaged.empty() ? vk_recipes::read_legacy_seed(path) : packaged, nullptr);
+      }
     }
-    host::log("vulkan: prewarmed %zu pipelines from %zu recipes in %.1f ms", built, saved.size(),
-              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+    { std::lock_guard<std::mutex> lock(recipes_mutex_); recipes_saved_ = recipes_.size(); }
+    // A background seed may still be writing its modules. Don't publish recipes
+    // pointing to missing files if the player exits before those writes finish.
+    recipes_ready_ = prewarm_threads_.empty() || shader_files_.empty();
+    if (prewarm_threads_.empty()) log_pipeline_stats("startup", cache_saver_.saved_bytes());
+  }
+
+  // Seed modules are already validated in memory. Populate the writable cache off
+  // the window thread, so hundreds of small file writes cannot delay a direct join.
+  struct ShaderFile { uint64_t hash; bool vertex; std::vector<uint32_t> words; };
+  std::vector<ShaderFile> shader_files_;
+  std::atomic<size_t> next_file_{0}, finished_workers_{0};
+
+  VkShaderModule recipe_module(uint64_t uid, uint64_t spv, bool vertex, const vk_recipes::Seed* seed) {
+    const uint64_t key = uid ^ (vertex ? 0xA5A5000000000000ull : 0x5A5A000000000000ull);
+    if (auto known = modules_.find(key); known != modules_.end()) return known->second;
+    if (seed) return modules_.emplace(key, module(seed->shaders.at(spv))).first->second;
+    auto words = spirv_cache::read(spirv_path(spv, vertex));
+    if (words.empty()) return VK_NULL_HANDLE;
+    return modules_.emplace(key, module(words)).first->second;
+  }
+
+  void join_prewarm() {
+    for (auto& t : prewarm_threads_) t.join();
+    prewarm_threads_.clear();
+    shader_files_.clear();
+  }
+
+  void prewarm_worker() {
+    try {
+      if (const auto* delay = host::test_env::automated_getenv("MELEE_TEST_VK_PREWARM_MS"))
+        for (int ms = std::clamp(std::atoi(delay), 0, 60000); ms > 0 && !stop_prewarm_; ms -= 10)
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      while (!stop_prewarm_) {
+        // Nearby recipes often share driver work. Keep them on the same worker.
+        const size_t first = next_program_.fetch_add(16);
+        if (first >= programs_.size()) break;
+        for (size_t i = first; i < std::min(first + 16, programs_.size()) && !stop_prewarm_; ++i)
+          prepare(programs_[i]);
+      }
+      while (!stop_prewarm_) {
+        const size_t i = next_file_++;
+        if (i >= shader_files_.size()) break;
+        const auto& file = shader_files_[i];
+        const auto path = spirv_path(file.hash, file.vertex);
+        if (spirv_cache::read(path) != file.words) spirv_cache::write(path, file.words);
+      }
+    } catch (...) {
+      std::lock_guard<std::mutex> lock(prewarm_mutex_);
+      if (!prewarm_error_) prewarm_error_ = std::current_exception();
+      stop_prewarm_ = true;
+    }
+    ++finished_workers_;
+  }
+
+  bool finish_prewarm() {
+    if (prewarm_threads_.empty()) return true;
+    if (finished_workers_ != prewarm_threads_.size()) return false;
+    join_prewarm();
+    if (prewarm_error_) {
+      if (replacing_) throw DeviceLost("replacement pipeline build");
+      std::rethrow_exception(prewarm_error_);
+    }
+    if (opts_.background_prewarm) {
+      if (!recipes_ready_.exchange(true)) cache_saver_.mark_dirty();
+      host::log("vulkan: background preparation finished (%zu Vulkan objects)", programs_.size());
+    }
+    return true;
+  }
+
+  size_t prewarm_recipes(const std::vector<Recipe>& saved, vk_recipes::Seed* seed) {
+    if (saved.empty()) return 0;
+    const auto start = std::chrono::steady_clock::now();
+    progress_pacer_ = progress_frame::Pacer();
+    for (Recipe r : saved) {
+      if ((r.state >> 26) || (r.state & (1u << 18))) continue;  // reserved and legacy wireframe bits
+      if (seed) r.state = (r.state & ((1u << 19) - 1)) | (uint32_t(samples_) << 19);
+      if (state_samples(r.state) != samples_) { remember_recipe(r); continue; }
+      const PipelineKey key{r.vs, r.ps, r.state};
+      if (prepared_.count(key)) continue;
+      // Different GX registers can generate the same program. Keep sample count,
+      // attachment state and topology in the key. MoltenVK needs separate handles.
+      auto* p = prepared_program(r);
+      if (!p) {
+        const auto vm = recipe_module(r.vs, r.vs_spv, true, seed);
+        const auto pm = recipe_module(r.ps, r.ps_spv, false, seed);
+        if (!vm || !pm) continue;
+        p = &programs_.emplace_back(key, vm, pm);
+        if (kReusePreparedPrograms) prepared_programs_.emplace(PipelineKey{r.vs_spv, r.ps_spv, r.state}, p);
+      }
+      prepared_.emplace(key, p);
+      if (seed) seeded_recipes_.emplace(key, r);   // only drawn recipes join the next warm boot
+      else remember_recipe(r);
+    }
+    if (programs_.empty()) return 0;
+    if (seed) {
+      auto queue_file = [&](uint64_t hash, bool vertex) {
+        auto& words = seed->shaders.at(hash);
+        if (!words.empty()) shader_files_.push_back({hash, vertex, std::move(words)});
+      };
+      for (const auto& r : saved) { queue_file(r.vs_spv, true); queue_file(r.ps_spv, false); }
+    }
+    const unsigned threads = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 3u);
+    for (unsigned i = 0; i < threads; ++i) prewarm_threads_.emplace_back([this] { prewarm_worker(); });
+    if (!opts_.background_prewarm) {
+      while (!finish_prewarm()) {
+        show_progress(prepared_count_, programs_.size());
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+    }
+    host::log("vulkan: %s %zu pipelines from %zu %s recipes in %.1f ms (%zu Vulkan objects) on %u threads",
+              opts_.background_prewarm ? "queued" : "prewarmed", prepared_.size(), saved.size(), seed ? "startup seed" : "cached",
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), programs_.size(), threads);
+    return prepared_.size();
+  }
+
+  struct DeferredFrame {
+    Frame frame;
+    std::vector<PipelineKey> pipelines;
+    size_t bytes;
+  };
+  std::deque<DeferredFrame> deferred_frames_;
+  Frame deferred_recycle_;
+  size_t deferred_bytes_ = 0, deferred_peak_ = 0, forced_deferred_ = 0;
+  double last_deferred_present_ = 0.0;
+
+  static size_t deferred_size(const Frame& frame) {
+    return frame.vertices.capacity() * sizeof(Vertex) + frame.draws.capacity() * sizeof(DrawCall) +
+           frame.segments.capacity() * sizeof(DrawSegment) + frame.commands.capacity() * sizeof(FrameCommand) +
+           frame.copies.capacity() * sizeof(EfbCopy);
+  }
+
+  void render_deferred(bool skip) {
+    auto& oldest = deferred_frames_.front();
+    skip_present_ = skip;
+    submit_frame(oldest.frame);
+    skip_present_ = false;
+    if (!skip) last_deferred_present_ = host::now_seconds();
+    deferred_bytes_ -= oldest.bytes;
+    deferred_recycle_ = std::move(oldest.frame);
+    deferred_frames_.pop_front();
+  }
+
+  std::vector<PipelineKey> request_pipelines(const Frame& frame) {
+    std::vector<PipelineKey> missing;
+    for (const DrawCall& dc : frame.draws) {
+      if (dc.primitive < 0x80 || dc.primitive > 0xB0 || dc.vertex_count < 2) continue;
+      // The decoder only groups segments of the same topology.
+      const auto topology = dc.primitive >= 0xA8 ? DrawTopology::Lines : DrawTopology::Triangles;
+      const auto vs = make_vs_uid(dc);
+      const auto ps = make_ps_uid(dc);
+      const auto key = pipeline_key(dc, topology, vs, ps);
+      if (find_pipeline(key) || worker_failed_.count(key)) continue;
+      if (std::find(missing.begin(), missing.end(), key) != missing.end()) continue;
+      if (!pending_pipelines_.count(key)) {
+        PipelineJob job{key, generate_vertex_shader(vs), generate_pixel_shader(ps),
+                        {frame.sequence, frame.scene_major, frame.scene_minor, frame.source_match_frame}};
+        if constexpr (kReusePreparedPrograms) {
+          const Recipe recipe{key.vs, key.ps, spirv_hash(job.vs_hlsl, true), spirv_hash(job.ps_hlsl, false), key.state, 0};
+          if (alias_prepared_pipeline(key, recipe)) {
+            remember_recipe(recipe);
+            continue;
+          }
+        }
+        pending_pipelines_.insert(key);
+        std::lock_guard<std::mutex> lock(jobs_mutex_);
+        jobs_.push_back(std::move(job));
+        jobs_cv_.notify_one();
+      }
+      missing.push_back(key);
+    }
+    return missing;
   }
 
   // ---- The pipeline worker ----
-  // One thread builds the pipelines draws ask for (compile, shader modules, pipeline) and hands them
-  // back; the render thread files them at the start of a frame (integrate_pipelines), so only it ever
-  // touches the maps. MELEE_VULKAN_SYNC_PIPELINES=1 (tests): every pipeline built on the render thread.
-  struct PipelineJob { PipelineKey key; std::string vs_hlsl, ps_hlsl; };
+  // Workers build the requested pipelines (compile, shader modules, pipeline) and hand them
+  // back before the render thread checks which complete frames are ready.
+  struct PipelineJob { PipelineKey key; std::string vs_hlsl, ps_hlsl; PipelineTraceFrame frame; };
   struct PipelineDone {
     PipelineKey key{};
     VkPipeline pipeline = VK_NULL_HANDLE;
@@ -2187,26 +2474,22 @@ class VulkanBackend final : public Backend {
   std::deque<PipelineJob> jobs_;
   std::vector<PipelineDone> done_;
   bool worker_stop_ = false;
-  std::thread worker_;
+  std::atomic<bool> worker_lost_{false};
+  std::array<std::thread, 2> workers_;
   std::unordered_set<PipelineKey, PipelineKeyHash> pending_pipelines_, worker_failed_;   // render thread only
-  bool async_pipelines_ = false, exact_frame_ = false;
 
-  void start_pipeline_worker() {
-    const char* sync = std::getenv("MELEE_VULKAN_SYNC_PIPELINES");
-    if (sync && *sync == '1') return;
-    worker_ = std::thread([this] { pipeline_worker(); });
-    async_pipelines_ = true;
+  void start_pipeline_workers() {
+    for (auto& worker : workers_) worker = std::thread([this] { pipeline_worker(); });
   }
   void stop_pipeline_worker() {
-    if (!worker_.joinable()) return;
+    if (!workers_.front().joinable()) return;
     {
       std::lock_guard<std::mutex> lock(jobs_mutex_);
       worker_stop_ = true;
       jobs_.clear();
     }
     jobs_cv_.notify_all();
-    worker_.join();
-    async_pipelines_ = false;
+    for (auto& worker : workers_) if (worker.joinable()) worker.join();
     integrate_pipelines();
   }
   void pipeline_worker() {
@@ -2222,11 +2505,16 @@ class VulkanBackend final : public Backend {
       PipelineDone d;
       d.key = job.key;
       try {
+        pipeline_trace_frame = job.frame;
+        const double start = pipeline_trace_start();
         d.vs = module(spirv_for(job.vs_hlsl, true));
         d.ps = module(spirv_for(job.ps_hlsl, false));
         d.pipeline = make_game_pipeline(job.key, d.vs, d.ps);
+        trace_pipeline(start, "worker-total", job.key.vs, job.key.ps, job.key.state);
         d.vs_spv = spirv_hash(job.vs_hlsl, true);
         d.ps_spv = spirv_hash(job.ps_hlsl, false);
+      } catch (const DeviceLost&) {
+        worker_lost_ = true;
       } catch (const std::exception& e) {
         host::log("vulkan: pipeline worker: %s", e.what());
       }
@@ -2259,8 +2547,6 @@ class VulkanBackend final : public Backend {
     return p;
   }
 
-  // The pipeline itself, kept nowhere: the pipeline worker builds through this too, so it reads only
-  // what never changes after start (the layout) and the key (its sample count is the key's bits 19 up).
   VkPipeline make_game_pipeline(const PipelineKey& key, VkShaderModule vs_module, VkShaderModule ps_module) {
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs_module, "main", nullptr};
@@ -2293,19 +2579,18 @@ class VulkanBackend final : public Backend {
     blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE; blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO; blend.alphaBlendOp = VK_BLEND_OP_ADD;
     blend.colorWriteMask = (bits(s, 8, 1) ? (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT) : 0) |
                            (bits(s, 9, 1) ? VK_COLOR_COMPONENT_A_BIT : 0);
-    static const VkCullModeFlags culls[] = {VK_CULL_MODE_NONE, VK_CULL_MODE_BACK_BIT, VK_CULL_MODE_FRONT_BIT, VK_CULL_MODE_BACK_BIT};
-    const bool wire_on = bits(s, 18, 1);
+    const CullSelect culled = cull_select(PipelineBackend::Vulkan, bits(s, 15, 2));
+    const VkCullModeFlags vk_cull = culled == CullSelect::CullBack ? VK_CULL_MODE_BACK_BIT
+                                 : culled == CullSelect::CullFront ? VK_CULL_MODE_FRONT_BIT
+                                 : VK_CULL_MODE_NONE;
     VkPipelineCreationFeedback feedback{};
+    const double start = pipeline_trace_start();
     VkPipeline p = build_pipeline(stages, vi, bits(s, 17, 1) ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
-                                  wire_on ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL, wire_on ? VK_CULL_MODE_NONE : culls[bits(s, 15, 2)],
+                                  VK_POLYGON_MODE_FILL, vk_cull,
                                   blend, bits(s, 10, 1), bits(s, 11, 1), compare[bits(s, 12, 3)], layout_,
-                                  VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_D32_SFLOAT, state_samples(s), (s & kStateUpscaleOutputs) != 0,
-                                  // Motion vectors belong to the surface in the depth buffer: only draws that write depth write
-                                  // them, so a translucent layer over a moving fighter does not replace its motion (gx_d3d12.cpp).
-                                  bits(s, 11, 1) ? (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT) : 0,
-                                  VK_COLOR_COMPONENT_R_BIT, &feedback);
-    // Counted here, the one place game pipelines are made (render thread and worker alike). Only a
-    // pipeline the cache did not already hold makes the cache worth saving again.
+                                  VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_D32_SFLOAT, state_samples(s), &feedback);
+    trace_pipeline(start, "game", key.vs, key.ps, key.state, feedback.flags);
+    // Only a pipeline the cache did not already hold makes the cache worth saving again.
     if (!(feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT)) { ++pipelines_unreported_; cache_dirty_ = true; cache_saver_.mark_dirty(); }
     else if (feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) ++pipelines_hit_;
     else { ++pipelines_compiled_; cache_dirty_ = true; cache_saver_.mark_dirty(); }
@@ -2343,35 +2628,23 @@ class VulkanBackend final : public Backend {
 #ifdef GX_PC_SETTINGS
     // Checked before the texture cache: a target may be learned after the guest texture was cached,
     // and the next frames must switch at once (as gx_d3d11.cpp get_texture).
-    if (video_bg::wants_texture_names()) {
-      int slot = -1;
-      const auto video = video_bg::lookup(texpack::base_name(t, *t.data), t.width, t.height, &slot);
-      if (video && slot >= 0 && slot < 2 && !video->bgra.empty())
-        if (Image* img = update_video_image(video, slot)) { draw_video_slot_ = slot; return img; }
-    }
 #endif
     const uint64_t desc[] = {t.data->hash, t.width, t.height, t.format, t.tlut_format, t.mip_levels};
-    const uint64_t key = look_key(hash_bytes(desc, sizeof desc), look_surface_);
+    const uint64_t key = hash_bytes(desc, sizeof desc);
     if (auto i = textures_.find(key); i != textures_.end()) { i->second.used = sequence_; return &i->second; }
     const VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    if (auto treated = look_replacement(t, look_surface_)) {   // the look's treated copy, one level (gx_retro.h)
-      Image img = make_image(treated->width, treated->height, 1, VK_FORMAT_R8G8B8A8_UNORM, usage, VK_IMAGE_ASPECT_COLOR_BIT);
-      upload_level(img, 0, treated->width, treated->height, treated->pixels.data());
-      finish_upload(img);
-      img.used = sequence_;
-      return &textures_.emplace(key, img).first->second;
-    }
 #ifdef GX_PC_SETTINGS
-    if (texpack::enabled() || texpack::cosmetics_enabled()) {
-      const std::string name = texpack::base_name(t, *t.data);
-      if (texpack::has(name) && !texpack::ready(name)) {
+    // A recording draws the game's own textures, as on Direct3D 12: a pack arrives a few frames late.
+    if (!opts_.replay_recording && (texture_replacements::enabled() || texture_replacements::cosmetics_enabled())) {
+      const std::string name = texture_replacements::base_name(t, *t.data);
+      if (texture_replacements::has(name) && !texture_replacements::ready(name)) {
         // Not decoded yet: the original now, the replacement from the background (as on Direct3D 12).
         // Decoding the PNG here held the frame, a stutter at every new stage, effect and menu.
-        texpack::request(name);
+        texture_replacements::request(name);
         pending_hd_[key] = name;
-      } else if (texpack::has(name)) {
-        auto r = texpack::load(name, replacement_bytes_ < replacement_budget_ ? replacement_budget_ - replacement_bytes_ : 0);
-        texpack::note_lookup(r != nullptr);
+      } else if (texture_replacements::has(name)) {
+        auto r = texture_replacements::load(name, replacement_bytes_ < replacement_budget_ ? replacement_budget_ - replacement_bytes_ : 0);
+        texture_replacements::note_lookup(r != nullptr);
         if (r) {
           const uint32_t levels = std::max(1u, std::min(r->levels, 16u));
           Image img = make_image(r->width, r->height, levels, VK_FORMAT_R8G8B8A8_UNORM, usage, VK_IMAGE_ASPECT_COLOR_BIT);
@@ -2427,10 +2700,7 @@ class VulkanBackend final : public Backend {
 
   // ---- Draws ----
   void draw(const Frame& frame, const DrawCall& dc, const DrawMatrices* matrices, size_t vertex_override) {
-    // The Lab view is painting over this frame: nothing the game draws would be seen.
-    if (lab_skip_scene_) return;
-    if (skip_for_effects(effects_filter_, dc)) return;
-    if (skip_for_lightweight(lightweight_filter_, frame, dc)) return;
+    if (skip_for_arcade_backdrop(match_scene_filter_, frame, dc)) return;
     const float* vp = reinterpret_cast<const float*>(&dc.xf_regs[0x1A]);
     float x = (vp[3] - vp[0] - 342) * scale_, y = (vp[4] + vp[1] - 342) * scale_;
     float w = vp[0] * 2 * scale_, h = -vp[1] * 2 * scale_;
@@ -2453,44 +2723,24 @@ class VulkanBackend final : public Backend {
       }
     } else topology = append_segment_indices(index_scratch_, dc.primitive, dc.vertex_count, vertex_override != kNoOverride ? uint32_t(vertex_override) : dc.first_vertex);
     if (index_scratch_.empty()) return;
-    const bool wire = look_wire(lightweight_filter_, dc);
-    VkPipeline p;
-    try { p = pipeline(dc, topology, wire); }
-    catch (const std::exception& e) {
-      if (++pipeline_failures_ <= 5) host::log("%s", e.what());
-      return;
-    }
-    if (p == VK_NULL_HANDLE) return;   // its pipeline is still being built: drawn from the next frame it is ready
+    const VkPipeline p = pipeline(dc, topology);
     Frame_& f = frames_[slot_];
     begin_efb();
-    const bool flat = lightweight_flat(lightweight_filter_, dc);
-    look_surface_ = look_surface(lightweight_filter_, dc);
-    const bool unfiltered = look_unfiltered(lightweight_filter_, dc);
     // Textures first: an upload goes to the upload buffer, which runs before this frame's draws.
     VkDescriptorImageInfo images[8]{}, samplers[8]{};
     for (int unit = 0; unit < 8; ++unit) {
       Image* img = nullptr;
-      if (dc.textures[unit].used) img = flat ? &white_ : texture(dc.textures[unit]);
+      if (dc.textures[unit].used) img = texture(dc.textures[unit]);
       if (!img) img = &white_;
       if (img->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {   // an EFB copy drawn this frame
         end_efb(); barrier(f.cmd, *img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL); begin_efb();
       }
       images[unit] = {VK_NULL_HANDLE, img->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-      samplers[unit] = {sampler(unfiltered ? unfiltered_mode0(dc.textures[unit].mode0) : dc.textures[unit].mode0, dc.textures[unit].mode1),
+      samplers[unit] = {sampler(dc.textures[unit].mode0, dc.textures[unit].mode1),
                         VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
     }
     VSConstants vc{}; PSConstants pc{};
-    if (upscaling_) {
-      // As Direct3D 12: the jittered projection and last presented frame's pose of this draw, for its motion.
-      MotionInfo motion; motion.jitter_x = jitter_x_; motion.jitter_y = jitter_y_;
-      const uint64_t presentation = (uint64_t)presented_ + 1;
-      const auto* previous = last_poses_.previous(dc.identity, presentation, !skip_present_);
-      if (previous) { motion.prev_pos = previous->position.data(); motion.prev_proj = previous->projection.data(); }
-      fill_vs_constants(dc, vc, scale_, matrices, &motion);
-      last_poses_.record(dc.identity, presentation, !skip_present_, matrices ? matrices->pos : dc.posMatrices, &vc.unjittered_projection[0][0]);
-    } else {
-      fill_vs_constants(dc, vc, scale_, matrices);
-    }
+    fill_vs_constants(dc, vc, scale_, matrices);
     fill_ps_constants(dc, pc, scale_);
     const VkDeviceSize align = std::max<VkDeviceSize>(limits_.minUniformBufferOffsetAlignment, 16);
     const VkDeviceSize vs_at = ring_alloc(sizeof vc, align), ps_at = ring_alloc(sizeof pc, align);
@@ -2536,7 +2786,7 @@ class VulkanBackend final : public Backend {
 
   void clear(const EfbCopy& c) {
     begin_efb();
-    const uint32_t colour = look_clear_colour(lightweight_filter_.in_match, c.clear_color);
+    const uint32_t colour = arcade_clear_colour(match_scene_filter_.in_match, c.clear_color);
     VkClearAttachment att[2]{};
     att[0].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; att[0].colorAttachment = 0;
     att[0].clearValue.color = {{((colour >> 16) & 255) / 255.0f, ((colour >> 8) & 255) / 255.0f, (colour & 255) / 255.0f, (colour >> 24) / 255.0f}};
@@ -2598,9 +2848,18 @@ class VulkanBackend final : public Backend {
 
   void present(const EfbCopy& c, int test_fill) {
     Frame_& f = frames_[slot_];
-#ifdef _WIN32
-    fg_presenter_wait();   // the previous frame's second present (FSR frame generation) is out first
-#endif
+    if (opts_.replay_recording) {
+      if (!record_copy_) return;   // a frame between two recorded ones: only its EFB copies matter
+      if (!record_target_.image)
+        record_target_ = make_image((uint32_t)client_w_, (uint32_t)client_h_, 1, draw_format_,
+                                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+      end_efb();
+      barrier(f.cmd, efb_color_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+      draw_window(c, test_fill);
+      barrier(f.cmd, efb_color_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+      record_done_ = true;
+      return;
+    }
     // A V-Sync change, or the presentation loop's verdict on the display (tear_free_), asks for
     // another present mode: the swapchain is made again for it.
     if (present_synced_ != synced_wanted()) swapchain_dirty_ = true;
@@ -2618,79 +2877,55 @@ class VulkanBackend final : public Backend {
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) check(r, "acquire");
     if (r == VK_SUBOPTIMAL_KHR) swapchain_dirty_ = true;
     acquired_ = true;
-    // As the Direct3D renderers: the widescreen setting also drives the Slippi code, and FoD
-    // reflections and True widescreen follow the settings every frame (game changes, not drawing).
-    if (opts_.widescreen != widescreen_sent_) { widescreen_sent_ = opts_.widescreen; slippi::request_widescreen(opts_.widescreen); }
-    if (opts_.fod_reflections != fod_sent_) { fod_sent_ = opts_.fod_reflections; slippi::request_fod_reflections(opts_.fod_reflections); }
-    set_true_widescreen(opts_.true_widescreen && !opts_.widescreen, true_widescreen_aspect(opts_, client_w_, client_h_));
+    // Publish the native draw aspect at the next simulation retrace.
+    const float native_aspect = native_widescreen_aspect(opts_, client_w_, client_h_);
+    if (native_aspect != widescreen_sent_) {
+      widescreen_sent_ = native_aspect;
+      slippi::request_widescreen(native_aspect);
+    }
     end_efb();
     barrier(f.cmd, efb_color_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    barrier(f.cmd, efb_depth_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_DEPTH_BIT);   // ambient occlusion reads it
-    upscale(c, test_fill);
     capture_pending_ = false;
-#ifdef _WIN32
-    generate_frame();
-    if (fsr_fg_generated_) {
-      // AMD FSR frame generation: the generated picture (between the last frame and this one) is
-      // this present's; the rendered frame is drawn into fg_real_ and presented half a frame later
-      // (post_rendered_frame). Captures take the rendered frames unless MELEE_FSR_FG_SHOW_GENERATED.
-      std::swap(upscale_out_, fg_out_);
-      draw_window(c, test_fill, swap_images_[image_index_], swap_views_[image_index_], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, true, false, fg_show_generated_only());
-      std::swap(upscale_out_, fg_out_);
-      draw_window(c, test_fill, fg_real_.image, fg_real_.view, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false, true, !fg_show_generated_only());
-      fg_real_.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    } else
-#endif
-    draw_window(c, test_fill, swap_images_[image_index_], swap_views_[image_index_], VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, true, true, true);
+    draw_window(c, test_fill);
     barrier(f.cmd, efb_color_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    barrier(f.cmd, efb_depth_, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_DEPTH_BIT);
   }
 
-  // The window's picture into `target` (a swapchain image, or fg_real_): border art, the picture or a
-  // shader preset, the settings panel when `ui`; GPU timers when `timers`, a capture when `capture`.
-  void draw_window(const EfbCopy& c, int test_fill, VkImage target, VkImageView view, VkImageLayout final_layout, bool timers, bool ui, bool capture) {
+  void draw_window(const EfbCopy& c, int test_fill) {
     Frame_& f = frames_[slot_];
-    raw_barrier(f.cmd, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    const int w = (int)swap_extent_.width, h = (int)swap_extent_.height;
+    // A recording's picture goes to its own image, tracked like the SDR picture of an scRGB chain.
+    Image& sdr = record_copy_ ? record_target_ : f.sdr_picture;
+    const VkExtent2D extent = record_copy_ ? VkExtent2D{sdr.width, sdr.height} : swap_extent_;
+    const VkImage target = sdr.image ? sdr.image : swap_images_[image_index_];
+    const VkImageView view = sdr.image ? sdr.view : swap_views_[image_index_];
+    if (sdr.image) barrier(f.cmd, sdr, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    else raw_barrier(f.cmd, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    const int w = (int)extent.width, h = (int)extent.height;
     VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     color.imageView = view; color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     const float fill = test_fill > 0 ? 1.0f : 0.0f;
     color.clearValue.color = {{fill, fill, fill, 1}};
     VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
-    info.renderArea = {{0, 0}, swap_extent_}; info.layerCount = 1; info.colorAttachmentCount = 1; info.pColorAttachments = &color;
-    if (timers && f.timers) { vkCmdWriteTimestamp(f.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, f.timers, 1); f.timer_mask |= 2; }
-    // A shader preset (user_shader.h): the plain present pass is drawn into a texture the size of the
-    // console's picture (640 columns by the lines sent to the display), and the preset's passes draw
-    // it onto the window after the bars and border art. Presets are written for that picture.
-    const bool shader_on = test_fill < 0 && prepare_shader(c);
-    shader_was_on_ = shader_on;
-    if (shader_on) draw_shader_source(c, w, h);
+    info.renderArea = {{0, 0}, extent}; info.layerCount = 1; info.colorAttachmentCount = 1; info.pColorAttachments = &color;
+    if (f.timers) { vkCmdWriteTimestamp(f.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, f.timers, 1); f.timer_mask |= 2; }
     vkCmdBeginRendering(f.cmd, &info);
-    // Kept for the shader preset path, which clears the whole window: the art is painted again in
-    // the bars after the preset (see the D3D12 backend).
-    std::shared_ptr<const video_bg::Frame> art_kept;
-    Image* art_texture_kept = nullptr;
-    bool art_reversed_kept = false;
     if (test_fill < 0) {
       // Border art fills the window first; the picture is drawn over it (as the Direct3D renderers).
-      video_bg::set_border(opts_.border_art);
+      border_art::set_border(opts_.border_art);
       bool art_reversed = false;
       if (present_plain_)
-        if (const auto art = video_bg::border_frame(&art_reversed))
-          if (Image* texture = update_video_image(art, video_bg::kBorderSlot)) {
+        if (const auto art = border_art::border_frame(&art_reversed))
+          if (Image* texture = update_video_image(art, false)) {
             present_border(*texture, *art, art_reversed, w, h);
-            art_kept = art; art_texture_kept = texture; art_reversed_kept = art_reversed;
           }
-      const double aspect = presented_aspect(opts_, w, h, frame_widenable_);
+      const double aspect = presented_aspect(opts_, frame_widescreen_aspect_);
       int pw = w, ph = (int)std::lround(w / aspect);
       if (ph > h) { ph = h; pw = (int)std::lround(h * aspect); }
       const float vx = std::floor((w - pw) * 0.5f), vy = std::floor((h - ph) * 0.5f);
       VkViewport viewport{vx, vy, float(pw), float(ph), 0, 1};
-      VkRect2D scissor{{0, 0}, swap_extent_};
+      VkRect2D scissor{{0, 0}, extent};
       vkCmdSetViewport(f.cmd, 0, 1, &viewport); vkCmdSetScissor(f.cmd, 0, 1, &scissor);
-      if (shader_on) {}   // drawn by the preset below, outside this rendering
-      else if (present_plain_) present_picture(c, w, h);
+      if (present_plain_) present_picture(c, w, h);
       else {
         BlitConstants k{};
         const uint32_t sw = std::max(c.src_w, 1u), sh = std::max(c.src_h, 1u);
@@ -2703,446 +2938,86 @@ class VulkanBackend final : public Backend {
         blit(f.cmd, present_pipeline_, efb_color_, linear_, k);
       }
     }
-    if (shader_on) {
-      vkCmdEndRendering(f.cmd);
-      const double aspect = presented_aspect(opts_, w, h, frame_widenable_);
-      float vw = (float)w, vh = (float)(w / aspect);
-      if (vh > h) { vh = (float)h; vw = (float)(h * aspect); }
-      const user_shader::Target where{std::floor((w - vw) * 0.5f), std::floor((h - vh) * 0.5f), (uint32_t)std::max(vw, 1.0f), (uint32_t)std::max(vh, 1.0f)};
-      user_shader::vk_draw(f.cmd, (uint64_t)(uintptr_t)shader_source_.image, (int)VK_FORMAT_R8G8B8A8_UNORM, shader_source_.width, shader_source_.height,
-                           (uint64_t)(uintptr_t)target, (int)swap_format_, (uint32_t)w, (uint32_t)h, where, presented_);
-      color.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;   // the settings panel goes over what the preset drew
-      vkCmdBeginRendering(f.cmd, &info);
-      if (art_kept && art_texture_kept) {
-        // The preset cleared the bars: the border art goes back there, one scissor per bar.
-        const int32_t px0 = (int32_t)where.x, py0 = (int32_t)where.y;
-        const int32_t px1 = std::min(w, px0 + (int32_t)where.width), py1 = std::min(h, py0 + (int32_t)where.height);
-        const VkRect2D bars[4] = {{{0, 0}, {(uint32_t)std::max(px0, 0), (uint32_t)h}},
-                                  {{px1, 0}, {(uint32_t)std::max(w - px1, 0), (uint32_t)h}},
-                                  {{px0, 0}, {(uint32_t)std::max(px1 - px0, 0), (uint32_t)std::max(py0, 0)}},
-                                  {{px0, py1}, {(uint32_t)std::max(px1 - px0, 0), (uint32_t)std::max(h - py1, 0)}}};
-        for (const VkRect2D& bar : bars)
-          if (bar.extent.width > 0 && bar.extent.height > 0)
-            present_border(*art_texture_kept, *art_kept, art_reversed_kept, w, h, &bar);
-      }
-    }
 #ifdef GX_PC_SETTINGS
-    if (ui && settings_ui_ready()) {
+    if (settings_ui_ready()) {
       VkViewport viewport{0, 0, float(w), float(h), 0, 1};
       vkCmdSetViewport(f.cmd, 0, 1, &viewport);
       ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), f.cmd);
     }
 #endif
     vkCmdEndRendering(f.cmd);
-    if (timers && f.timers) { vkCmdWriteTimestamp(f.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, f.timers, 2); f.timer_mask |= 4; }
-    const bool captured = capture && test_fill < 0 && wants_capture();
-    if (captured) { capture_pending_ = true; record_capture(target); }
-    raw_barrier(f.cmd, target, captured ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, final_layout);
-  }
-
-#ifdef _WIN32
-  // ---- AMD FSR frame generation (fsr::vk_fg_generate), as Direct3D 12's (gx_d3d12.cpp) ----
-  // No AMD swap chain: each rendered frame in a match makes one generated picture, presented first,
-  // and the rendered frame follows half a rendered frame later from the presenter thread, so the
-  // presentation loop's pacing stays the game's. The loop renders at half the rate (the multiplier).
-  static bool fg_show_generated_only() {
-    // MELEE_FSR_FG_SHOW_GENERATED=1 (tests): only the generated pictures are shown and captured.
-    static const bool on = [] { const char* v = std::getenv("MELEE_FSR_FG_SHOW_GENERATED"); return v && *v == '1'; }();
-    return on;
-  }
-  bool fsr_fg_wanted() const {
-    return opts_.frame_generation_mode > 0 && upscaling_ && upscale_out_.image && fsr::vk_fg_available() && !fsr_fg_failed_;
-  }
-  void update_fsr_frame_generation(bool ui_drawn) {
-    if (!fsr_fg_wanted() || !swap_extent_.width || !swap_extent_.height) {
-      if (fsr_fg_running_ && !fsr_fg_wanted()) release_fsr_frame_generation();
-      fsr_fg_on_ = false;
-      fg_multiplier_.store(1, std::memory_order_relaxed);
+    if (record_copy_) {
+      barrier(f.cmd, sdr, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+      record_capture(target, extent);
       return;
     }
-    const bool sized = fg_out_.image && fg_real_.image && fsr::vk_fg_ready() && fg_out_.width == upscale_w_ && fg_out_.height == upscale_h_ &&
-                       fg_real_.width == swap_extent_.width && fg_real_.height == swap_extent_.height && fg_real_.format == swap_format_;
-    if (!sized) {
-      idle();
-      destroy(fg_out_); destroy(fg_real_);
-      bool made = true;
-      try {
-        fg_out_ = make_image(upscale_w_, upscale_h_, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
-        fg_real_ = make_image(swap_extent_.width, swap_extent_.height, 1, swap_format_, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
-        if (!fg_pool_) {
-          VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-          pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT; pool.queueFamilyIndex = queue_family_;
-          check(vkCreateCommandPool(device_, &pool, nullptr, &fg_pool_), "frame generation pool");
-          VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-          ai.commandPool = fg_pool_; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = kFrames;
-          check(vkAllocateCommandBuffers(device_, &ai, fg_cmds_.data()), "frame generation commands");
-          for (int i = 0; i < kFrames; ++i) {
-            VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; fence.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-            check(vkCreateFence(device_, &fence, nullptr, &fg_fences_[i]), "frame generation fence");
-            VkSemaphoreCreateInfo sem{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-            check(vkCreateSemaphore(device_, &sem, nullptr, &fg_acquired_[i]), "frame generation semaphore");
-          }
-        }
-      } catch (const std::exception& e) {
-        host::log("fsr (vulkan): frame generation images could not be made (%s)", e.what());
-        made = false;
-      }
-      if (!made || !fsr::vk_fg_create(upscale_w_, upscale_h_, width_, height_)) {
-        host::log("fsr (vulkan): frame generation could not start; it stays off this session");
-        fsr_fg_failed_ = true;
-        release_fsr_frame_generation();
-        return;
-      }
-      fsr_fg_prev_frame_ = ~0ull; fsr_fg_interval_ = 0; fsr_fg_last_present_ = 0;
-      if (!fsr_fg_running_)
-        host::log("fsr (vulkan): frame generation 2x (%s) for a %ux%u picture in a %ux%u window",
-                  fsr::vk_fg_provider().empty() ? "AMD FSR" : fsr::vk_fg_provider().c_str(), upscale_w_, upscale_h_, swap_extent_.width, swap_extent_.height);
-      fsr_fg_running_ = true;
+    if (sdr.image) present_scrgb(info, color, sdr);
+    if (f.timers) { vkCmdWriteTimestamp(f.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, f.timers, 2); f.timer_mask |= 4; }
+    VkImageLayout layout = sdr.image ? sdr.layout : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    const bool captured = test_fill < 0 && wants_capture();
+    if (captured) {
+      capture_pending_ = true;
+      raw_barrier(f.cmd, target, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+      layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+      record_capture(target, swap_extent_);
     }
-    // Menus are shown as rendered (the upscaler runs in matches only); so are frames with the
-    // settings panel or a shader preset over them.
-    fsr_fg_on_ = in_match_ && !ui_drawn && opts_.shader_preset.empty();
-    fg_multiplier_.store(fsr_fg_on_ ? 2 : 1, std::memory_order_relaxed);
-  }
-  void release_fsr_frame_generation() {
-    fg_presenter_wait(); fg_presenter_stop();
-    vkDeviceWaitIdle(device_);
-    fsr::vk_fg_destroy();
-    destroy(fg_out_); destroy(fg_real_);
-    if (fsr_fg_running_) host::log("fsr (vulkan): frame generation off");
-    fsr_fg_running_ = fsr_fg_on_ = fsr_fg_generated_ = false;
-    fsr_fg_prev_frame_ = ~0ull;
-    fg_multiplier_.store(1, std::memory_order_relaxed);
-  }
-  // After this frame's upscale: the picture between the previous upscaled picture and this one.
-  void generate_frame() {
-    fsr_fg_generated_ = false;
-    if (!upscaled_now_ || !fsr_fg_on_ || !fg_out_.image || !fg_real_.image) return;
-    if (fg_real_.width != swap_extent_.width || fg_real_.height != swap_extent_.height || fg_real_.format != swap_format_) return;   // a new swapchain: sized next frame
-    Frame_& f = frames_[slot_];
-    barrier(f.cmd, fg_out_, VK_IMAGE_LAYOUT_GENERAL);
-    auto image = [](const Image& i, uint32_t usage) { return fsr::VulkanImage{(uint64_t)(uintptr_t)i.image, (int)i.format, i.width, i.height, usage}; };
-    fsr::VulkanFrameInputs in{};
-    in.command_buffer = f.cmd;
-    in.depth = image(efb_depth_, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-    in.mvec = image(mvec_img_, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-    in.color = image(upscale_out_, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-    in.out = image(fg_out_, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-    in.render_w = fsr_in_w_; in.render_h = fsr_in_h_;
-    in.jitter_x = fsr_jitter_x_; in.jitter_y = fsr_jitter_y_; in.frame_ms = fsr_frame_ms_;
-    in.reset = fsr_fg_prev_frame_ + 1 != (uint64_t)presented_;   // not the frame right after the last generating one
-    fsr_fg_generated_ = fsr::vk_fg_generate(in);
-    fsr_fg_prev_frame_ = presented_;
-    barrier(f.cmd, fg_out_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-  }
-  // The generated picture is presented: the rendered one follows halfway to the next (the cadence
-  // measured at these presents, at most 50 ms apart); with V-Sync, half a refresh early, so it is
-  // shown at the blank nearest halfway.
-  void post_rendered_frame() {
-    const double shown = host::now_seconds();
-    if (fsr_fg_last_present_ > 0) {
-      const double gap = shown - fsr_fg_last_present_;
-      if (gap > 0 && gap < 0.1) fsr_fg_interval_ = fsr_fg_interval_ > 0 ? fsr_fg_interval_ * 0.9 + gap * 0.1 : gap;
-    }
-    fsr_fg_last_present_ = shown;
-    const double halfway = shown + 0.5 * std::min(fsr_fg_interval_, 0.05);
-    const double hz = vrr_nominal_hz_ > 0 ? vrr_nominal_hz_ : 60.0;
-    fg_presenter_post(present_mode_ == VK_PRESENT_MODE_FIFO_KHR ? halfway - 0.5 / std::max(hz, 30.0) : halfway, slot_);
-    ++fsr_fg_shown_;
-    if (fsr_fg_shown_ % 600 == 0)
-      host::log("fsr (vulkan): frame generation, %llu generated frames shown, rendered frames %.2f ms apart",
-                (unsigned long long)fsr_fg_shown_, fsr_fg_interval_ * 1000.0);
-  }
-  // The presenter thread: the only queue and swapchain user between fg_presenter_post and the end of
-  // its present; the game thread waits for it (fg_presenter_wait) before using either.
-  void fg_presenter_wait() {
-    if (!fg_presenter_.joinable()) return;
-    std::unique_lock<std::mutex> lock(fg_mutex_);
-    fg_cv_.wait(lock, [&] { return !fg_pending_; });
-    if (fg_dirty_) { fg_dirty_ = false; swapchain_dirty_ = true; }
-  }
-  void fg_presenter_post(double due, int slot) {
-    if (!fg_presenter_.joinable()) { fg_quit_ = false; fg_presenter_ = std::thread([this] { fg_presenter_run(); }); }
-    { std::lock_guard<std::mutex> lock(fg_mutex_); fg_due_ = due; fg_slot_ = slot; fg_pending_ = true; }
-    fg_cv_.notify_all();
-  }
-  void fg_presenter_stop() {
-    if (!fg_presenter_.joinable()) return;
-    { std::lock_guard<std::mutex> lock(fg_mutex_); fg_quit_ = true; }
-    fg_cv_.notify_all();
-    fg_presenter_.join();
-  }
-  void fg_presenter_run() {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-    for (;;) {
-      double due; int slot;
-      {
-        std::unique_lock<std::mutex> lock(fg_mutex_);
-        fg_cv_.wait(lock, [&] { return fg_pending_ || fg_quit_; });
-        if (!fg_pending_) break;   // asked to stop with nothing left to present
-        due = fg_due_; slot = fg_slot_;
-      }
-      const bool dirty = !present_rendered(slot, due, timer);
-      {
-        std::lock_guard<std::mutex> lock(fg_mutex_);
-        if (dirty) fg_dirty_ = true;
-        fg_pending_ = false;
-      }
-      fg_cv_.notify_all();
-    }
-    if (timer) CloseHandle(timer);
-  }
-  // fg_real_ into the next swapchain image, presented at `due`. False: the swapchain needs making again.
-  bool present_rendered(int slot, double due, HANDLE timer) {
-    uint32_t index = 0;
-    VkResult r = vkAcquireNextImageKHR(device_, swapchain_, 100000000ull, fg_acquired_[slot], VK_NULL_HANDLE, &index);
-    if (r == VK_TIMEOUT || r == VK_NOT_READY) return true;   // no image in time: this rendered frame is not shown
-    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return false;
-    vkWaitForFences(device_, 1, &fg_fences_[slot], VK_TRUE, UINT64_MAX);
-    vkResetFences(device_, 1, &fg_fences_[slot]);
-    const VkCommandBuffer cmd = fg_cmds_[slot];
-    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS) return false;
-    raw_barrier(cmd, swap_images_[index], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    VkImageCopy region{};
-    region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; region.dstSubresource = region.srcSubresource;
-    region.extent = {fg_real_.width, fg_real_.height, 1};
-    vkCmdCopyImage(cmd, fg_real_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, swap_images_[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-    raw_barrier(cmd, swap_images_[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) return false;
-    const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
-    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    submit.waitSemaphoreCount = 1; submit.pWaitSemaphores = &fg_acquired_[slot]; submit.pWaitDstStageMask = &wait_stage;
-    submit.commandBufferCount = 1; submit.pCommandBuffers = &cmd;
-    submit.signalSemaphoreCount = 1; submit.pSignalSemaphores = &swap_done_[index];
-    if (vkQueueSubmit(queue_, 1, &submit, fg_fences_[slot]) != VK_SUCCESS) return false;
-    for (;;) {
-      const double remaining = due - host::now_seconds();
-      if (remaining <= 0) break;
-      if (timer && remaining > 0.0004) {
-        LARGE_INTEGER t; t.QuadPart = -(LONGLONG)((remaining - 0.0002) * 1e7);
-        if (SetWaitableTimer(timer, &t, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, INFINITE);
-        else SwitchToThread();
-      } else YieldProcessor();
-    }
-    VkPresentInfoKHR p{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
-    p.waitSemaphoreCount = 1; p.pWaitSemaphores = &swap_done_[index];
-    p.swapchainCount = 1; p.pSwapchains = &swapchain_; p.pImageIndices = &index;
-    r = vkQueuePresentKHR(queue_, &p);
-    return r == VK_SUCCESS;   // anything else (out of date, suboptimal, exclusive fullscreen lost): made again by the game thread
-  }
-#endif
-
-  // ---- AMD FSR (Windows: AMD's Vulkan DLLs, gx_fsr_vk.cpp) ----
-  // Follows the Upscaling setting each frame, as configure_dlss does on Direct3D 12: the render scale is
-  // the smallest EFB multiple whose 640x480 picture reaches the mode's render size for the picture's
-  // size in the window; Native AA keeps the player's own scale and anti-aliases the EFB in place.
-  void configure_upscaler() {
-#ifdef _WIN32
-    if (!fsr_tried_ && fsr::is_fsr_mode(opts_.dlss_mode)) {
-      fsr_tried_ = true;
-      wchar_t module[MAX_PATH]{};
-      const DWORD length = GetModuleFileNameW(nullptr, module, MAX_PATH);
-      if (length > 0 && length < MAX_PATH) {
-        const std::wstring dir = std::filesystem::path(module).parent_path().wstring();
-        const fsr::VulkanDevice d{device_, physical_, (void*)vkGetDeviceProcAddr};
-        fsr::vk_init(dir, d);
-      }
-    }
-    const int mode = opts_.dlss_mode;
-    const bool want = fsr::is_fsr_mode(mode) && fsr::vk_available();
-    if (!want) {
-      if (upscaling_) {
-        idle();
-        upscaling_ = false; forced_scale_ = 0; upscaled_now_ = false;
-        retire(upscale_out_);
-        rebuild_efb();
-        host::log("fsr (vulkan): off (native rendering at EFB x%d)", scale_);
-      }
-      return;
-    }
-    const float aspect = presented_aspect(opts_, client_w_, client_h_, true);
-    int out_w = client_w_, out_h = (int)std::lround(client_w_ / aspect);
-    if (out_h > client_h_) { out_h = client_h_; out_w = (int)std::lround(client_h_ * aspect); }
-    const bool in_place = fsr::is_in_place(mode);
-    int scale;
-    if (in_place) {
-      const int saved = forced_scale_;
-      forced_scale_ = 0; scale = pick_scale(); forced_scale_ = saved;
-      out_w = EFB_WIDTH * scale; out_h = EFB_HEIGHT * scale;
-    } else {
-      uint32_t rw = 0, rh = 0;
-      fsr::render_size_for(mode, (uint32_t)out_w, (uint32_t)out_h, &rw, &rh);
-      scale = std::max(1, (int)std::ceil(std::max(rw / 640.0, rh / 480.0)));
-      while (scale > 1 && (640 * scale > out_w || 480 * scale > out_h)) --scale;
-      if (640 * scale > out_w || 480 * scale > out_h) {
-        if (!upscale_logged_) { upscale_logged_ = true; host::log("fsr (vulkan): the window is smaller than the native picture; staying native"); }
-        return;
-      }
-    }
-    if (upscaling_ && upscale_mode_ == mode && (int)upscale_w_ == out_w && (int)upscale_h_ == out_h && forced_scale_ == scale) return;
-    idle();
-    if (!fsr::vk_set_options(mode, (uint32_t)out_w, (uint32_t)out_h)) { opts_.dlss_mode = 0; return; }
-    retire(upscale_out_);
-    try {
-      upscale_out_ = make_image((uint32_t)out_w, (uint32_t)out_h, 1, VK_FORMAT_R8G8B8A8_UNORM,
-                                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
-    } catch (const std::exception& e) {
-      host::log("fsr (vulkan): the output image could not be made (%s); staying native", e.what());
-      upscale_out_ = Image{}; opts_.dlss_mode = 0; return;
-    }
-    upscaling_ = true; upscale_in_place_ = in_place; upscale_mode_ = mode; upscale_w_ = (uint32_t)out_w; upscale_h_ = (uint32_t)out_h;
-    forced_scale_ = scale; upscale_reset_ = true; last_poses_.clear();
-    rebuild_efb();   // the render scale, single-sample targets, and the motion and HUD targets
-    host::log("fsr (vulkan): %s, render %dx%d (EFB x%d) -> output %dx%d", fsr::mode_name(mode),
-              in_place ? out_w : 640 * scale, in_place ? out_h : 480 * scale, scale, out_w, out_h);
-#endif
-  }
-  // In a match the upscaler rebuilds the picture from the jittered EFB, depth and motion; menus are
-  // presented from the EFB as rendered (as on Direct3D 12).
-  void upscale(const EfbCopy& c, int test_fill) {
-    upscaled_now_ = false;
-#ifdef _WIN32
-    if (!upscaling_ || !in_match_ || test_fill >= 0 || !upscale_out_.image || !mvec_img_.image) return;
-    if (!upscale_in_place_ && (c.src_x || c.src_y)) return;   // FSR reads from the image's origin
-    Frame_& f = frames_[slot_];
-    barrier(f.cmd, mvec_img_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    barrier(f.cmd, hud_img_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    barrier(f.cmd, upscale_out_, VK_IMAGE_LAYOUT_GENERAL);
-    const double now = host::now_seconds();
-    const float frame_ms = fsr_last_time_ > 0 ? (float)((now - fsr_last_time_) * 1000.0) : 0.0f;
-    fsr_last_time_ = now;
-    // MELEE_FSR_JITTER_SIGN (tests): the jitter convention, as on Direct3D 12 (gx_d3d12.cpp).
-    static const float jitter_sign = [] { const char* v = std::getenv("MELEE_FSR_JITTER_SIGN"); return v && *v ? (float)std::atof(v) : -1.0f; }();
-    auto image = [](const Image& i, uint32_t usage) { return fsr::VulkanImage{(uint64_t)(uintptr_t)i.image, (int)i.format, i.width, i.height, usage}; };
-    fsr::VulkanInputs in{};
-    in.command_buffer = f.cmd;
-    in.color = image(efb_color_, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-    in.depth = image(efb_depth_, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-    in.mvec = image(mvec_img_, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-    in.out = image(upscale_out_, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-    in.in_w = upscale_in_place_ ? width_ : std::min<uint32_t>(c.src_w * scale_, width_);
-    in.in_h = upscale_in_place_ ? height_ : std::min<uint32_t>(c.src_h * scale_, height_);
-    in.jitter_x = jitter_sign * jitter_x_ * opts_.dlss_jitter_sign;
-    in.jitter_y = jitter_sign * jitter_y_ * opts_.dlss_jitter_sign;
-    in.frame_ms = frame_ms;
-    in.reset = upscale_reset_;
-    upscale_reset_ = false;
-    upscaled_now_ = fsr::vk_evaluate(in);
-    fsr_in_w_ = in.in_w; fsr_in_h_ = in.in_h; fsr_jitter_x_ = in.jitter_x; fsr_jitter_y_ = in.jitter_y; fsr_frame_ms_ = frame_ms;
-    barrier(f.cmd, upscale_out_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-#else
-    (void)c; (void)test_fill;
-#endif
+    if (sdr.image) sdr.layout = layout;
+    else raw_barrier(f.cmd, target, layout, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
   }
 
-  // ---- Shader presets (user_shader.h) ----
-  // The preset's filter chain for the chosen preset (made, swapped or let go by user_shader), and the
-  // source image at the picture's size. False: no preset, or it cannot run (its status says why).
-  bool prepare_shader(const EfbCopy& c) {
-    const user_shader::VulkanDevice device{instance_, physical_, device_, queue_, (void*)vkGetInstanceProcAddr};
-    const bool on = user_shader::vk_prepare(device, opts_.shader_preset,
-                                            [](void* self) { static_cast<VulkanBackend*>(self)->idle(); }, this);
-    if (!on || !present_plain_rgba_) return false;
-    const uint32_t sw = std::max(c.src_w, 1u), sh = (uint32_t)std::max(std::lround((double)c.src_h * c.y_scale), 1L);
-    if (!shader_source_.image || shader_source_.width != sw || shader_source_.height != sh) {
-      retire(shader_source_);
-      try {
-        shader_source_ = make_image(sw, sh, 1, VK_FORMAT_R8G8B8A8_UNORM,
-                                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                                    VK_IMAGE_ASPECT_COLOR_BIT);
-      } catch (const std::exception& e) {
-        host::log("shaders: the picture texture could not be made (%s); the preset is off this frame", e.what());
-        shader_source_ = Image{};
-        return false;
-      }
-    }
-    return true;
-  }
-  void draw_shader_source(const EfbCopy& c, int w, int h) {
-    Frame_& f = frames_[slot_];
-    barrier(f.cmd, shader_source_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    VkRenderingAttachmentInfo a{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-    a.imageView = shader_source_.view; a.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; a.storeOp = VK_ATTACHMENT_STORE_OP_STORE; a.clearValue.color = {{0, 0, 0, 1}};
-    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
-    ri.renderArea = {{0, 0}, {shader_source_.width, shader_source_.height}}; ri.layerCount = 1; ri.colorAttachmentCount = 1; ri.pColorAttachments = &a;
-    vkCmdBeginRendering(f.cmd, &ri);
-    const VkRect2D sc{{0, 0}, {shader_source_.width, shader_source_.height}};
-    vkCmdSetScissor(f.cmd, 0, 1, &sc);
-    const VkExtent2D into{shader_source_.width, shader_source_.height};
-    present_picture(c, w, h, &into);
-#ifdef GX_PC_SETTINGS
-    // The Coming soon stickers, into the picture before the preset draws it (coming_soon_overlay.h).
-    if (settings_ui_ready() && imgui_picture_pipeline_ != VK_NULL_HANDLE) {
-      ImDrawData data;
-      if (coming_soon_overlay::picture_draw_data(&data, (float)shader_source_.width, (float)shader_source_.height))
-        ImGui_ImplVulkan_RenderDrawData(&data, f.cmd, imgui_picture_pipeline_);
-    }
-#endif
-    vkCmdEndRendering(f.cmd);
-    barrier(f.cmd, shader_source_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  void present_scrgb(const VkRenderingInfo& info, VkRenderingAttachmentInfo& color, Image& sdr) {
+    // Convert the finished SDR picture after all sampling and blending. Captures read the SDR image.
+    const VkCommandBuffer cmd = frames_[slot_].cmd;
+    const VkImage target = swap_images_[image_index_];
+    barrier(cmd, sdr, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    raw_barrier(cmd, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    color.imageView = swap_views_[image_index_];
+    color.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    vkCmdBeginRendering(cmd, &info);
+    VkViewport viewport{0, 0, float(swap_extent_.width), float(swap_extent_.height), 0, 1};
+    vkCmdSetViewport(cmd, 0, 1, &viewport);
+    vkCmdSetScissor(cmd, 0, 1, &info.renderArea);
+    BlitConstants constants{};
+    constants.box[0] = desktop_white_scale_;
+    blit(cmd, scrgb_pipeline_, sdr, nearest_, constants);
+    vkCmdEndRendering(cmd);
+    raw_barrier(cmd, target, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
   }
 
-  // ---- Menu video backgrounds and border art (video_background.h) ----
+  // ---- Border art ----
   // The slot's image holds the newest published frame (BGRA, as the decoder writes it); a new size
   // makes a new image (the old one goes when this frame slot comes round again).
-  Image* update_video_image(const std::shared_ptr<const video_bg::Frame>& frame, int slot) {
-    if (!frame || slot < 0 || slot >= video_bg::kVideoSlots || frame->bgra.empty() || !frame->width || !frame->height) return nullptr;
+  Image* update_video_image(const std::shared_ptr<const border_art::Frame>& frame, bool css) {
+    if (!frame || frame->bgra.empty() || !frame->width || !frame->height) return nullptr;
     if ((uint64_t)frame->width * frame->height * 4 > frame->bgra.size()) return nullptr;
-    Image& img = video_images_[slot];
+    Image& img = video_images_[css];
     if (!img.image || img.width != frame->width || img.height != frame->height) {
       retire(img);
       try {
         img = make_image(frame->width, frame->height, 1, VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
       } catch (const std::exception& e) {
-        video_bg::report_backend_failure(slot, std::string("Vulkan video texture creation failed: ") + e.what());
+        border_art::report_backend_failure(std::string("Vulkan video texture creation failed: ") + e.what());
         img = Image{};
         return nullptr;
       }
-      video_frame_[slot] = nullptr;
+      video_frames_[css].reset();
     }
-    // A new frame object or a new serial: the decoder published another picture.
-    if (video_frame_[slot] != frame.get() || video_serial_[slot] != frame->serial) {
+    // A new immutable frame object: the decoder published another picture.
+    if (video_frames_[css] != frame) {
       upload_level(img, 0, frame->width, frame->height, frame->bgra.data());
       finish_upload(img);
-      video_frame_[slot] = frame.get();
-      video_serial_[slot] = frame->serial;
-      video_keep_[slot] = frame;   // keeps the address from being reused by a later frame
+      video_frames_[css] = frame;
     }
     img.used = sequence_;
     return &img;
   }
-  // The blit pipeline for drawing into the EFB itself (its colour and depth formats and sample count).
-  VkPipeline efb_blit_pipeline() {
-    if (efb_blit_ && efb_blit_samples_ == samples_ && efb_blit_upscale_ == upscaling_) return efb_blit_;
-    if (efb_blit_) { idle(); vkDestroyPipeline(device_, efb_blit_, nullptr); efb_blit_ = VK_NULL_HANDLE; }
-    VkPipelineShaderStageCreateInfo stages[2]{};
-    stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, blit_vs_, "main", nullptr};
-    stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, blit_ps_, "main", nullptr};
-    VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    VkPipelineColorBlendAttachmentState blend{}; blend.colorWriteMask = 0xF;
-    try {
-      efb_blit_ = build_pipeline(stages, vi, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE, blend,
-                                 false, false, VK_COMPARE_OP_ALWAYS, blit_layout_, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_D32_SFLOAT, samples_,
-                                 upscaling_, 0, 0);
-      efb_blit_samples_ = samples_; efb_blit_upscale_ = upscaling_;
-    } catch (const std::exception& e) {
-      host::log("%s (video background layer)", e.what());
-      efb_blit_ = VK_NULL_HANDLE;
-    }
-    return efb_blit_;
-  }
-  // The decoded menu frame over the screen region of the EFB. The decoder's rows run the other way
-  // from this blit's V, so V is flipped, as on Direct3D (the same constants: both blits put the
-  // first vertex row at the top).
-  void draw_video_background(const std::shared_ptr<const video_bg::Frame>& frame, int slot, const EfbCopy& screen) {
-    Image* video = update_video_image(frame, slot);
+  void draw_video_background(const std::shared_ptr<const border_art::Frame>& frame, const EfbCopy& screen) {
+    Image* video = update_video_image(frame, true);
     if (!video) return;
-    VkPipeline p = efb_blit_pipeline();
-    if (!p) return;
+    if (!efb_blit_) {
+      try { efb_blit_ = blit_pipeline(VK_FORMAT_R8G8B8A8_UNORM, VK_NULL_HANDLE, true); }
+      catch (const std::exception& e) { host::log("character select video: %s", e.what()); return; }
+    }
     begin_efb();
     Frame_& f = frames_[slot_];
     VkViewport vp{float(screen.src_x * scale_), float(screen.src_y * scale_), float(screen.src_w * scale_), float(screen.src_h * scale_), 0, 1};
@@ -3152,184 +3027,114 @@ class VulkanBackend final : public Backend {
     BlitConstants k{};
     k.rect[0] = 1; k.rect[1] = -1; k.rect[2] = 0; k.rect[3] = 1;
     k.kind[0] = 1;   // opaque: the backdrop is the bottom layer
-    blit(f.cmd, p, *video, linear_, k);
+    blit(f.cmd, efb_blit_, *video, linear_, k);
     bound_pipeline_ = VK_NULL_HANDLE;   // the next game draw binds its own
-  }
-  // The Arena card into the EFB at the native select's mark, under the coins and hands
-  // (arena_panel::under_hand_draw_data): the screen copy's rectangle is the window's game picture.
-  // Its own pass with the colour target alone (the EFB pass may carry depth, motion vectors and
-  // the HUD mask, which ImGui's pipeline does not write); the next game draw begins the EFB again.
-  void draw_under_hand(const EfbCopy& screen) {
-#ifdef GX_PC_SETTINGS
-    if (!settings_ui_ready() || lab_skip_scene_) return;
-    const VkPipeline p = card_pipeline();
-    if (p == VK_NULL_HANDLE) return;
-    ImDrawData data;
-    if (!arena_panel::under_hand_draw_data(&data, float(screen.src_x * scale_), float(screen.src_y * scale_), float(screen.src_w * scale_),
-                                           float(screen.src_h * scale_), (float)width_, (float)height_))
-      return;
-    end_efb();
-    Frame_& f = frames_[slot_];
-    barrier(f.cmd, efb_color_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    const bool msaa = samples_ != VK_SAMPLE_COUNT_1_BIT;
-    if (msaa) barrier(f.cmd, msaa_color_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-    color.imageView = msaa ? msaa_color_.view : efb_color_.view; color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    color.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    if (msaa) {
-      color.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT; color.resolveImageView = efb_color_.view;
-      color.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    }
-    VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
-    info.renderArea = {{0, 0}, {width_, height_}}; info.layerCount = 1;
-    info.colorAttachmentCount = 1; info.pColorAttachments = &color;
-    vkCmdBeginRendering(f.cmd, &info);
-    ImGui_ImplVulkan_RenderDrawData(&data, f.cmd, p);
-    vkCmdEndRendering(f.cmd);
-    bound_pipeline_ = VK_NULL_HANDLE;   // the next game draw binds its own
-    if (!under_hand_logged_) {
-      under_hand_logged_ = true;
-      host::log("arena panel: the card is drawn into the picture under the hands (Vulkan)");
-    }
-#else
-    (void)screen;
-#endif
   }
   // Border art across the window through the shared present shader (its art_frame: the picture's
   // rectangle casts a soft shadow on the art), with the Direct3D renderers' constants.
-  // clip: draw only there (the bars, when a shader preset cleared the window); null: the window.
-  void present_border(const Image& texture, const video_bg::Frame& art, bool reversed, int w, int h, const VkRect2D* clip = nullptr) {
+  void present_border(const Image& texture, const border_art::Frame& art, bool reversed, int w, int h) {
     Frame_& f = frames_[slot_];
     const float window = (float)w / std::max((float)h, 1.0f), shape = (float)art.width / std::max((float)art.height, 1.0f);
     const float sx = shape > window ? window / shape : 1.0f, sy = shape > window ? 1.0f : shape / window;
-    const float aspect = presented_aspect(opts_, w, h, frame_widenable_);
+    const float aspect = presented_aspect(opts_, frame_widescreen_aspect_);
     float pw = (float)w, ph = pw / aspect;
     if (ph > (float)h) { ph = (float)h; pw = ph * aspect; }
     const float px = ((float)w - pw) * 0.5f, py = ((float)h - ph) * 0.5f;
-    const float k[28] = {sx, reversed ? -sy : sy, (1.0f - sx) * 0.5f, reversed ? 1.0f - (1.0f - sy) * 0.5f : (1.0f - sy) * 0.5f,
-                         1.0f / art.width, 1.0f / art.height, 0.0f, 0.0f,
-                         1.0f, 1.0f, 0.0f, 0.0f,
-                         1.0f, 1.0f, 0.0f, 0.0f,
-                         1.0f, 1.0f, 1.0f, 0.0f,
-                         px, py, px + pw, py + ph,
-                         std::clamp(std::max(px, py) * 0.6f, 12.0f, 160.0f), 0.0f, 0.0f, opts_.border_edge ? 1.0f : 0.0f};
+    const PresentConstants constants{{sx, reversed ? -sy : sy, (1.0f - sx) * 0.5f,
+                                      reversed ? 1.0f - (1.0f - sy) * 0.5f : (1.0f - sy) * 0.5f},
+                                     {}, {1, 1}, {px, py, px + pw, py + ph},
+                                     opts_.border_edge ? std::clamp(std::max(px, py) * 0.6f, 12.0f, 160.0f) : 0.0f};
     VkViewport vp{0, 0, (float)w, (float)h, 0, 1};
-    VkRect2D sc = clip ? *clip : VkRect2D{{0, 0}, swap_extent_};
+    VkRect2D sc = VkRect2D{{0, 0}, swap_extent_};
     vkCmdSetViewport(f.cmd, 0, 1, &vp);
     vkCmdSetScissor(f.cmd, 0, 1, &sc);
-    const VkDeviceSize align = std::max<VkDeviceSize>(limits_.minUniformBufferOffsetAlignment, 16);
-    const VkDeviceSize at = ring_alloc(sizeof k, align);
-    std::memcpy(f.ring.mapped + at, k, sizeof k);
-    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    ai.descriptorPool = f.pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &present_set_layout_;
-    VkDescriptorSet set; check(vkAllocateDescriptorSets(device_, &ai, &set), "border descriptors");
-    VkDescriptorBufferInfo ub{f.ring.buffer, 0, sizeof k};
-    VkDescriptorImageInfo img[4] = {{VK_NULL_HANDLE, texture.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-                                    {VK_NULL_HANDLE, texture.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-                                    {VK_NULL_HANDLE, white_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-                                    {VK_NULL_HANDLE, efb_depth_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
-    VkDescriptorImageInfo smp{linear_, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
-    VkWriteDescriptorSet wr[6]{};
-    for (auto& x : wr) x.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, x.dstSet = set, x.descriptorCount = 1;
-    wr[0].dstBinding = 0; wr[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC; wr[0].pBufferInfo = &ub;
-    for (uint32_t i = 0; i < 4; ++i) { wr[1 + i].dstBinding = 1 + i; wr[1 + i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; wr[1 + i].pImageInfo = &img[i]; }
-    wr[5].dstBinding = 5; wr[5].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER; wr[5].pImageInfo = &smp;
-    vkUpdateDescriptorSets(device_, 6, wr, 0, nullptr);
-    vkCmdBindPipeline(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, present_plain_);
-    const uint32_t offset = (uint32_t)at;
-    vkCmdBindDescriptorSets(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, present_layout_, 0, 1, &set, 1, &offset);
-    vkCmdDraw(f.cmd, 3, 1, 0, 0);
+    draw_present(texture.view, constants);
   }
 
-  // ---- The shared present pass: averaging box, sharpening, colour sliders, ambient occlusion and
-  // the CRT model, the same shader and constants as the Direct3D 12 renderer (present_shader.h). ----
   void create_present_pass() {
     try {
       const std::string plain = kPresentShader;
-      const std::string crt = plain + kPresentCrtTap + kCrtShader + kPresentCrtMain;
       present_vs_ = module(spirv_for(plain, true, "VS", true));
       present_ps_ = module(spirv_for(plain, false, "PS", true));
-      present_crt_ps_ = module(spirv_for(crt, false, "PS_CRT", true));
     } catch (const std::exception& e) {
       host::log("vulkan: the present shader did not compile (%s); plain present only", e.what());
       return;
     }
-    VkDescriptorSetLayoutBinding b[6]{};
-    b[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-    for (uint32_t i = 1; i <= 4; ++i) b[i] = {i, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-    b[5] = {5, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    const VkDescriptorSetLayoutBinding b[] = {
+      {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+      {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+      {2, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+    };
     VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    li.bindingCount = 6; li.pBindings = b;
+    li.bindingCount = 3; li.pBindings = b;
     check(vkCreateDescriptorSetLayout(device_, &li, nullptr, &present_set_layout_), "present layout");
     VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pl.setLayoutCount = 1; pl.pSetLayouts = &present_set_layout_;
     check(vkCreatePipelineLayout(device_, &pl, nullptr, &present_layout_), "present pipeline layout");
+    present_plain_ = window_present_pipeline();
+  }
+
+  VkPipeline window_present_pipeline() {
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineColorBlendAttachmentState blend{}; blend.colorWriteMask = 0xF;
-    for (int crt = 0; crt < 2; ++crt) {
-      VkPipelineShaderStageCreateInfo st[2]{};
-      st[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, present_vs_, "VS", nullptr};
-      st[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, crt ? present_crt_ps_ : present_ps_,
-               crt ? "PS_CRT" : "PS", nullptr};
-      (crt ? present_crt_ : present_plain_) = build_pipeline(st, vi, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE,
-                                                             blend, false, false, VK_COMPARE_OP_ALWAYS, present_layout_, swap_format_, VK_FORMAT_UNDEFINED);
-      if (!crt)   // the shader preset's source image
-        present_plain_rgba_ = build_pipeline(st, vi, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE,
-                                             blend, false, false, VK_COMPARE_OP_ALWAYS, present_layout_, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED);
-    }
+    VkPipelineShaderStageCreateInfo st[2]{};
+    st[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, present_vs_, "VS", nullptr};
+    st[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, present_ps_, "PS", nullptr};
+    return build_pipeline(st, vi, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE,
+                          blend, false, false, VK_COMPARE_OP_ALWAYS, present_layout_, draw_format_, VK_FORMAT_UNDEFINED);
   }
-  // `into`: drawn into the shader preset's source image instead (its own size, no CRT model: a preset
-  // takes the CRT model's place, as on Direct3D 12).
-  void present_picture(const EfbCopy& c, int w, int h, const VkExtent2D* into = nullptr) {
+
+  void update_draw_format(VkFormat format) {
+    if (draw_format_ == format) return;
+    draw_format_ = format;
+    if (present_pipeline_) {
+      vkDestroyPipeline(device_, present_pipeline_, nullptr);
+      present_pipeline_ = blit_pipeline(draw_format_);
+    }
+    if (present_plain_) {
+      vkDestroyPipeline(device_, present_plain_, nullptr);
+      present_plain_ = window_present_pipeline();
+    }
+#ifdef GX_PC_SETTINGS
+    if (settings_ready_) {
+      const auto pipeline = settings_pipeline_info();
+      ImGui_ImplVulkan_CreateMainPipeline(&pipeline);
+    }
+#endif
+  }
+  void present_picture(const EfbCopy& c, int w, int h) {
     Frame_& f = frames_[slot_];
-    const float src_h_lines = (float)c.src_h * c.y_scale;
-    const float aspect = presented_aspect(opts_, w, h, frame_widenable_);
+    const float aspect = presented_aspect(opts_, frame_widescreen_aspect_);
     float vw = (float)w, vh = (float)w / aspect;
     if (vh > h) { vh = (float)h; vw = h * aspect; }
-    if (into) { vw = (float)into->width; vh = (float)into->height; }
-    const bool crt_on = opts_.crt_filter != 0 && !into;
-    const CrtLook crt = crt_look(crt_on ? opts_.crt_filter : 0, opts_.crt_curve);
-    CrtFit fit{vh, 0.0f, src_h_lines};
-    if (crt_on) fit = crt_fit(vh, src_h_lines);
-    VkViewport vp{into ? 0.0f : (w - vw) * 0.5f, into ? 0.0f : (h - vh) * 0.5f, vw, vh, 0, 1};
-    if (crt_on) { vp.x = std::floor(vp.x); vp.y = std::floor(vp.y); }
+    VkViewport vp{(w - vw) * 0.5f, (h - vh) * 0.5f, vw, vh, 0, 1};
     vkCmdSetViewport(f.cmd, 0, 1, &vp);
-    // Upscaled: the upscaler's image is the picture region alone (or, in place, the whole EFB), and pixels a
-    // flat 2D draw wrote this frame (HUD, text, tags) come from this frame's own render (box.z), mapped
-    // from output uv to EFB uv (hudr), as the Direct3D 12 present pass does.
-    const bool up = upscaled_now_ && upscale_out_.image;
-    const bool fills = up && !upscale_in_place_;
-    const Image& source = up ? upscale_out_ : efb_color_;
-    float k[28] = {fills ? 1.0f : (float)c.src_w / EFB_WIDTH, fills ? 1.0f : (float)c.src_h / EFB_HEIGHT,
-                   fills ? 0.0f : (float)c.src_x / EFB_WIDTH, fills ? 0.0f : (float)c.src_y / EFB_HEIGHT,
-                   1.0f / std::max((float)source.width, 1.0f), 1.0f / std::max((float)source.height, 1.0f), std::clamp(opts_.sharpness, 0.0f, 1.0f), 0.0f,
-                   1.0f, 1.0f, up ? 1.0f : 0.0f, 0.0f,
-                   fills ? (float)c.src_w / EFB_WIDTH : 1.0f, fills ? (float)c.src_h / EFB_HEIGHT : 1.0f,
-                   fills ? (float)c.src_x / EFB_WIDTH : 0.0f, fills ? (float)c.src_y / EFB_HEIGHT : 0.0f,
-                   opts_.brightness, opts_.contrast, opts_.vibrance, opts_.screen_space_ao,
-                   crt.scan, crt.mask, crt.curve, std::max(fit.lines, 1.0f),
-                   (float)c.src_w, vh / std::max(fit.lines, 1.0f), crt.halation, fit.shift};
-    k[8] = (float)std::clamp((int)std::lround((fills ? (double)source.width : (double)c.src_w * scale_) / std::max(vw, 1.0f)), 1, 4);
-    k[9] = (float)std::clamp((int)std::lround((fills ? (double)source.height : (double)c.src_h * scale_) / std::max(vh, 1.0f)), 1, 4);
+    PresentConstants constants{{(float)c.src_w / EFB_WIDTH, (float)c.src_h / EFB_HEIGHT,
+                                (float)c.src_x / EFB_WIDTH, (float)c.src_y / EFB_HEIGHT},
+                               {1.0f / std::max((float)efb_color_.width, 1.0f), 1.0f / std::max((float)efb_color_.height, 1.0f)}};
+    constants.taps[0] = (float)std::clamp((int)std::lround((double)c.src_w * scale_ / std::max(vw, 1.0f)), 1, 4);
+    constants.taps[1] = (float)std::clamp((int)std::lround((double)c.src_h * scale_ / std::max(vh, 1.0f)), 1, 4);
+    draw_present(efb_color_.view, constants);
+  }
+
+  void draw_present(VkImageView view, const PresentConstants& constants) {
+    Frame_& f = frames_[slot_];
     const VkDeviceSize align = std::max<VkDeviceSize>(limits_.minUniformBufferOffsetAlignment, 16);
-    const VkDeviceSize at = ring_alloc(sizeof k, align);
-    std::memcpy(f.ring.mapped + at, k, sizeof k);
+    const VkDeviceSize at = ring_alloc(sizeof constants, align);
+    std::memcpy(f.ring.mapped + at, &constants, sizeof constants);
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     ai.descriptorPool = f.pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &present_set_layout_;
     VkDescriptorSet set; check(vkAllocateDescriptorSets(device_, &ai, &set), "present descriptors");
-    VkDescriptorBufferInfo ub{f.ring.buffer, 0, sizeof k};
-    VkDescriptorImageInfo img[4] = {{VK_NULL_HANDLE, source.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-                                    {VK_NULL_HANDLE, efb_color_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-                                    {VK_NULL_HANDLE, up ? hud_img_.view : white_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-                                    {VK_NULL_HANDLE, efb_depth_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+    VkDescriptorBufferInfo ub{f.ring.buffer, 0, sizeof constants};
+    VkDescriptorImageInfo img{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkDescriptorImageInfo smp{linear_, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
-    VkWriteDescriptorSet wr[6]{};
+    VkWriteDescriptorSet wr[3]{};
     for (auto& x : wr) x.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, x.dstSet = set, x.descriptorCount = 1;
     wr[0].dstBinding = 0; wr[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC; wr[0].pBufferInfo = &ub;
-    for (uint32_t i = 0; i < 4; ++i) { wr[1 + i].dstBinding = 1 + i; wr[1 + i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; wr[1 + i].pImageInfo = &img[i]; }
-    wr[5].dstBinding = 5; wr[5].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER; wr[5].pImageInfo = &smp;
-    vkUpdateDescriptorSets(device_, 6, wr, 0, nullptr);
-    vkCmdBindPipeline(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, crt_on ? present_crt_ : into ? present_plain_rgba_ : present_plain_);
+    wr[1].dstBinding = 1; wr[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; wr[1].pImageInfo = &img;
+    wr[2].dstBinding = 2; wr[2].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER; wr[2].pImageInfo = &smp;
+    vkUpdateDescriptorSets(device_, 3, wr, 0, nullptr);
+    vkCmdBindPipeline(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, present_plain_);
     const uint32_t offset = (uint32_t)at;
     vkCmdBindDescriptorSets(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, present_layout_, 0, 1, &set, 1, &offset);
     vkCmdDraw(f.cmd, 3, 1, 0, 0);
@@ -3352,33 +3157,27 @@ class VulkanBackend final : public Backend {
     }
     return false;
   }
-  void record_capture(VkImage target) {
+  void record_capture(VkImage target, VkExtent2D extent) {
     Frame_& f = frames_[slot_];
-    const VkDeviceSize bytes = VkDeviceSize(swap_extent_.width) * swap_extent_.height * 4;
+    const VkDeviceSize bytes = VkDeviceSize(extent.width) * extent.height * 4;
     if (capture_buffer_.size < bytes) {
       if (capture_buffer_.buffer) { idle(); vkDestroyBuffer(device_, capture_buffer_.buffer, nullptr); vkFreeMemory(device_, capture_buffer_.memory, nullptr); }
-      capture_buffer_ = mapped_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+      capture_buffer_ = mapped_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, false, VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
     }
-    raw_barrier(f.cmd, target, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    VkBufferImageCopy region{}; region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; region.imageExtent = {swap_extent_.width, swap_extent_.height, 1};
+    VkBufferImageCopy region{}; region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; region.imageExtent = {extent.width, extent.height, 1};
     vkCmdCopyImageToBuffer(f.cmd, target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, capture_buffer_.buffer, 1, &region);
   }
   void write_capture() {
     capture_pending_ = false;
-    vkWaitForFences(device_, 1, &frames_[slot_].fence, VK_TRUE, UINT64_MAX);
+    check(vkWaitForFences(device_, 1, &frames_[slot_].fence, VK_TRUE, UINT64_MAX), "frame fence");
     const uint32_t w = swap_extent_.width, h = swap_extent_.height;
-    const bool bgra = swap_format_ == VK_FORMAT_B8G8R8A8_UNORM;
+    const bool bgra = draw_format_ == VK_FORMAT_B8G8R8A8_UNORM;
     std::ofstream file(capture_file_, std::ios::binary);
-    file << "P6\n" << w << " " << h << "\n255\n";
-    std::vector<uint8_t> row(size_t(w) * 3);
-    for (uint32_t y = 0; y < h; ++y) {
-      const uint8_t* p = capture_buffer_.mapped + size_t(y) * w * 4;
-      for (uint32_t x = 0; x < w; ++x) {
-        row[x * 3 + 0] = p[x * 4 + (bgra ? 2 : 0)]; row[x * 3 + 1] = p[x * 4 + 1]; row[x * 3 + 2] = p[x * 4 + (bgra ? 0 : 2)];
-      }
-      file.write(reinterpret_cast<const char*>(row.data()), (std::streamsize)row.size());
-    }
+    write_ppm(file, w, h, capture_buffer_.mapped, w * 4, 4, false, false, bgra ? 2 : 0, 1, bgra ? 0 : 2);
     host::log("vulkan: frame %u written to %s", presented_, capture_file_.c_str());
+#ifdef __APPLE__
+    host::log("captured %s (sim frame %llu)", capture_file_.c_str(), (unsigned long long)sequence_);
+#endif
   }
 
   // Textures and EFB copies nothing drew for a while go; the GPU is done with them by then.
@@ -3400,16 +3199,17 @@ class VulkanBackend final : public Backend {
 #ifdef GX_PC_SETTINGS
   // ---- Settings panel (the shared panel drawn through Dear ImGui's Vulkan renderer) ----
   bool settings_ui_ready() const { return settings_ready_; }
+  ImGui_ImplVulkan_PipelineInfo settings_pipeline_info() const {
+    ImGui_ImplVulkan_PipelineInfo info{};
+    info.PipelineRenderingCreateInfo = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+    info.PipelineRenderingCreateInfo.colorAttachmentCount = 1;
+    info.PipelineRenderingCreateInfo.pColorAttachmentFormats = &draw_format_;
+    return info;
+  }
   void create_settings_ui() {
-    const bool open = opts_.settings_open || settings_fills_window();
-    settings_state_.open = open;
-    settings_state_.panel_anim_target_open = open;
-    settings_state_.panel_anim_initialized = true;
-    settings_state_.panel_anim_frame = open ? 17.0f : 12.0f;
-    settings_state_.panel_slide_x = open ? 0.0f : -720.0f;
-    settings_state_.panel_slide_start_x = settings_state_.panel_slide_x;
+    settings_state_.open = settings_fills_window();   // the panel shows only in the settings window
     settings_state_.running_vulkan = true;
-    settings_context_create(window_.window, opts_.settings_open);
+    settings_context_create(window_.window);
     ImGui_ImplVulkan_LoadFunctions(VK_API_VERSION_1_3, [](const char* name, void* user) {
       auto* self = static_cast<VulkanBackend*>(user);
       PFN_vkVoidFunction fn = vkGetDeviceProcAddr(self->device_, name);
@@ -3418,58 +3218,25 @@ class VulkanBackend final : public Backend {
     ImGui_ImplVulkan_InitInfo info{};
     info.ApiVersion = VK_API_VERSION_1_3; info.Instance = instance_; info.PhysicalDevice = physical_; info.Device = device_;
     info.QueueFamily = queue_family_; info.Queue = queue_; info.DescriptorPoolSize = 64;
-    // Buffers for three overlay draws per swap image: the panel each frame, and the Coming soon
-    // stickers drawn into a shader preset's picture as well, with frames in flight.
-    info.MinImageCount = 2; info.ImageCount = (uint32_t)std::max<size_t>(swap_images_.size(), 2) * 4;   // and the Arena card under the hands
+    info.MinImageCount = 2; info.ImageCount = (uint32_t)std::max<size_t>(swap_images_.size(), 2);
     info.UseDynamicRendering = true;
-    info.PipelineInfoMain.PipelineRenderingCreateInfo = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
-    info.PipelineInfoMain.PipelineRenderingCreateInfo.colorAttachmentCount = 1;
-    info.PipelineInfoMain.PipelineRenderingCreateInfo.pColorAttachmentFormats = &swap_format_;
+    info.PipelineInfoMain = settings_pipeline_info();
     settings_ready_ = ImGui_ImplVulkan_Init(&info);
     if (!settings_ready_) { host::log("vulkan: settings panel unavailable"); settings_context_destroy(); return; }
-    // The overlay pipeline again for the shader preset's picture texture (R8G8B8A8, prepare_shader).
-    static const VkFormat kPictureFormat = VK_FORMAT_R8G8B8A8_UNORM;
-    ImGui_ImplVulkan_PipelineInfo picture = info.PipelineInfoMain;
-    picture.PipelineRenderingCreateInfo.pColorAttachmentFormats = &kPictureFormat;
-    imgui_picture_pipeline_ = ImGui_ImplVulkan_CreateExtraPipeline(&picture);
-    if (imgui_picture_pipeline_ == VK_NULL_HANDLE) host::log("vulkan: no overlay pipeline for the preset picture; Coming soon stays over the window");
-    card_info_ = picture;   // the EFB is R8G8B8A8 too; its sample count is set per pipeline (card_pipeline)
-  }
-  // The overlay pipeline for the EFB at its current sample count, for the Arena card under the hands.
-  VkPipeline card_pipeline() {
-    if (card_failed_) return VK_NULL_HANDLE;
-    VkPipeline& p = card_pipelines_[samples_];
-    if (p == VK_NULL_HANDLE) {
-      ImGui_ImplVulkan_PipelineInfo info = card_info_;
-      info.MSAASamples = samples_;
-      p = ImGui_ImplVulkan_CreateExtraPipeline(&info);
-      if (p == VK_NULL_HANDLE) {
-        card_failed_ = true;
-        card_pipelines_.erase(samples_);
-        host::log("vulkan: no overlay pipeline for the EFB; the Arena card stays over the window");
-      }
-    }
-    return p;
   }
   void destroy_settings_ui() {
     if (!settings_ready_) return;
-    if (imgui_picture_pipeline_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, imgui_picture_pipeline_, nullptr); imgui_picture_pipeline_ = VK_NULL_HANDLE; }
-    for (auto& [samples, p] : card_pipelines_) if (p != VK_NULL_HANDLE) vkDestroyPipeline(device_, p, nullptr);
-    card_pipelines_.clear();
     ImGui_ImplVulkan_Shutdown();
     settings_context_destroy();
     settings_ready_ = false;
   }
   SettingsState settings_state_;
   bool settings_ready_ = false;
-  VkPipeline imgui_picture_pipeline_ = VK_NULL_HANDLE;   // the overlay for the preset's picture texture
-  ImGui_ImplVulkan_PipelineInfo card_info_{};
-  std::map<VkSampleCountFlagBits, VkPipeline> card_pipelines_;   // the overlay for the EFB, by sample count
-  bool card_failed_ = false, under_hand_logged_ = false;
 #endif
 
   VulkanWindow window_;
-  RenderOptions opts_;
+  RenderOptions& opts_;
+  bool replacing_;
   int client_w_, client_h_;
   VkInstance instance_ = VK_NULL_HANDLE;
   VkSurfaceKHR surface_ = VK_NULL_HANDLE;
@@ -3480,14 +3247,14 @@ class VulkanBackend final : public Backend {
   VkDevice device_ = VK_NULL_HANDLE;
   VkQueue queue_ = VK_NULL_HANDLE;
   VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
-  bool anisotropy_supported_ = false, wire_supported_ = false;
+  bool anisotropy_supported_ = false;
   Heap heap_;
   VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE, blit_set_layout_ = VK_NULL_HANDLE;
   VkPipelineLayout layout_ = VK_NULL_HANDLE, blit_layout_ = VK_NULL_HANDLE;
   std::array<Frame_, kFrames> frames_{};
   int slot_ = 0;
   VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
-  VkFormat swap_format_ = VK_FORMAT_UNDEFINED;
+  VkFormat draw_format_ = VK_FORMAT_UNDEFINED;   // the SDR picture, either offscreen or straight to the swapchain
   VkExtent2D swap_extent_{};
   VkPresentModeKHR present_mode_ = VK_PRESENT_MODE_FIFO_KHR;
   std::vector<VkImage> swap_images_;
@@ -3502,14 +3269,15 @@ class VulkanBackend final : public Backend {
   int msaa_applied_ = 1;
   bool efb_cleared_ = false, pending_white_ = false, rendering_ = false, skip_present_ = false;
   VkShaderModule blit_vs_ = VK_NULL_HANDLE, blit_ps_ = VK_NULL_HANDLE;
+  VkShaderModule scrgb_ps_ = VK_NULL_HANDLE;
+  VkPipeline scrgb_pipeline_ = VK_NULL_HANDLE;
+  float desktop_white_scale_ = 1.0f;
   VkPipeline copy_pipeline_ = VK_NULL_HANDLE, present_pipeline_ = VK_NULL_HANDLE, bound_pipeline_ = VK_NULL_HANDLE;
   VkSampler linear_ = VK_NULL_HANDLE, nearest_ = VK_NULL_HANDLE;
-  VkShaderModule present_vs_ = VK_NULL_HANDLE, present_ps_ = VK_NULL_HANDLE, present_crt_ps_ = VK_NULL_HANDLE;
+  VkShaderModule present_vs_ = VK_NULL_HANDLE, present_ps_ = VK_NULL_HANDLE;
   VkDescriptorSetLayout present_set_layout_ = VK_NULL_HANDLE;
   VkPipelineLayout present_layout_ = VK_NULL_HANDLE;
-  VkPipeline present_plain_ = VK_NULL_HANDLE, present_crt_ = VK_NULL_HANDLE, present_plain_rgba_ = VK_NULL_HANDLE;
-  bool shader_was_on_ = false;   // last frame drew through a shader preset (the Coming soon stickers go into it)
-  Image shader_source_;   // the picture at the console's own size, for a shader preset (user_shader.h)
+  VkPipeline present_plain_ = VK_NULL_HANDLE;
   std::unordered_map<uint64_t, VkShaderModule> modules_;
   std::unordered_map<PipelineKey, VkPipeline, PipelineKeyHash> pipelines_;
   std::unordered_map<uint64_t, Image> textures_, copies_;
@@ -3527,8 +3295,7 @@ class VulkanBackend final : public Backend {
   uint64_t geometry_uses_ = 0, submissions_ = 0;
   uint64_t slot_submission_[kFrames] = {};
   bool select_geometry(const Frame& frame) {
-    static const bool every_present = std::getenv("MELEE_UPLOAD_EVERY_PRESENT") != nullptr;   // comparison switch
-    if (every_present || !frame.sequence || geometry_failed_) return false;
+    if (!frame.sequence || geometry_failed_) return false;
     const size_t count = frame.vertices.size(), bytes = count * sizeof(Vertex);
     ++geometry_uses_;
     Geometry* pick = nullptr;
@@ -3539,7 +3306,7 @@ class VulkanBackend final : public Backend {
       for (Geometry& g : geometry_) if (g.last_use < pick->last_use) pick = &g;
       // The last submission that read it (an earlier one finished before it on the one queue).
       if (pick->slot >= 0 && pick->slot != slot_ && slot_submission_[pick->slot] == pick->submission)
-        vkWaitForFences(device_, 1, &frames_[pick->slot].fence, VK_TRUE, UINT64_MAX);
+        check(vkWaitForFences(device_, 1, &frames_[pick->slot].fence, VK_TRUE, UINT64_MAX), "frame fence");
       if (pick->buf.size < bytes) {
         destroy_geometry(*pick);
         try {
@@ -3567,53 +3334,19 @@ class VulkanBackend final : public Backend {
   std::unordered_map<uint64_t, std::string> pending_hd_;   // textures drawn as the original while their replacement decodes
   uint32_t presented_ = 0, capture_frame_ = 0;
   int anisotropy_applied_ = 0;
-  int pipeline_failures_ = 0, pool_exhausted_ = 0, ring_overflows_ = 0;
-  EffectsFilter effects_filter_{};
-  LightweightFilter lightweight_filter_{};
-  Surface look_surface_ = Surface::Textured;
-  bool frame_widenable_ = false, widescreen_sent_ = false, fod_sent_ = false;
+  int pool_exhausted_ = 0, ring_overflows_ = 0;
+  MatchSceneFilter match_scene_filter_{};
+  float frame_widescreen_aspect_ = 0.0f;
+  float widescreen_sent_ = -1.0f;
   Buffer capture_buffer_;
   bool capture_pending_ = false;
+  Image record_target_;
+  bool record_copy_ = false, record_done_ = false;
   std::string capture_file_;
-  // ---- AMD FSR ----
-  bool upscaling_ = false, upscale_in_place_ = false, upscaled_now_ = false, upscale_reset_ = true, upscale_logged_ = false;
-  bool aux_clear_pending_ = false, in_match_ = false, was_in_match_ = false, fsr_tried_ = false, efb_blit_upscale_ = false;
-  bool lab_skip_scene_ = false;   // the Lab view covers this frame and its scene is not drawn (draw)
-  int upscale_mode_ = 0, forced_scale_ = 0;
-  uint32_t upscale_w_ = 0, upscale_h_ = 0;
-  Image mvec_img_, hud_img_, upscale_out_;
-  float jitter_x_ = 0, jitter_y_ = 0;
-  double fsr_last_time_ = 0;
-  uint32_t fsr_in_w_ = 0, fsr_in_h_ = 0;   // this frame's upscale inputs, reused by frame generation
-  float fsr_jitter_x_ = 0, fsr_jitter_y_ = 0, fsr_frame_ms_ = 0;
-  std::atomic<int> fg_multiplier_{1};   // frame_generation_multiplier(): 2 while FSR frame generation runs
-#ifdef _WIN32
-  Image fg_out_;    // the generated picture, the upscaled picture's size (storage)
-  Image fg_real_;   // the rendered frame's window picture, copied into the next swapchain image
-  VkCommandPool fg_pool_ = VK_NULL_HANDLE;
-  std::array<VkCommandBuffer, kFrames> fg_cmds_{};
-  std::array<VkFence, kFrames> fg_fences_{};
-  std::array<VkSemaphore, kFrames> fg_acquired_{};
-  bool fsr_fg_on_ = false, fsr_fg_generated_ = false, fsr_fg_running_ = false, fsr_fg_failed_ = false;
-  uint64_t fsr_fg_prev_frame_ = ~0ull, fsr_fg_shown_ = 0;
-  double fsr_fg_last_present_ = 0, fsr_fg_interval_ = 0;
-  std::thread fg_presenter_;
-  std::mutex fg_mutex_;
-  std::condition_variable fg_cv_;
-  bool fg_pending_ = false, fg_quit_ = false, fg_dirty_ = false;
-  double fg_due_ = 0;
-  int fg_slot_ = 0;
-#endif
-  TemporalMotionHistory last_poses_;
-  // ---- Menu video backgrounds, border art ----
-  Image video_images_[video_bg::kVideoSlots];
-  uint64_t video_serial_[video_bg::kVideoSlots]{};
-  const void* video_frame_[video_bg::kVideoSlots]{};
-  std::shared_ptr<const video_bg::Frame> video_keep_[video_bg::kVideoSlots];
-  bool video_layer_logged_[2]{};
-  int draw_video_slot_ = -1;
+  // Border art
+  Image video_images_[2];
+  std::shared_ptr<const border_art::Frame> video_frames_[2];
   VkPipeline efb_blit_ = VK_NULL_HANDLE;
-  VkSampleCountFlagBits efb_blit_samples_ = VK_SAMPLE_COUNT_1_BIT;
   // ---- GPU timers, validation ----
   uint32_t timestamp_bits_ = 0;
   uint64_t frame_counter_ = 0;
@@ -3627,15 +3360,6 @@ class VulkanBackend final : public Backend {
   bool fse_supported_ = false, fse_failed_ = false, fse_logged_ = false, want_exclusive_ = false;
   FullscreenState fullscreen_state_;
   uint64_t present_id_ = 0, last_present_id_ = 0;
-  // ---- Render latency (VK_NV_low_latency2, NVIDIA): the Reflex frame report, measured only ----
-  // Each frame marks its stages with the present id it will be shown under; every 30 frames the
-  // driver's reports become the readout under the FPS (streamline::publish_latency). The sleep mode
-  // stays off: nothing about pacing changes.
-  bool low_latency_on_ = false;
-  PFN_vkSetLatencySleepModeNV set_latency_sleep_mode_ = nullptr;
-  PFN_vkSetLatencyMarkerNV set_latency_marker_ = nullptr;
-  PFN_vkGetLatencyTimingsNV get_latency_timings_ = nullptr;
-  uint64_t latency_frame_id_ = 0;   // the present id this frame's markers carry
   int present_wait_timeouts_ = 0;
   double present_deadline_ = 0, present_wait_ = 0, acquire_wait_ = 0;
   bool present_synced_ = true, tear_free_ = false, vrr_readable_ = false;
@@ -3645,6 +3369,11 @@ class VulkanBackend final : public Backend {
   uint32_t timing_shown_ = 0;
   uint64_t timing_blanks_ = 0;
 #ifdef _WIN32
+  Microsoft::WRL::ComPtr<IDXGIFactory1> desktop_factory_;
+  HMONITOR desktop_monitor_ = nullptr;
+  std::optional<bool> desktop_hdr_, logged_desktop_hdr_;
+  std::string_view logged_color_path_;
+  bool swapchain_colorspace_on_ = false, scrgb_rejected_ = false;
   HANDLE present_timer_ = CreateWaitableTimerExW(nullptr, nullptr, 0x2 /* high resolution */, TIMER_ALL_ACCESS);
   VBlankClock vblank_;
   bool vblank_tracked_ = false;
@@ -3660,6 +3389,88 @@ class VulkanBackend final : public Backend {
 #endif
   // Last member, so it is destroyed first: its thread reads the pipeline cache and the recipes.
   cache_store::Saver cache_saver_;
+};
+
+// The decoder and the presentation loop keep one stable Backend pointer. Only
+// graphics resources are replaced, on the thread owning the window.
+class VulkanSession final : public Backend {
+  VulkanWindow window_;
+  RenderOptions options_;   // keeps the loop's live_options reference valid across a loss
+  std::unique_ptr<Backend> renderer_;
+  bool retried_ = false;
+
+  void start(int w, int h, uint32_t presented) {
+    auto vk = std::make_unique<VulkanBackend>(window_, w, h, options_, retried_);
+    vk->initialize(presented);
+    renderer_ = std::move(vk);
+  }
+
+  void recover(const DeviceLost& error) {
+    if (options_.replay_recording || options_.prewarm_only) throw;
+    uint32_t presented = 0;
+    renderer_->presentation_stats(&presented, nullptr, nullptr);
+    host::log("vulkan: device lost during %s after %u presents (match frame %lld)", error.what(), presented,
+              static_cast<long long>(pipeline_trace_frame.match));
+    renderer_.reset();   // join workers and saver before reloading the device dispatch table
+    RenderOptions::live_variable_refresh().store(-1);
+    if (!retried_) {
+      retried_ = true;
+      options_.background_prewarm = true;
+      int w, h;
+      host::window_client_size(&w, &h);
+      try {
+        start(w, h, presented);
+        host::log("vulkan: device and swapchain restored, continuing play");
+        return;
+      } catch (const std::exception& e) {
+        host::log("vulkan: could not restore the device: %s", e.what());
+      }
+    }
+    std::ofstream(shader_cache_dir() / "startup.pending", std::ios::binary) << 2;
+    renderer_.reset(create_fallback_backend(options_, !host::window_keep_hidden()));
+    if (!renderer_) throw std::runtime_error("no renderer could restart after device loss");
+    host::log("vulkan: continuing play on %s", started_render_backend());
+  }
+
+ public:
+  VulkanSession(const VulkanWindow& window, int w, int h, const RenderOptions& options)
+      : window_(window), options_(options) { start(w, h, 0); }
+  void submit_frame(const Frame& f) override { submit_frame(f, nullptr); }
+  void submit_frame(const Frame& f, const DrawMatrices* m) override {
+    try { renderer_->submit_frame(f, m); } catch (const DeviceLost& e) { recover(e); }
+  }
+  void submit_and_recycle(Frame& f) override {
+    try { renderer_->submit_and_recycle(f); } catch (const DeviceLost& e) { recover(e); f.clear(); }
+  }
+  void reset_game_state() override {
+    try { renderer_->reset_game_state(); } catch (const DeviceLost& e) { recover(e); }
+  }
+  bool supports_game_reset() const override { return renderer_->supports_game_reset(); }
+  void resize(int w, int h) override { if (renderer_) renderer_->resize(w, h); }
+  const RenderOptions* presentation_options() const override { return renderer_->presentation_options(); }
+  PrewarmStats prewarm_stats() const override { return renderer_->prewarm_stats(); }
+  void presentation_stats(uint32_t* f, uint32_t* p, uint32_t* t) const override { renderer_->presentation_stats(f, p, t); }
+  std::string profile_line() const override { return renderer_->profile_line(); }
+  void set_skip_present(bool skip) override { renderer_->set_skip_present(skip); }
+  bool display_lag(double& s, uint64_t& serial) const override { return renderer_->display_lag(s, serial); }
+  void note_shown_moment(double s) override { renderer_->note_shown_moment(s); }
+  void set_submit_cancel(const std::function<bool()>* cancel) override { renderer_->set_submit_cancel(cancel); }
+  bool submit_cancelled() const override { return renderer_->submit_cancelled(); }
+  double submit_cancel_time() const override { return renderer_->submit_cancel_time(); }
+  void set_present_deadline(double d) override { renderer_->set_present_deadline(d); }
+  double presentation_wait_seconds() const override { return renderer_->presentation_wait_seconds(); }
+  std::string display_timing_line() override { return renderer_->display_timing_line(); }
+  int variable_refresh() const override { return renderer_->variable_refresh(); }
+  bool display_counts_readable() const override { return renderer_->display_counts_readable(); }
+  void set_display_refresh(double hz, bool sync) override { renderer_->set_display_refresh(hz, sync); }
+  bool vblank_next(double a, double hz, double* w, double* p, std::string* why) override {
+    return renderer_->vblank_next(a, hz, w, p, why);
+  }
+  uint64_t probe_present_id() override { return renderer_->probe_present_id(); }
+  int probe_presented(uint64_t id, double* s) override { return renderer_->probe_presented(id, s); }
+  bool record_frame(const Frame& f, const DrawMatrices* m, std::vector<uint8_t>& rgb) override {
+    return renderer_->record_frame(f, m, rgb);
+  }
 };
 
 }  // namespace
@@ -3679,6 +3490,10 @@ void vulkan_forget_failed_starts() {
 bool vulkan_available() {
   if (g_vulkan_running) return true;
   static const bool available = [] {
+    // MELEE_TEST_VULKAN_FAULT=1 (tests): no Vulkan driver on this machine. With 2 the probe passes
+    // and the device is refused when the renderer starts; with 3 the start fails later, once the
+    // window has had a Vulkan swapchain.
+    if (const char* fault = host::test_env::getenv("MELEE_TEST_VULKAN_FAULT"); fault && *fault == '1') return false;
     if (!load_loader()) return false;
     uint32_t version = VK_API_VERSION_1_0;
     if (vkEnumerateInstanceVersion) vkEnumerateInstanceVersion(&version);
@@ -3706,6 +3521,10 @@ bool vulkan_available() {
       const float priority = 1.0f;
       VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}; q.queueCount = 1; q.pQueuePriorities = &priority;
       VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO}; di.queueCreateInfoCount = 1; di.pQueueCreateInfos = &q;
+#ifdef __APPLE__
+      const char* portability = "VK_KHR_portability_subset";
+      di.enabledExtensionCount = 1; di.ppEnabledExtensionNames = &portability;
+#endif
       VkDevice device = VK_NULL_HANDLE;
       if (create_device(d, &di, nullptr, &device) != VK_SUCCESS) continue;
       auto alloc = (PFN_vkAllocateMemory)device_proc(device, "vkAllocateMemory");
@@ -3737,10 +3556,34 @@ void vulkan_set_shader_cache(const std::string& folder) {
   g_cache_root = folder.empty() ? std::filesystem::path("shadercache") : std::filesystem::u8path(folder);
 }
 
+std::string vulkan_shader_cache() {
+  std::lock_guard<std::mutex> lock(g_cache_mutex);
+  std::error_code ec;
+  return std::filesystem::absolute(g_cache_root, ec).u8string();
+}
+
+// DXGI can hang on a window previously used by Vulkan. SDL likewise needs
+// a fresh window for OpenGL. Both startup and mid-game fallback run here.
+Backend* create_fallback_backend(RenderOptions& options, bool visible) {
+  host::window_destroy();
+  host::window_prefer_vulkan(false);
+  options.api = RenderApi::D3D12;
+  int w = options.window_w, h = options.window_h;
+  void* window = host::window_create(w, h, host::window_title_base().c_str(), visible
+#ifdef _WIN32
+      , true
+#endif
+  );
+  if (!window) return nullptr;
+  if (options.fullscreen && !options.exclusive_fullscreen) host::window_set_fullscreen(true);
+  if (!options.replay_recording) host::window_client_size(&w, &h);
+  return create_render_backend(window, std::max(w, 1), std::max(h, 1), options);
+}
+
 Backend* create_vulkan_backend(const VulkanWindow& window, int client_w, int client_h, const RenderOptions& options) {
   vulkan_set_shader_cache(options.shader_cache);
   try {
-    return new VulkanBackend(window, client_w, client_h, options);
+    return new VulkanSession(window, client_w, client_h, options);
   } catch (const std::exception& e) {
     host::log("%s", e.what());
     return nullptr;
@@ -3748,5 +3591,3 @@ Backend* create_vulkan_backend(const VulkanWindow& window, int client_w, int cli
 }
 
 }  // namespace gx
-
-#endif  // __APPLE__

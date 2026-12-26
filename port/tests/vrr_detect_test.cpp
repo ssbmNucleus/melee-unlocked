@@ -23,8 +23,15 @@ int main() {
   CHECK(std::abs(under_refresh(240) - 224) < 0.01);
   CHECK(std::abs(under_refresh(144) - 138.24) < 0.01);
 
+  CHECK(presentation_cap(-1, 240, 1) == 224);
+  CHECK(presentation_cap(-1, 240, -1) == 240);
+  CHECK(presentation_cap(-1, 240, 0) == 240);
+  CHECK(presentation_cap(240, 240, 1) == 240);
+  CHECK(presentation_cap(59.94, 240, 1) == 59.94);
+  CHECK(presentation_cap(0, 240, 1) == 0);
+
   // Single windows.
-  CHECK(judge(224, 224, 240) == 1);   // G-Sync at the Reflex limit: one refresh per frame
+  CHECK(judge(224, 224, 240) == 1);   // G-Sync below the display refresh: one refresh per frame
   CHECK(judge(224, 240, 240) == 0);   // fixed 240 Hz: full-rate refreshes, 16 frames shown twice
   CHECK(judge(60, 60, 240) == 1);     // 60 fps on a variable 240 Hz panel
   CHECK(judge(60, 240, 240) == 0);    // 60 fps on a fixed 240 Hz panel

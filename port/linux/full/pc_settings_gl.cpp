@@ -3,11 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "pc_settings.h"
 #include "pc_settings_shared.h"
-#include "host.h"
+#include "host_log.h"
 #include "imgui.h"
 #include "backends/imgui_impl_opengl3.h"
-#include "backends/imgui_impl_sdl2.h"
-#include "window.h"
 #include <memory>
 
 namespace gx {
@@ -18,21 +16,9 @@ struct PcSettingsUIGL::Impl {
 };
 
 PcSettingsUIGL::PcSettingsUIGL(void* window, const RenderOptions& options) : impl_(std::make_unique<Impl>()) {
-  const bool open = options.settings_open || settings_fills_window();
-  impl_->state.open = open;
-  impl_->state.panel_anim_target_open = open;
-  impl_->state.panel_anim_initialized = true;
-  impl_->state.panel_anim_frame = open ? 17.0f : 12.0f;
-  impl_->state.panel_slide_x = open ? 0.0f : -720.0f;
-  impl_->state.panel_slide_start_x = impl_->state.panel_slide_x;
-  settings_context_create(window, options.settings_open);
-#ifndef __APPLE__
-  if (host::window_embedded()) {
-    // The parent page owns all pointer input, including while the settings menu is open.
-    ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouse | ImGuiConfigFlags_NoMouseCursorChange;
-    ImGui_ImplSDL2_SetMouseCaptureMode(ImGui_ImplSDL2_MouseCaptureMode_Disabled);
-  }
-#endif
+  (void)options;
+  impl_->state.open = settings_fills_window();   // the panel shows only in the settings window
+  settings_context_create(window);
 #ifdef __APPLE__
   impl_->ready = ImGui_ImplOpenGL3_Init("#version 410");
 #else

@@ -1,24 +1,25 @@
 """Runs two port instances through an online match and reports their time sync.
 
-Default: direct local peering (no matchmaking server). With --real both instances queue at the
-real Slippi matchmaking server using the user folders given by --user-a/--user-b.
+Uses direct local peering. --user-a and --user-b can select user folders within the run.
 
     python tools/online_pair.py [--frames 3600] [--script port/scripts/online_unranked.txt] [--base-port 41100]
 
 Four players (Teams) and mixed engines per slot: tools/online_quad.py.
 """
 import argparse
+import os
 import re
-import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from agent_launch import launch_agent, run_path
 from melee_iso import require_iso
 
 ROOT = Path(__file__).resolve().parents[1]
-EXE = ROOT / "build-review/port/Release/melee_port.exe"
+EXE = ROOT / "build-host/port/Release/melee_source.exe"
 
 
 def parse(path):
@@ -38,7 +39,7 @@ def main():
     ap.add_argument("--frames", type=int, default=3600)
     ap.add_argument("--script", default="port/scripts/online_unranked.txt")
     ap.add_argument("--out", default="reports/native-validation")
-    ap.add_argument("--real", action="store_true", help="queue at mm.slippi.gg instead of local peering")
+    ap.add_argument("--real", action="store_true", help="legacy option, unavailable with the agent account lock")
     ap.add_argument("--user-a")
     ap.add_argument("--user-b")
     ap.add_argument("--only", choices=["A", "B"], help="launch a single instance (the other side is external)")
@@ -47,45 +48,46 @@ def main():
     ap.add_argument("--base-port", type=int, default=41100, help="A listens on base, B on base+1")
     ap.add_argument("--extra", nargs=argparse.REMAINDER, default=[])
     args = ap.parse_args()
-    iso = require_iso(args.iso)
+    if args.real:
+        ap.error("--real requires a player session; this runner uses the agent account lock")
+    iso = require_iso(args.iso, install=args.exe.parent).resolve()
     out = ROOT / args.out
-    procs = {}
+    env = dict(os.environ, MELEE_NO_GC_ADAPTER="1")
+    runs = {}
     base = args.base_port
-    for name, idx, port, other in (("A", 0, base, base + 1), ("B", 1, base + 1, base)):
-        if args.only and args.only != name:
-            continue
-        d = out / f"peer{name}"
-        d.mkdir(parents=True, exist_ok=True)
-        cmd = [str(args.exe.resolve()), "--iso", str(iso), "--hidden", "--volume", "0", "--frames", str(args.frames),
-               "--script", str(ROOT / args.script), "--replay-dir", str(d), "--log-file", str(d / "port.log")]
-        if args.real:
-            user = args.user_a if name == "A" else args.user_b
-            if user:
-                cmd += ["--user-dir", user]
-            cmd += ["--netplay-port", str(port), "--allow-matchmaking"]
-        else:
-            cmd += ["--time-base", "1", "--local-peer", f"{idx}:{port}:127.0.0.1:{other}"]
-        cmd += args.extra
-        log = open(d / "log.txt", "w")
-        procs[name] = (subprocess.Popen(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT), log)
-        print(name, "started:", " ".join(cmd[1:6]), "...")
-        time.sleep(2)
-    for name, (p, log) in procs.items():
-        p.wait()
-        log.close()
-        print(name, "exit", p.returncode)
-    for name in procs:
-        frames, sync = parse(out / f"peer{name}" / "log.txt")
+    try:
+        with ExitStack() as stack:
+            for name, idx, port, other in (("A", 0, base, base + 1), ("B", 1, base + 1, base)):
+                if args.only and args.only != name:
+                    continue
+                d = run_path(out, f"peer{name}")
+                user = args.user_a if name == "A" else args.user_b
+                extra = ["--frames", str(args.frames), "--script", str(ROOT / args.script), "--replay-dir", str(d),
+                         "--time-base", "1", "--local-peer", f"{idx}:{port}:127.0.0.1:{other}", *args.extra]
+                run = stack.enter_context(launch_agent(args.exe, iso, d, timeout=args.frames / 40 + 60,
+                                                       user_dir=user, cwd=ROOT, env=env, extra=extra))
+                runs[name] = run
+                print(name, "started, PID", run.process.pid)
+                time.sleep(2)
+            for name, run in runs.items():
+                status = run.wait()
+                print(name, "exit", status, "(timed out)" if run.timed_out else "")
+    except (OSError, ValueError) as error:
+        ap.exit(2, f"online pair: {error}\n")
+    frames_by_peer = {}
+    for name, run in runs.items():
+        frames, sync = parse(run.run_dir / "log.txt")
+        frames_by_peer[name] = frames
         print(f"== {name}: {len(frames)} online frame stamps, {len(sync)} sync events")
         for s in sync[:40]:
             print("  ", s)
-    if len(procs) == 2:
-        A, _ = parse(out / "peerA/log.txt")
-        B, _ = parse(out / "peerB/log.txt")
+    if len(runs) == 2:
+        A, B = frames_by_peer["A"], frames_by_peer["B"]
         print("frame   A-B wall ms   A retrace-frame   B retrace-frame")
         for f in sorted(set(A) & set(B)):
             if f % 60 == 0:
                 print(f"{f:5d}   {1000 * (A[f][0] - B[f][0]):9.1f}   {A[f][1] - f:8d}   {B[f][1] - f:8d}")
+    return int(any(run.timed_out for run in runs.values()))
 
 
 if __name__ == "__main__":

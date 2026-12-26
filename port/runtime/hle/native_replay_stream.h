@@ -8,6 +8,12 @@
 #include <vector>
 
 namespace slippi {
+// Slippi Game Start payload begins with four version bytes followed by the game info block.
+// This reserved stage ID makes older clients refuse a replay that needs a Nucleus stage DAT.
+constexpr size_t kReplayStageOffset = 0x12;
+constexpr uint16_t kReplayNucleusStage = 0xFFFF;
+std::string encode_replay_stage_metadata(const std::string& stage);
+
 class NativeReplayStream {
  public:
   // Starts a fresh match. Payloads exclude the command byte. The Gecko list is
@@ -30,16 +36,36 @@ class NativeReplayStream {
   const std::string& error() const { return error_; }
   bool active() const { return active_; }
   bool ended() const { return ended_; }
+  bool has_players() const { return !char_usage_.empty(); }
   int64_t start_time() const { return start_time_; }   // begin_slippi only, else 0   // the Game End event arrived: the file is complete
   int32_t last_frame() const { return last_frame_; }
-  // Content identity of the mod layers the match ran with (metadata key "modProfile"); empty for
-  // the retail game, which writes no key. Readers that do not know the key ignore it.
-  void set_mod_profile(std::string fingerprint) { mod_profile_ = std::move(fingerprint); }
-  // Gameplay options the match ran with (20XX TE features; metadata key "muOptions"); 0 writes no
-  // key. Playback runs with exactly these, whatever the player has switched on now.
-  void set_feature_options(uint32_t options) { feature_options_ = options; }
   void set_feature_options2(uint32_t options) { feature_options2_ = options; }   // "muOptions2"
   void set_feature_options3(uint32_t options) { feature_options3_ = options; }   // "muOptions3"
+  // The CPU AI picker's choice for each port (four bits a port, 0 Default; metadata key "muCpuAi"):
+  // playback re-applies it so the CPUs' own code runs as it did. 0 writes no key.
+  void set_cpu_ai(uint32_t word) { cpu_ai_ = word; }
+  // Added fighters online (docs/online-custom-content.md): per port (0-based), "<content SHA-256 hex>
+  // <name>" (metadata key "nucleusFighters", an object of port -> string; recordings that start with
+  // begin_slippi; set before it, like the others). Game Start holds the recording machine's own id
+  // for the fighter; this names it anywhere. Empty writes no key.
+  void set_nucleus_fighters(std::map<uint8_t, std::string> fighters) { nucleus_fighters_ = std::move(fighters); }
+  // The plugin actually bound to a port's installed fighter (metadata key "nucleusPlugins").
+  // Set after begin or begin_slippi, which reset the previous match's requirements.
+  struct FighterPlugin { std::string name, file, sha256; };
+  using FighterPlugins = std::map<uint8_t, FighterPlugin>;
+  void set_fighter_plugins(FighterPlugins plugins) { fighter_plugins_ = std::move(plugins); }
+  void set_nucleus_stage(std::string stage) { nucleus_stage_ = std::move(stage); }
+  // Online: each player's Slippi display name and connect code ("ABC#123"), both UTF-8, by port
+  // (0-based), which Dolphin's generateMetadata writes as players.<port>.names {netplay, code};
+  // replay trackers tell the players apart by them. Set before begin_slippi, like the others. A port
+  // with no entry, or an empty map (offline: Dolphin writes no names there either), keeps names {}.
+  struct PlayerName { std::string netplay, code; };
+  void set_player_names(std::map<uint8_t, PlayerName> names) { player_names_ = std::move(names); }
+  // Squad Strike in Direct: the match setup both games agreed on (mu_squad_wire.h, version 4 bytes;
+  // metadata key "muSquad", lowercase hex): playback plays the same squads with it. Set after begin*,
+  // which drop it; empty writes no key.
+  void set_squad_setup(std::vector<uint8_t> bytes) { squad_setup_ = std::move(bytes); }
+  const std::vector<uint8_t>& squad_setup() const { return squad_setup_; }
   // A replay viewer's jump back: the stream as it stood at an earlier point of the same match, so
   // the frames played again are recorded once.
   struct Mark {
@@ -57,11 +83,15 @@ class NativeReplayStream {
     char_usage_ = to.char_usage;
   }
  private:
-  std::string mod_profile_;
   EventSink sink_;
-  uint32_t feature_options_ = 0;
   uint32_t feature_options2_ = 0;
   uint32_t feature_options3_ = 0;
+  uint32_t cpu_ai_ = 0;
+  std::map<uint8_t, std::string> nucleus_fighters_;
+  FighterPlugins fighter_plugins_;
+  std::string nucleus_stage_;
+  std::map<uint8_t, PlayerName> player_names_;
+  std::vector<uint8_t> squad_setup_;
   bool fail(const char* reason);
   std::map<uint8_t, uint16_t> sizes_;
   std::vector<std::pair<uint8_t, uint16_t>> table_;   // Slippi's declared command table, in order

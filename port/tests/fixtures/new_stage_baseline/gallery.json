@@ -1,0 +1,36 @@
+{
+  "failed-checks": {
+    "downloads": 1,
+    "reason": "It is not a stage file the game reads."
+  },
+  "install": {
+    "s101": {
+      "base": "GrNLa.dat",
+      "sha256": "685fe530c8256f5ef0097434a0a488bd8a4a3c06174e1ba77ef8826b2b74bff0"
+    }
+  },
+  "remove": {
+    "s101_2": {
+      "base": "GrNLa.dat",
+      "sha256": "c59e0b43cb76213bb3ab462667a7f10725bd43ed7a08a7823b90e36cdcdd63c1"
+    }
+  },
+  "replace": {
+    "s101": {
+      "base": "GrNLa.dat",
+      "sha256": "685fe530c8256f5ef0097434a0a488bd8a4a3c06174e1ba77ef8826b2b74bff0"
+    },
+    "s101_2": {
+      "base": "GrNLa.dat",
+      "sha256": "c59e0b43cb76213bb3ab462667a7f10725bd43ed7a08a7823b90e36cdcdd63c1"
+    }
+  },
+  "unsupported": {
+    "downloads": 0,
+    "reason": "The card does not list a supported replacement stage."
+  },
+  "wrong-base": {
+    "downloads": 1,
+    "reason": "It has 16 collision lines; Battlefield needs 23."
+  }
+}

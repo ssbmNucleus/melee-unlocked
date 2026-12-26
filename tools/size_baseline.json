@@ -1,0 +1,15 @@
+{
+  "native": 165,
+  "port/app": 13968,
+  "port/linux": 11054,
+  "port/mac": 3891,
+  "port/mods": 4219,
+  "port/runtime": 118596,
+  "port/sys_deltas": 914,
+  "port/tests": 57148,
+  "sourceport/game": 65209,
+  "sourceport/tools": 319,
+  "tests": 133,
+  "tools": 36220,
+  "windows-build": 848
+}

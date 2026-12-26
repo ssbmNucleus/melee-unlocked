@@ -52,6 +52,8 @@ static void HSD_JObjDisp(HSD_JObj* joint, void* view, u32 flags, u32 mode)
 static void HSD_GObj_80390ED0(HSD_GObj* camera, u32 mask)
 { assert(passes<8); links[passes]=camera->gxlink_prios; masks[passes++]=mask; }
 static void HSD_FogSet(void* fog) { assert(!fog); }
+static HSD_GObj* hidden_piece;   /* a piece marked not drawn (Ground_GetStageGObj), or NULL */
+static int mu_fod_piece_drawn(HSD_GObj* gobj) { return gobj != hidden_piece; }
 
 #include "mu_fod_joint_uses_image_body.h"
 #include "mu_fod_scenery_plan_body.h"
@@ -88,6 +90,13 @@ int main(void)
     assert(!drawn && passes==3 && picture.flags==0x90); missing_symbol=0;
     visible=0; drawn=passes=0; mu_fod_render_reflection_scene(&camera,1);
     assert(!drawn && passes==3); visible=1;
+    /* A piece a stage skin has no model for stays out of the reflection too. */
+    hidden_piece=&bg; assert(mu_fod_scenery_plan(&plan) && plan.background==NULL && plan.count==3);
+    drawn=passes=0; mu_fod_render_reflection_scene(&camera,1);
+    assert(drawn==9 && passes==4 && picture.flags==0x90);
+    hidden_piece=&stage; assert(!mu_fod_scenery_plan(&plan));
+    drawn=passes=0; mu_fod_render_reflection_scene(&camera,1);
+    assert(!drawn && passes==3 && picture.flags==0x90); hidden_piece=NULL;
     picture.flags|=DOBJ_HIDDEN; assert(!mu_fod_scenery_plan(&plan)); picture.flags=0x90;
     bg.obj_kind=0; assert(!mu_fod_scenery_plan(&plan)); bg.obj_kind=3;
     objects[2]=NULL; assert(!mu_fod_scenery_plan(&plan)); objects[2]=&mirror;

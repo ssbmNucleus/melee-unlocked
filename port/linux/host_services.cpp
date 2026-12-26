@@ -4,8 +4,11 @@
 #define _GNU_SOURCE
 #endif
 #include "host_services.h"
+#include "mu_game_abi_check.h"
 #include "mu_host_aram.h"
 #include "../runtime/host/session_logs.h"
+#include "../runtime/host/test_env.h"
+#include "../runtime/host/user_data.h"
 #include "input_script.h"
 #include "ax_ucode.h"
 #include "disc_archive.h"
@@ -870,7 +873,7 @@ MuHostApi make_api() {
   h.native_pose_capture_enabled=h_zero_i32; h.native_owner_tracking=h_zero_i32;
   h.game_options=h_options; h.game_options2=h_zero_u32; h.game_options3=h_zero_u32;
   h.display_options=h_zero_u32; h.music_volume=h_music; h.native_draw_identity=h_zero_i32;
-  h.mod_flags=h_zero_u32; h.slippi_command=h_slippi; h.resim_phase=h_resim;
+  h.slippi_command=h_slippi; h.resim_phase=h_resim;
   h.hud_scales=h_hud_scales; h.vi_idle_step=h_vi_idle;
 #ifdef MELEE_LINUX_GRAPHICS
   h.native_pose_capture_enabled=h_pose_enabled;
@@ -997,12 +1000,24 @@ bool reserve_memory(std::string* error) {
 bool initialize(const Config& config, std::string* error) {
   if (initialized || module || disc_fd >= 0) return fail(error, "native Linux host is already initialized; shut it down first");
   cfg=config; count={}; game={}; audio={}; stop_requested=false; stop_code=0; resimulating=false;
+  if (host::test_env::agent_copy()) {
+    using host::user_data::require_agent_path;
+    require_agent_path(std::filesystem::current_path(), "the launch directory");
+    require_agent_path(config.card_dir, "--card-dir");
+    require_agent_path(config.log_path, "--log-file");
+    require_agent_path(config.iso_path, "--iso");
+    require_agent_path(config.game_path, "the game library");
+    require_agent_path(config.input_script, "the input script");
+    if (cfg.card_dir.empty()) cfg.card_dir=(host::user_data::agent_dir() / "Card A").string();
+  }
   next_retrace=ticks_per_frame; sound=1; progressive=0;
   if (!cfg.log_path.empty()) {
     const bool rotated = host::rotate_session_logs(cfg.log_path);
     log_file=std::fopen(cfg.log_path.c_str(), rotated ? "w" : "a");
     if (!log_file) return fail(error, "cannot open log file: " + std::string(std::strerror(errno)));
   }
+  if (host::user_data::has_agent_temp_dir())
+    log("agent: using temporary user folder %s", host::user_data::agent_dir().c_str());
   auto startup_failed = [&] { shutdown(); return false; };
   if (!reserve_memory(error)) return startup_failed();
   if (!cfg.input_script.empty() && !input_script.load(cfg.input_script,error)) return startup_failed();
@@ -1020,27 +1035,27 @@ bool initialize(const Config& config, std::string* error) {
     const int64_t local_seconds=timegm(&local);
     boot_ticks=uint64_t(std::max<int64_t>(0,local_seconds-946684800))*MU_TB_HZ;
   }
-  aram.assign(aram_bytes, 0);
+  aram.assign(MU_HOST_ARAM_BACKING_BYTES, 0);
   api=make_api();
 #ifdef __APPLE__
   if (!mac_image.load(cfg.game_path,error)) return startup_failed();
   module=&mac_image;
   if (!inspect_image(error)) return startup_failed();
-  auto entry=reinterpret_cast<MuGameEntry>(mac_image.symbol("mu_game_entry"));
+  const auto entry = mu_compatible_game_entry([](const char* name) { return mac_image.symbol(name); });
 #else
   module=dlopen(cfg.game_path.c_str(), RTLD_NOW | RTLD_LOCAL);
   if (!module) { fail(error, "cannot load native game ELF: " + std::string(dlerror())); return startup_failed(); }
   if (!inspect_image(error)) return startup_failed();
   dlerror();
-  auto entry=reinterpret_cast<MuGameEntry>(dlsym(module, "mu_game_entry"));
+  const auto entry = mu_compatible_game_entry([](const char* name) { return dlsym(module, name); });
 #endif
   if (!entry || entry(&api, &game) != 0 || game.version != MU_GAME_API_VERSION ||
       !game.run || !game.retrace || !game.fire_alarms || !game.state_snapshot ||
       !game.state_regions || !game.state_exclusions || !game.snapshot_ranges || !game.practice) {
-    fail(error, "native game/host ABI mismatch; rebuild the whole Linux v0.9.0 target together");
+    fail(error, std::string("Native game/host ABI mismatch. ") + kMuGameAbiReinstall);
     return startup_failed();
   }
-  ax::set_memory({ax_read<uint16_t>, ax_read<uint32_t>, ax_write<uint16_t>, ax_write<uint32_t>, aram.data(), aram_bytes});
+  ax::set_memory({ax_read<uint16_t>, ax_read<uint32_t>, ax_write<uint16_t>, ax_write<uint32_t>, aram.data(), MU_HOST_ARAM_BACKING_BYTES});
   ax::reset(); ax::set_output_sink(ax_output);
 #ifdef MELEE_LINUX_SDL
   const uint32_t requested=SDL_INIT_EVENTS | SDL_INIT_GAMECONTROLLER | (cfg.headless ? 0 : SDL_INIT_AUDIO);
@@ -1113,6 +1128,7 @@ void shutdown() {
     memory_reserved=false;
   }
   if (log_file) { std::fclose(log_file); log_file=nullptr; }
+  host::user_data::remove_agent_temp_dir();
 }
 void set_pad_override(unsigned port, const MuPadStatus& pad) { if (port < 4) { scripted_pads[port]=pad; scripted_pad_set[port]=true; } }
 void clear_pad_override(unsigned port) { if (port < 4) scripted_pad_set[port]=false; }

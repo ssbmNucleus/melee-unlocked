@@ -8,7 +8,7 @@ import re
 import subprocess
 import sys
 
-OBJDUMP = r'C:/Users/user/toolchains/winlibs-gcc-15.3/mingw64/bin/objdump.exe'
+OBJDUMP = "objdump"
 FLOAT = re.compile(r'^\s*[0-9a-f]+:\s+(v(?:mul|add|sub|div|sqrt|fmadd|fmsub|fnmadd|fnmsub|cvtss2sd|cvtsd2ss)[a-z0-9]*)\s')
 
 

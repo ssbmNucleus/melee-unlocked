@@ -1,6 +1,6 @@
 """Replay a Slippi recording on Source or Static and gate every reference player-frame.
 
-Graphics --backend is independent of --engine. Comparison is bit exact by default;
+Comparison is bit exact by default;
 --allow-preframe-ulp permits only the entry-animation cases documented in
 docs/replay-validation.md. Runs are hidden and muted unless --visible is supplied.
 """
@@ -216,10 +216,6 @@ def game_command(args):
            "--card-dir", str(out / "card"), "--log-file", str(out / "port.log"),
            "--settings-path", str(out / "settings.ini"), "--user-dir", str(out / "User"),
            "--shader-cache", str(out / "shadercache")]
-    if args.engine == "static":
-        cmd += ["--sys-dir", str(ROOT / "port/slippi_sys_playback")]
-    if args.mod_base_iso:
-        cmd += ["--mod-base-iso", str(args.mod_base_iso)]
     if not args.visible:
         cmd += ["--hidden", "--fast"]
     if args.backend:
@@ -273,11 +269,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("replay", type=Path)
     ap.add_argument("--exe", type=Path, default=None)
-    engine = ap.add_mutually_exclusive_group()
-    engine.add_argument("--engine", choices=("source", "static"), default="static")
-    engine.add_argument("--source", action="store_true", help="alias for --engine source")
     ap.add_argument("--iso", type=Path, default=None)
-    ap.add_argument("--mod-base-iso", type=Path, help="vanilla base disc for a Static mod disc")
     ap.add_argument("--out", type=Path, default=ROOT / "reports/native-validation/playback")
     ap.add_argument("--timeout", type=float, default=900)
     ap.add_argument("--visible", action="store_true", help="show the window instead of running hidden")
@@ -287,12 +279,8 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.timeout <= 0:
         ap.error("--timeout must be positive")
-    args.engine = "source" if args.source else args.engine
-    args.iso = require_iso(args.iso).resolve()
-    if args.mod_base_iso:
-        args.mod_base_iso = require_iso(args.mod_base_iso).resolve()
-    args.exe = (args.exe or ROOT / ("build-sourceport/port/Release/melee_source.exe"
-                 if args.engine == "source" else "build-review/port/Release/melee_port_playback.exe")).resolve()
+    args.exe = (args.exe or ROOT / "build-sourceport/port/Release/melee_source.exe").resolve()
+    args.iso = require_iso(args.iso, install=args.exe.parent).resolve()
     args.replay, args.out = args.replay.resolve(), args.out.resolve()
     if args.out == args.replay.parent:
         ap.error("--out must differ from the reference replay directory")
@@ -300,7 +288,7 @@ def main(argv=None):
     result_path = args.out / "result.json"
     result_path.unlink(missing_ok=True)
     result = dict(status="error", gate_pass=False, replay=str(args.replay),
-                  engine=args.engine, allow_preframe_ulp=args.allow_preframe_ulp)
+                  allow_preframe_ulp=args.allow_preframe_ulp)
 
     def finish(code):
         result["exit_code"] = code
@@ -316,7 +304,8 @@ def main(argv=None):
         cmd = game_command(args)
         result["command"] = cmd
         print("running:", " ".join(cmd[1:]))
-        env = dict(os.environ, MELEE_NO_GC_ADAPTER="1")
+        # The viewer saves a watched replay only when asked (source_host write_replay_recording).
+        env = dict(os.environ, MELEE_AGENT_COPY="1", MELEE_NO_GC_ADAPTER="1", MELEE_REPLAY_SAVE_WATCHED="1")
         run = subprocess.run(cmd, cwd=ROOT, env=env, timeout=args.timeout,
                              capture_output=True,
                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))

@@ -4,7 +4,9 @@
 // first mounted. Header only, so the memory card unit test links without the rest of the host.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
-#include "host.h"
+#include "host_events.h"
+#include "host_log.h"
+#include <exception>
 #include <algorithm>
 #include <ctime>
 #include <filesystem>

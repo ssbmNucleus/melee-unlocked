@@ -148,7 +148,6 @@ class SubFrameSolver {
   // phase and held at the next is being drawn on two different timelines within a single tick,
   // which is an object flashing several times per tick rather than once.
   mutable std::vector<uint8_t> last_posed_, routes_;
-  std::vector<int> pair_reason_;   // development dump only
   mutable double last_build_phase_ = -1;
   // Predict overshoot glide (PredictGlideStats): the translations last presented per draw, and the
   // correction each draw of this tick fades out from.

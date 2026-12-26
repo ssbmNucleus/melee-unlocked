@@ -4,8 +4,8 @@
 // whose terms forbid the redistribution and modification GPL-2 requires us to allow, so this port
 // implements the published protocol itself over a named pipe. See scratchpad/discord_invite_design.md.
 //
-// Off unless the player turns it on. With the setting off no thread exists, no pipe is opened and
-// nothing is published. Everything that touches Discord runs on one dedicated thread; the
+// Off unless this build has its own Discord application (available()) and the player turns it on.
+// Otherwise no thread exists, no pipe is opened and nothing is published or registered. Everything that touches Discord runs on one dedicated thread; the
 // simulation and render threads only ever copy a small struct under an uncontended mutex.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
@@ -25,11 +25,13 @@ struct Presence {
   int party_max = 0;
 };
 
-// The Discord application id (a snowflake from discord.com/developers/applications). Empty means
-// the feature cannot run; nothing is baked into the binary.
-void configure(const std::string& application_id);
+// Whether this build has a Discord application of its own (product_identity.h kDiscordAppId, the
+// only application id used). False: presence never runs, enable(true) does nothing, and the settings
+// show no Discord switch.
+bool available();
 
 // Starts or stops the presence thread. enable(false) clears the presence and joins the thread.
+// enable(true) does nothing when !available().
 void enable(bool on);
 
 // Cheap enough to call per frame: one relaxed atomic load when the feature is off.

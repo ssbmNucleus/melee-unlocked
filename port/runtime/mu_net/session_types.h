@@ -35,7 +35,7 @@ constexpr size_t kMaxBuildIdBytes = 64;
 // system; the hosted routes of the plan get their numbers when they are built.
 enum class Route : uint8_t {
   P2PDirect = 1,     // a known peer: invitation, endpoint or LAN
-  P2PUnranked = 2,   // found through the launcher's DHT lobby
+  P2PUnranked = 2,   // matched by a launcher's lobby
 };
 
 enum FeatureBits : uint32_t {
@@ -68,7 +68,7 @@ struct SessionDescriptor {
   uint16_t stage = 0x1F;
   uint8_t alt_stage = 0;
   uint32_t rng_seed = 0;
-  uint8_t input_delay = 2;
+  uint8_t input_delay = 2;     // legacy wire field; command-line P2P uses the protocol default here
   uint8_t rollback_horizon = kRollbackHorizon;
   uint8_t stocks = 4;
   uint32_t timer_seconds = 8 * 60;

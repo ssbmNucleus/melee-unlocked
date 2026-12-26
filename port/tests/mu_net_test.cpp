@@ -1,7 +1,7 @@
 // In-process tests of the mu_net session subsystem: handshake, packet rejection, lossy 2,000-frame exchange, stall rule, desync and descriptor checks.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "input_transport.h"
-#include "nat_discovery.h"
+#include "../runtime/abi/mu_wire.gen.h"
 #include "peer_connector.h"
 #include "peer_identity.h"
 #include "result_outbox.h"
@@ -34,6 +34,7 @@ static int g_failures = 0;
 struct Wire {
   std::deque<std::pair<uint8_t, std::vector<uint8_t>>> to_a, to_b;
   bool up = true;
+  bool failed = false;
 };
 class MemoryLink : public Link {
  public:
@@ -49,6 +50,10 @@ class MemoryLink : public Link {
     for (auto& p : batch) on_packet(p.first, p.second.data(), p.second.size());
   }
   bool connected() const override { return wire_.up; }
+  bool failed(std::string* why) const override {
+    if (wire_.failed && why) *why = "The test link closed";
+    return wire_.failed;
+  }
 
  private:
   Wire& wire_;
@@ -79,7 +84,6 @@ static SessionDescriptor test_descriptor() {
 }
 
 struct Peer {
-  RollbackSession session;
   std::vector<std::string> log;
   double speed = 1.0;
   // Set before setup(): the games this side plays in one session, its stage pool, its revision.
@@ -87,6 +91,7 @@ struct Peer {
   std::vector<uint16_t> pool;
   uint8_t minor = kProtocolMinor;
   uint64_t next_limit_us = 20 * 1000000;
+  RollbackSession session;   // shutdown can still call the log and speed callbacks
   void setup(Clock& clock, uint8_t identity_fill, bool time_sync = false, uint64_t connect_limit_us = 2000000) {
     SessionCallbacks cb;
     cb.log = [this](const char* line) { log.push_back(line); };
@@ -146,13 +151,12 @@ struct FakeGame {
     std::vector<uint8_t> reply;
     const int sent_finalized = finalized;
     session->on_inputs(frame, finalized, finalized > 0 ? checksum_of(finalized) : 0, (uint8_t)delay, pad, reply);
-    EXPECT(reply.size() == kInputsReplySize);
-    if (reply.size() != kInputsReplySize) return 3;
+    if (reply.size() != kInputsReplySize) { EXPECT(reply.size() == 1 && reply[0] == kInputsDisconnected); return last_result = kInputsDisconnected; }
     last_result = reply[0];
     EXPECT(reply[1] == 1);
     const int latest = (int)get_be32(&reply[26]);
     EXPECT(latest <= frame);
-    EXPECT(latest <= (sent_finalized > 1 ? sent_finalized : 1) + 6);   // the window starts at the finalized frame
+    EXPECT(latest <= sent_finalized + 7);   // the window starts after the finalized frame
     EXPECT((int)get_be32(&reply[38]) == latest);
     for (int k = 0; k < 7; ++k) {
       const int f = latest - k;
@@ -443,9 +447,9 @@ static void test_handshake_and_match_state() {
   std::vector<uint8_t> reply;
   uint8_t pad[kPadGameSize] = {};
   a.session.on_inputs(1, 0, 0, 2, pad, reply);
-  EXPECT(reply.size() == kInputsReplySize && reply[0] == kInputsDisconnected);
+  EXPECT(reply.size() == 1 && reply[0] == kInputsDisconnected);
   a.session.on_inputs(pad, 3, reply);   // a short payload
-  EXPECT(reply.size() == kInputsReplySize && reply[0] == kInputsDisconnected);
+  EXPECT(reply.size() == 1 && reply[0] == kInputsDisconnected);
 }
 
 static void test_wrong_expected_key() {
@@ -485,7 +489,7 @@ static void test_descriptor_mismatch() {
   std::vector<uint8_t> reply;
   uint8_t pad[kPadGameSize] = {};
   a.session.on_inputs(1, 0, 0, 2, pad, reply);
-  EXPECT(reply.size() == kInputsReplySize && reply[0] == kInputsDisconnected);   // no frame 1 without one digest
+  EXPECT(reply.size() == 1 && reply[0] == kInputsDisconnected);   // no frame 1 without one digest
 
   // A descriptor this build cannot play never opens a connection at all.
   Peer c;
@@ -512,38 +516,45 @@ static void test_stall_rule() {
   ga.session = &a.session; ga.slot = 0;
   gb.session = &b.session; gb.slot = 1;
 
-  // The peer has sent nothing: frames 1 to 7 run on prediction, frame 8 is held.
-  for (int f = 1; f <= 7; ++f) { EXPECT(ga.step() == kInputsNormal); clock.us += 16683; }
-  EXPECT(ga.frame == 8);
-  for (int i = 0; i < 5; ++i) { EXPECT(ga.step() == kInputsSkip); clock.us += 16683; }
-  EXPECT(ga.frame == 8);
-  EXPECT(a.session.counters().waits == 1 && a.session.counters().stalls == 5);
-  EXPECT(a.logged("waiting for the other player's inputs on frame 8"));
+  // The peer has sent nothing: frame 1 runs and frame 2 is held, so both games start in step. A
+  // peer that has not sent a first frame may still be loading: seven seconds do not end the match.
+  EXPECT(ga.step() == kInputsNormal);
+  for (int i = 0; i < 5; ++i) { clock.us += 16683; EXPECT(ga.step() == kInputsSkip); }
+  clock.us += 7000001;
+  EXPECT(ga.step() == kInputsSkip && ga.frame == 2);
+  EXPECT(a.session.counters().waits == 1 && a.session.counters().stalls == 6);
+  EXPECT(a.logged("waiting for the other player's inputs on frame 2"));
 
-  // The peer plays its frame 1, which commits frames 1 to 3 (delay 2): frames 8, 9 and 10 are
+  // The peer plays its frame 1, which commits frames 1 to 3 (delay 2): frames 2 to 10 are
   // released (3 >= frame - 7) and frame 11 is held again.
   EXPECT(gb.step() == kInputsNormal);
-  EXPECT(ga.step() == kInputsNormal && ga.step() == kInputsNormal && ga.step() == kInputsNormal);
+  for (int f = 2; f <= 10; ++f) EXPECT(ga.step() == kInputsNormal);
   EXPECT(ga.frame == 11);
-  EXPECT(a.logged("inputs arrived on frame 8"));
+  EXPECT(a.logged("inputs arrived on frame 2"));
   EXPECT(ga.step() == kInputsSkip && ga.frame == 11);
   EXPECT(a.session.counters().waits == 2);
   EXPECT(a.session.counters().remote_frame == 3);
 
-  // Seven seconds of that and the match ends as disconnected, with a full-size answer.
-  clock.us += 6900000;
+  // Seven seconds of that and the match ends as disconnected: the game is told on the call after
+  // the wait ran out, with the one-byte answer.
+  clock.us += 7000000;
   EXPECT(ga.step() == kInputsSkip);
-  clock.us += 200000;
+  ++clock.us;
+  EXPECT(ga.step() == kInputsSkip);
   EXPECT(ga.step() == kInputsDisconnected);
   EXPECT(a.session.counters().peer_gone);
   EXPECT(a.logged("no inputs from the other player"));
+  EXPECT(gb.step() == kInputsNormal);
+  EXPECT(ga.step() == kInputsDisconnected && ga.frame == 11);
+  EXPECT(a.session.counters().local_frame == 12);
 }
 
-static void test_checksum_desync() {
+static void test_checksum_desync(uint32_t bias, bool report_finish) {
   Clock clock;
   Wire wire;
   MemoryLink la(wire, true), lb(wire, false);
   Peer a, b;
+  a.max_games = b.max_games = 2;
   a.setup(clock, 1);
   b.setup(clock, 2);
   const SessionDescriptor d = test_descriptor();
@@ -556,11 +567,18 @@ static void test_checksum_desync() {
   EXPECT(a.session.counters().checksums_compared > 10);
   EXPECT(!a.session.counters().desync && !b.session.counters().desync);
   EXPECT(a.session.counters().checksum_mismatches == 0);
-  gb.checksum_bias = 0x00000100;   // from here the two games disagree about their state
+  gb.checksum_bias = bias;   // from here the two games disagree about their state
   for (int i = 0; i < 20; ++i) { ga.step(); gb.step(); clock.us += 16683; }
   EXPECT(a.session.counters().desync && b.session.counters().desync);
   EXPECT(a.session.counters().checksum_mismatches > 0);
   EXPECT(a.logged("DESYNC"));
+  if (report_finish) {
+    uint8_t end[kGameEndPayloadSize] = {};
+    end[0] = 2; end[4] = 0x10; end[13] = 1; end[14] = 2; end[15] = 0xFF;
+    a.session.on_game_end(end, sizeof end);
+    b.session.on_game_end(end, sizeof end);
+    EXPECT(a.session.next_game() == NextGame::Over && b.session.next_game() == NextGame::Over);
+  }
 }
 
 static void test_lossy_two_thousand_frames() {
@@ -629,6 +647,12 @@ static void test_lossy_two_thousand_frames() {
   EXPECT(ra.has_outcome && ra.winner == 1 && ra.end_method == 2 && ra.lras_initiator == -1 && ra.frame_length == 0x10);
   EXPECT(ra.players[0].damage_done == 100.0f && ra.players[1].stocks == 2);
   EXPECT(ra.peer_agreement == 1 && rb.peer_agreement == 1);
+  end[13] = 0;
+  end[MUW_REPORT_GAME_TX_GAME_INFO] = 1;
+  a.session.on_game_end(end, sizeof end);
+  GameResult repeated;
+  EXPECT(a.session.result(repeated) && repeated.winner == ra.winner && repeated.game_info_hash == ra.game_info_hash &&
+         repeated.transcript_digest == ra.transcript_digest);
   std::vector<uint8_t> ms;
   a.session.match_state_reply(ms);
   EXPECT(ms.size() == kMatchStateReplySize && ms[0] == 4 && ms[1] == 0);   // one game a session: not ready again
@@ -705,8 +729,7 @@ struct MiniGame {
     std::vector<uint8_t> reply;
     const int sent_finalized = stable_finalized;
     session->on_inputs(frame, sent_finalized, sent_finalized > 0 ? checksum(sent_finalized) : 0, (uint8_t)delay, pad, reply);
-    EXPECT(reply.size() == kInputsReplySize);
-    if (reply.size() != kInputsReplySize) return kInputsDisconnected;
+    if (reply.size() != kInputsReplySize) { EXPECT(reply.size() == 1 && reply[0] == kInputsDisconnected); return kInputsDisconnected; }
     const int result = reply[0];
     if (result == kInputsSkip) { ++skips; return result; }   // nothing is buffered, the frame is asked again
     if (result == kInputsDisconnected) return result;
@@ -822,6 +845,51 @@ static void run_fake_game_states(bool lossy) {
   EXPECT(ca.transport.conflicts == 0 && cb.transport.conflicts == 0);
 }
 
+static int enumerate_pair_lockstep() {
+  constexpr int bound = 10;
+  int skipped_ticks = 0;
+  for (unsigned trace = 0; trace < (1u << bound); ++trace) {
+    Clock clock;
+    Wire wire;
+    MemoryLink la(wire, true), lb(wire, false);
+    Peer a, b;
+    a.setup(clock, 1, true);
+    b.setup(clock, 2, true);
+    const auto descriptor = test_descriptor();
+    if (!a.session.start(descriptor, 0, la) || !b.session.start(descriptor, 1, lb) || !settle(a, b, clock))
+      return 2;
+    MiniGame games[2];
+    games[0].session = &a.session;
+    games[1].session = &b.session;
+    games[1].slot = 1;
+    games[0].reset(48);
+    games[1].reset(48);
+    // Cross the lockstep decision frame in every trace. Ten ticks let either side
+    // reach the prediction limit and hit a stall, or alternate with the other.
+    for (int i = 0; i < 28; ++i) {
+      if (games[0].step() == kInputsDisconnected || games[1].step() == kInputsDisconnected) return 2;
+      clock.us += 16683;
+    }
+    for (int step = 0; step < bound; ++step) {
+      auto& game = games[(trace >> step) & 1];
+      const int result = game.step();
+      if (result == kInputsDisconnected) return 2;
+      if (result == kInputsSkip) ++skipped_ticks;
+      clock.us += 16683;
+      // The two peers' confirmed frames stay within the rollback window.
+      const int gap = std::abs(games[0].stable_finalized - games[1].stable_finalized);
+      if (gap > kRollbackHorizon || game.window_misses) {
+        std::fprintf(stderr, "pair trace %u, step %d: confirmed gap %d, history misses %d\n",
+                     trace, step + 1, gap, game.window_misses);
+        return 1;
+      }
+    }
+  }
+  EXPECT(skipped_ticks > 0);
+  std::printf("%u connected P2P tick schedules of length %d, %d skipped ticks\n", 1u << bound, bound, skipped_ticks);
+  return g_failures != 0;
+}
+
 static void test_fake_game_states() {
   run_fake_game_states(false);
   run_fake_game_states(true);
@@ -855,6 +923,75 @@ static void test_time_sync_decisions() {
   EXPECT(b.speed > a.speed);
   EXPECT(ca.local_frame - cb.local_frame < 12 && cb.local_frame - ca.local_frame < 12);
 }
+
+static void test_advance_schedule(int lead, bool hold_at_advance) {
+  Clock clock;
+  Wire wire;
+  MemoryLink la(wire, true), lb(wire, false);
+  Peer a, b;
+  a.setup(clock, 1, true);
+  b.setup(clock, 2);
+  const auto descriptor = test_descriptor();
+  EXPECT(a.session.start(descriptor, 0, la) && b.session.start(descriptor, 1, lb));
+  EXPECT(settle(a, b, clock));
+  MiniGame ga, gb;
+  ga.session = &a.session;
+  gb.session = &b.session;
+  gb.slot = 1;
+  ga.reset(170);
+  gb.reset(176);
+  EXPECT(gb.step() == kInputsNormal);   // frame 1; its frame 2 waits for the other side's first frame
+  clock.us += 16683;
+  // Warm the entire offset ring. At 150 the trailing game can ask for three extra samples,
+  // spaced five frames apart. The interrupted trace stops remote commits at frame 147,
+  // making the second advance due on the same frame as the stall.
+  int advances = 0;
+  for (int frame = 1; frame <= 170; ++frame) {
+    EXPECT(ga.frame == frame);
+    const int before = a.session.counters().local_frame;
+    if (hold_at_advance && frame == 155) {
+      for (int retry = 0; retry < 2; ++retry) {
+        EXPECT(ga.step() == kInputsSkip);
+        EXPECT(ga.frame == 155 && a.session.counters().local_frame == before);
+        EXPECT(a.session.counters().advances == 1);
+        clock.us += 16683;
+      }
+      for (int f = gb.frame; f <= frame + lead - 1; ++f) {
+        EXPECT(gb.step() == kInputsNormal);
+      }
+    }
+    const auto result = ga.step();
+    if (result == kInputsAdvance) {
+      EXPECT(frame == 150 + advances * 5);
+      ++advances;
+    } else {
+      EXPECT(result == kInputsNormal);
+    }
+    EXPECT(a.session.counters().local_frame == before + (frame == 1 ? 3 : 1));
+    for (int f = 2; frame == 1 && f <= lead; ++f) {   // the other side takes its lead
+      EXPECT(gb.step() == kInputsNormal);
+      clock.us += 16683;
+    }
+    if (!hold_at_advance || frame <= 145 - lead || frame >= 155) {
+      EXPECT(gb.step() == kInputsNormal);
+      const int gap = std::abs(ga.stable_finalized - gb.stable_finalized);
+      EXPECT(gap <= kRollbackHorizon && !ga.window_misses && !gb.window_misses);
+    }
+    clock.us += 16683;
+  }
+  // With a three-frame lead the next poll accounts for one frame of arrival time.
+  const int expected_advances = lead == 3 ? 2 : 3;
+  EXPECT(advances == expected_advances && a.session.counters().advances == expected_advances);
+  EXPECT(a.speed > 1.0 && a.session.counters().checksum_mismatches == 0);
+}
+
+static void test_advance_bound() {
+  for (int lead = 3; lead <= 6; ++lead) {
+    test_advance_schedule(lead, false);
+    test_advance_schedule(lead, true);
+  }
+}
+
 
 static void test_identity_file() {
   const auto dir = std::filesystem::temp_directory_path() / "mu_net_test";
@@ -1033,6 +1170,93 @@ static void report_end(Peer& p, uint8_t method = 2) {
   p.session.on_game_end(end, sizeof end);
 }
 
+static void test_disconnect_boundaries() {
+  for (const auto phase : {SessionState::Connecting, SessionState::Handshaking, SessionState::Verifying}) {
+    for (bool reported : {false, true}) {
+      Clock clock;
+      Wire wire;
+      MemoryLink la(wire, true), lb(wire, false);
+      Peer a, b;
+      a.setup(clock, 1);
+      b.setup(clock, 2);
+      const auto descriptor = test_descriptor();
+      EXPECT(a.session.start(descriptor, 0, la) && b.session.start(descriptor, 1, lb));
+      for (int tick = 0; tick < 5 && a.session.state() != phase; ++tick) {
+        // Stop at the handshake boundary even when the decider sends HELLO and VERIFY together.
+        if (phase == SessionState::Verifying) {
+          while (wire.to_a.size() > 1) wire.to_a.pop_back();
+        }
+        a.session.tick();
+        if (a.session.state() != phase) b.session.tick();
+      }
+      EXPECT(a.session.state() == phase);
+      wire.to_a.clear();
+      wire.to_b.clear();
+      wire.up = false;
+      wire.failed = reported;
+      FakeGame ga;
+      ga.session = &a.session;
+      if (!reported) {
+        clock.us += 1999999;
+        EXPECT(ga.step() == kInputsDisconnected && a.session.state() == phase);
+        ++clock.us;
+      }
+      EXPECT(ga.step() == kInputsDisconnected && a.session.state() == SessionState::Failed);
+      EXPECT(!a.session.failure_text().empty() && a.speed == 1.0);
+      GameResult result;
+      EXPECT(!a.session.result(result));
+    }
+  }
+  // Graceful BYE and transport loss at each point where losing a playable link changes behavior.
+  for (const auto phase : {SessionState::Ready, SessionState::Playing, SessionState::Ended}) {
+    for (bool graceful : {false, true}) {
+      Clock clock;
+      Wire wire;
+      MemoryLink la(wire, true), lb(wire, false);
+      Peer a, b;
+      a.max_games = b.max_games = 2;
+      a.setup(clock, 1);
+      b.setup(clock, 2);
+      const auto descriptor = test_descriptor();
+      EXPECT(a.session.start(descriptor, 0, la) && b.session.start(descriptor, 1, lb));
+      EXPECT(settle(a, b, clock));
+      FakeGame ga, gb;
+      ga.session = &a.session;
+      gb.session = &b.session;
+      gb.slot = 1;
+      if (phase != SessionState::Ready) play_frames(a, b, ga, gb, clock, 4);
+      if (phase == SessionState::Ended) {
+        report_end(a);
+        EXPECT(a.session.next_game() == NextGame::Waiting);
+      }
+      EXPECT(a.session.state() == phase);
+      const auto before = a.session.counters();
+      if (graceful) b.session.stop();
+      else wire.up = false;
+      EXPECT(ga.step() == kInputsDisconnected);
+      wire.up = true;  // a later path notification cannot restart this game
+      EXPECT(ga.step() == kInputsDisconnected);
+      EXPECT(a.session.counters().local_frame == before.local_frame);
+      EXPECT(a.session.counters().advances == before.advances);
+      GameResult result;
+      if (phase == SessionState::Ready) {
+        EXPECT(a.session.state() == SessionState::Failed && !a.session.result(result));
+      } else {
+        EXPECT(a.session.counters().peer_gone && a.session.result(result));
+        EXPECT(result.disconnected == (phase == SessionState::Playing));
+        EXPECT(result.has_outcome == (phase == SessionState::Ended));
+      }
+      if (phase == SessionState::Ended) {
+        EXPECT(a.session.next_game() == NextGame::Over && !a.session.begin_next_game());
+      }
+      if (phase == SessionState::Playing && graceful) {
+        report_end(a);
+        EXPECT(a.session.next_game() == NextGame::Over && !a.session.begin_next_game());
+      }
+    }
+  }
+}
+
 static void pump(Peer& a, Peer& b, Clock& clock, int rounds = 6) {
   for (int i = 0; i < rounds; ++i) { a.session.tick(); b.session.tick(); clock.us += 1000; }
 }
@@ -1100,6 +1324,12 @@ static void test_transport_game_base() {
   std::vector<uint8_t> ack;
   { Writer w(ack); w.u8(kMsgAck); w.i32(5); w.u32(100); }
   EXPECT(a.on_message(ack.data(), ack.size(), 8000, reply) && a.peer_ack() == 2 && a.stats().other_game == 1);
+
+  // The same COMMIT frame can carry a checksum finalized since its first send.
+  a.set_checksum(2, 0xABCD0002u);
+  a.build_commit(9000, message);
+  EXPECT(b.on_message(message.data(), message.size(), 10000, reply) &&
+         b.remote_latest() == 2 && b.remote_checksum_frame() == 2 && b.remote_checksum() == 0xABCD0002u);
 }
 
 static void test_two_games() {
@@ -1145,7 +1375,7 @@ static void test_two_games() {
   FakeGame ga2, gb2;
   ga2.session = &a.session; ga2.slot = 0;
   gb2.session = &b.session; gb2.slot = 1;
-  for (int i = 0; i < 3; ++i) { EXPECT(ga2.step() == kInputsNormal); clock.us += 16683; }
+  for (int i = 0; i < 3; ++i) { EXPECT(ga2.step() == (i == 0 ? kInputsNormal : kInputsSkip)); clock.us += 16683; }   // frame 2 waits for the other side
   b.session.tick();
   EXPECT(b.session.counters().transport.other_game > 0);
   EXPECT(b.session.counters().transport.malformed == 0);
@@ -1218,7 +1448,7 @@ static void test_next_digest_mismatch() {
   std::vector<uint8_t> reply;
   uint8_t pad[kPadGameSize] = {};
   a.session.on_inputs(1, 0, 0, 2, pad, reply);   // a game that restarts anyway gets no frame 1
-  EXPECT(reply.size() == kInputsReplySize && reply[0] == kInputsDisconnected);
+  EXPECT(reply.size() == 1 && reply[0] == kInputsDisconnected);
 }
 
 static void test_previous_revision_peer() {
@@ -1326,249 +1556,20 @@ static void test_bye_between_games() {
     ga.session = &a.session; ga.slot = 0;
     gb.session = &b.session; gb.slot = 1;
     play_frames(a, b, ga, gb, clock, 40);
+    const uint64_t deadline = clock.us + a.next_limit_us;
     report_end(a);
-    pump(a, b, clock);
     EXPECT(a.session.next_game() == NextGame::Waiting);
-    clock.us += 2 * 1000000;
-    pump(a, b, clock);
+    clock.us = deadline - 1;
+    a.session.tick();
     EXPECT(a.session.next_game() == NextGame::Waiting);
-    clock.us += 2 * 1000000;
-    pump(a, b, clock);
+    clock.us = deadline;
+    a.session.tick();
     std::string why;
     EXPECT(a.session.next_game(&why) == NextGame::Over && why.find("did not answer") != std::string::npos);
   }
 }
 
-// ---------------------------------------------------------------- NAT help (nat_discovery) and the punch list
-static void test_stun_codec() {
-  // The request: Binding, no attributes, the magic cookie, the transaction id.
-  StunId id;
-  for (size_t i = 0; i < id.size(); ++i) id[i] = (uint8_t)i;
-  uint8_t request[kStunRequestSize];
-  stun_write_request(id, request);
-  const uint8_t expected_request[20] = {0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4, 0x42, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
-  EXPECT(std::memcmp(request, expected_request, sizeof request) == 0);
-  EXPECT(stun_looks_like(request, sizeof request));
-
-  // RFC 5769, section 2.2: the sample IPv4 response. It maps 192.0.2.1 port 32853. The integrity
-  // and fingerprint attributes are walked over, not checked.
-  const uint8_t sample[80] = {
-      0x01, 0x01, 0x00, 0x3c, 0x21, 0x12, 0xa4, 0x42, 0xb7, 0xe7, 0xa7, 0x01, 0xbc, 0x34, 0xd6, 0x86, 0xfa, 0x87, 0xdf, 0xae,
-      0x80, 0x22, 0x00, 0x0b, 0x74, 0x65, 0x73, 0x74, 0x20, 0x76, 0x65, 0x63, 0x74, 0x6f, 0x72, 0x20,
-      0x00, 0x20, 0x00, 0x08, 0x00, 0x01, 0xa1, 0x47, 0xe1, 0x12, 0xa6, 0x43,
-      0x00, 0x08, 0x00, 0x14, 0x2b, 0x91, 0xf5, 0x99, 0xfd, 0x9e, 0x90, 0xc3, 0x8c, 0x74, 0x89, 0xf9, 0x2a, 0xf9, 0xba, 0x53, 0xf0, 0x6b, 0xe7, 0xd7,
-      0x80, 0x28, 0x00, 0x04, 0xc0, 0x7d, 0x4c, 0x96};
-  const StunId sample_id = {0xb7, 0xe7, 0xa7, 0x01, 0xbc, 0x34, 0xd6, 0x86, 0xfa, 0x87, 0xdf, 0xae};
-  NatEndpoint mapped;
-  EXPECT(stun_read_response(sample, sizeof sample, sample_id, mapped) == StunResult::Mapped);
-  EXPECT(mapped.ip == 0xC0000201u && mapped.port == 32853);
-  EXPECT(endpoint_text(mapped) == "192.0.2.1:32853");
-  // Someone else's answer, a cut datagram, a datagram with a byte too many.
-  EXPECT(stun_read_response(sample, sizeof sample, id, mapped) == StunResult::OtherTransaction);
-  EXPECT(stun_read_response(sample, sizeof sample - 1, sample_id, mapped) == StunResult::NotStun);
-  uint8_t longer[81];
-  std::memcpy(longer, sample, sizeof sample);
-  longer[80] = 0;
-  EXPECT(stun_read_response(longer, sizeof longer, sample_id, mapped) == StunResult::NotStun);
-
-  // The plain MAPPED-ADDRESS of an old server: 198.51.100.7 port 40000.
-  uint8_t plain[32] = {0x01, 0x01, 0x00, 0x0c, 0x21, 0x12, 0xA4, 0x42, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
-                       0x00, 0x01, 0x00, 0x08, 0x00, 0x01, 0x9C, 0x40, 198, 51, 100, 7};
-  EXPECT(stun_read_response(plain, sizeof plain, id, mapped) == StunResult::Mapped);
-  EXPECT(mapped.ip == 0xC6336407u && mapped.port == 40000);
-  // The XOR form wins when both are there: the same address written both ways, the plain one wrong.
-  uint8_t both[44];
-  std::memcpy(both, plain, 32);
-  both[3] = 0x18;
-  both[28] = 10;   // the plain one now says 10.51.100.7
-  const uint8_t xor_attr[12] = {0x00, 0x20, 0x00, 0x08, 0x00, 0x01, 0x9C ^ 0x21, 0x40 ^ 0x12, 198 ^ 0x21, 51 ^ 0x12, 100 ^ 0xA4, 7 ^ 0x42};
-  std::memcpy(both + 32, xor_attr, 12);
-  EXPECT(stun_read_response(both, sizeof both, id, mapped) == StunResult::Mapped && mapped.ip == 0xC6336407u && mapped.port == 40000);
-
-  // An attribute that says it is longer than the datagram.
-  uint8_t overrun[32];
-  std::memcpy(overrun, plain, 32);
-  overrun[23] = 0x10;
-  EXPECT(stun_read_response(overrun, sizeof overrun, id, mapped) == StunResult::Malformed);
-  // An IPv6 address only, a Binding error, a request echoed back.
-  uint8_t v6[32];
-  std::memcpy(v6, plain, 32);
-  v6[25] = 0x02;
-  EXPECT(stun_read_response(v6, sizeof v6, id, mapped) == StunResult::NoAddress);
-  uint8_t error[20];
-  std::memcpy(error, request, 20);
-  error[0] = 0x01; error[1] = 0x11;
-  EXPECT(stun_read_response(error, sizeof error, id, mapped) == StunResult::NoAddress);
-  EXPECT(stun_read_response(request, sizeof request, id, mapped) == StunResult::Malformed);
-  // A mapped address nothing can be sent to (0.0.0.0, or port 0).
-  uint8_t zero[32];
-  std::memcpy(zero, plain, 32);
-  zero[28] = zero[29] = zero[30] = zero[31] = 0;
-  EXPECT(stun_read_response(zero, sizeof zero, id, mapped) == StunResult::NoAddress);
-  // Not STUN at all: a lobby packet, a DHT packet, nothing.
-  const char lobby[] = "MUL1{\"t\":\"hello\",\"pad\":0}";
-  const char dht[] = "d1:ad2:id20:abcdefghij0123456789e1:q4:ping1:t2:aa1:y1:qe";
-  EXPECT(!stun_looks_like(reinterpret_cast<const uint8_t*>(lobby), sizeof lobby - 1));
-  EXPECT(!stun_looks_like(reinterpret_cast<const uint8_t*>(dht), sizeof dht - 1));
-  EXPECT(!stun_looks_like(nullptr, 0) && !stun_looks_like(request, 19));
-
-  // A round of two requests on a socket the caller owns.
-  StunProbe probe;
-  EXPECT(probe.request(0) == nullptr && probe.answers() == 0 && probe.mapping() == NatMapping::Unknown);
-  EXPECT(probe.begin(2) && probe.servers() == 2);
-  EXPECT(probe.request(0) && probe.request(1) && !probe.request(2));
-  EXPECT(std::memcmp(probe.request(0) + 8, probe.request(1) + 8, 12) != 0);   // two random ids
-  auto answer_for = [&](int server, uint16_t port) {
-    std::vector<uint8_t> a(plain, plain + 32);
-    std::memcpy(a.data() + 8, probe.request(server) + 8, 12);
-    a[26] = (uint8_t)(port >> 8);
-    a[27] = (uint8_t)port;
-    return a;
-  };
-  EXPECT(!probe.on_datagram(reinterpret_cast<const uint8_t*>(lobby), sizeof lobby - 1));   // left for the lobby
-  EXPECT(probe.on_datagram(sample, sizeof sample) && probe.answers() == 0);                // STUN, but nobody's answer
-  std::vector<uint8_t> a0 = answer_for(0, 40000), a1 = answer_for(1, 40000);
-  EXPECT(probe.on_datagram(a0.data(), a0.size()) && probe.answers() == 1 && probe.mapping() == NatMapping::Unknown);
-  EXPECT(probe.mapped(mapped) && mapped.port == 40000);
-  EXPECT(probe.on_datagram(a1.data(), a1.size()) && probe.answers() == 2 && probe.mapping() == NatMapping::Stable);
-  // A second answer to the same request changes nothing.
-  std::vector<uint8_t> late = answer_for(1, 40777);
-  EXPECT(probe.on_datagram(late.data(), late.size()) && probe.mapping() == NatMapping::Stable);
-  // A router that gives each destination its own port.
-  EXPECT(probe.begin(2));
-  a0 = answer_for(0, 40000);
-  a1 = answer_for(1, 40001);
-  EXPECT(probe.on_datagram(a0.data(), a0.size()) && probe.on_datagram(a1.data(), a1.size()));
-  EXPECT(probe.mapping() == NatMapping::PerDestination);
-
-  // The server list: the default, the player's own, none.
-  EXPECT(stun_server_list(nullptr).size() == 3 && stun_server_list("  ").size() == 3);
-  EXPECT(stun_server_list("off").empty() && stun_server_list("NONE").empty());
-  const std::vector<std::string> own = stun_server_list("a.example:1, b.example ,bad host,c.example:99999,d.example:x, e.example,b.example:3478");
-  EXPECT(own.size() == 3 && own[0] == "a.example:1" && own[1] == "b.example:3478" && own[2] == "e.example:3478");
-  EXPECT(stun_server_list("a:1,b:1,c:1,d:1,e:1,f:1").size() == (size_t)kMaxStunServers);
-}
-
-static void test_nat_addresses_and_mapping_text() {
-  uint32_t ip = 0;
-  NatEndpoint e;
-  EXPECT(parse_ip("192.168.1.20", ip) && ip == 0xC0A80114u && ip_text(ip) == "192.168.1.20");
-  EXPECT(!parse_ip("192.168.1", ip) && !parse_ip("192.168.1.256", ip) && !parse_ip("a.b.c.d", ip) && !parse_ip("1.2.3.4.5", ip) && !parse_ip("", ip));
-  EXPECT(parse_endpoint("10.0.0.5:41000", e) && e.ip == 0x0A000005u && e.port == 41000);
-  EXPECT(!parse_endpoint("10.0.0.5", e) && !parse_endpoint("10.0.0.5:0", e) && !parse_endpoint("10.0.0.5:65536", e) &&
-         !parse_endpoint("example.invalid:1", e) && !parse_endpoint("10.0.0.5:12x", e));
-  EXPECT(ip_is_private(0x0A000005u) && ip_is_private(0xAC100001u) && ip_is_private(0xAC1FFFFFu) && !ip_is_private(0xAC200001u));
-  EXPECT(ip_is_private(0xC0A80101u) && ip_is_private(0xA9FE0101u) && ip_is_loopback(0x7F000001u));
-  EXPECT(ip_is_shared(0x64400001u) && ip_is_shared(0x647FFFFFu) && !ip_is_shared(0x64800001u) && !ip_is_shared(0x643F0001u));
-  EXPECT(ip_is_public(0xC6336407u) && !ip_is_public(0x64400001u) && !ip_is_public(0x7F000001u) && !ip_is_public(0xC0A80101u));
-  EXPECT(!ip_is_public(0) && !ip_is_public(0xE0000001u) && !ip_is_public(0xFFFFFFFFu));
-
-  // NAT-PMP: map UDP 40000 for an hour, and the router's answer giving 40001.
-  uint8_t request[kNatPmpMapRequestSize];
-  natpmp_write_map(40000, 40000, 3600, request);
-  const uint8_t expected_request[12] = {0, 1, 0, 0, 0x9C, 0x40, 0x9C, 0x40, 0, 0, 0x0E, 0x10};
-  EXPECT(std::memcmp(request, expected_request, sizeof request) == 0);
-  uint8_t answer[16] = {0, 129, 0, 0, 0, 0, 0x12, 0x34, 0x9C, 0x40, 0x9C, 0x41, 0, 0, 0x0E, 0x10};
-  uint16_t external = 0;
-  uint32_t lease = 0;
-  EXPECT(natpmp_read_map(answer, sizeof answer, 40000, external, lease) && external == 40001 && lease == 3600);
-  EXPECT(!natpmp_read_map(answer, sizeof answer, 40002, external, lease));   // an answer about another port
-  EXPECT(!natpmp_read_map(answer, 15, 40000, external, lease));
-  answer[3] = 2;   // result code: refused
-  EXPECT(!natpmp_read_map(answer, sizeof answer, 40000, external, lease));
-  const uint8_t address[12] = {0, 128, 0, 0, 0, 0, 0x12, 0x34, 192, 0, 2, 33};
-  EXPECT(natpmp_read_address(address, sizeof address, ip) && ip == 0xC0000221u);
-  EXPECT(!natpmp_read_address(address, 11, ip) && !natpmp_read_address(answer, sizeof answer, ip));
-
-  // UPnP: the search answer, the description, the control call.
-  std::string url, path, type, control, body;
-  EXPECT(ssdp_location("HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=120\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n"
-                       "Location:  http://192.168.1.1:5000/rootDesc.xml \r\nSERVER: x\r\n\r\n", url));
-  EXPECT(url == "http://192.168.1.1:5000/rootDesc.xml");
-  EXPECT(!ssdp_location("HTTP/1.1 200 OK\r\nST: x\r\n\r\n", url));
-  EXPECT(http_url(url, e, path) && e.ip == 0xC0A80101u && e.port == 5000 && path == "/rootDesc.xml");
-  EXPECT(http_url("HTTP://192.168.1.1", e, path) && e.port == 80 && path == "/");
-  EXPECT(!http_url("http://router.local/desc.xml", e, path) && !http_url("https://192.168.1.1/desc.xml", e, path) &&
-         !http_url("http://192.168.1.1/a b", e, path) && !http_url("http://0.0.0.0/x", e, path));
-  int status = 0;
-  EXPECT(http_split("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", status, body) && status == 200 && body == "hello");
-  EXPECT(http_split("HTTP/1.1 500 Internal Server Error\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n4;x=y\r\ndefg\r\n0\r\n\r\n", status, body) &&
-         status == 500 && body == "abcdefg");
-  EXPECT(!http_split("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n", status, body) && !http_split("garbage\r\n\r\n", status, body));
-  const std::string description =
-      "<root><device><serviceList><service><serviceType>urn:schemas-upnp-org:service:WANCommonInterfaceConfig:1</serviceType>"
-      "<controlURL>/ctl/CmnIfCfg</controlURL></service></serviceList><deviceList><device><serviceList>"
-      "<service>\r\n<serviceType> urn:schemas-upnp-org:service:WANPPPConnection:1 </serviceType><controlURL>/ctl/PPPConn</controlURL></service>"
-      "<service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/ctl/IPConn</controlURL>"
-      "<eventSubURL>/evt/IPConn</eventSubURL></service></serviceList></device></deviceList></device></root>";
-  EXPECT(upnp_find_control(description, type, control) && type == "urn:schemas-upnp-org:service:WANIPConnection:1" && control == "/ctl/IPConn");
-  EXPECT(!upnp_find_control("<root><service><serviceType>urn:schemas-upnp-org:service:Layer3Forwarding:1</serviceType>"
-                            "<controlURL>/x</controlURL></service></root>", type, control));
-  EXPECT(xml_value("<a><errorCode> 725 </errorCode></a>", "errorCode") == "725" && xml_value("<a></a>", "errorCode").empty());
-  const std::string soap = upnp_soap(type, "AddPortMapping", {{"NewExternalPort", "40000"}, {"NewPortMappingDescription", "a<b&c"}});
-  EXPECT(soap.find("<u:AddPortMapping xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\">") != std::string::npos);
-  EXPECT(soap.find("<NewExternalPort>40000</NewExternalPort>") != std::string::npos);
-  EXPECT(soap.find("<NewPortMappingDescription>a&lt;b&amp;c</NewPortMappingDescription></u:AddPortMapping>") != std::string::npos);
-
-  // The mapper does nothing until asked, and stopping it when idle returns at once.
-  PortMapper mapper;
-  EXPECT(mapper.status().state == MapState::Idle);
-  mapper.request(0);
-  mapper.stop();
-  EXPECT(mapper.status().state == MapState::Idle);
-}
-
-static void test_candidate_order() {
-  // What a launcher adds to its half of the setup.
-  PortMapping mapped;
-  mapped.state = MapState::Mapped;
-  mapped.external.ip = 0xC6336407u;   // 198.51.100.7
-  mapped.external.port = 41001;
-  NatEndpoint stun;
-  stun.ip = 0xC6336407u;
-  stun.port = 52000;
-  std::vector<std::string> extra = extra_candidates(mapped, true, stun, 0);
-  EXPECT(extra.size() == 2 && extra[0] == "198.51.100.7:41001" && extra[1] == "198.51.100.7:52000");
-  // A router behind another router: its mapping is not reachable from outside, the STUN answer may be.
-  mapped.external.ip = 0x64400009u;   // 100.64.0.9
-  extra = extra_candidates(mapped, true, stun, 0);
-  EXPECT(extra.size() == 1 && extra[0] == "198.51.100.7:52000");
-  mapped.external.ip = 0xC0A80002u;   // 192.168.0.2
-  EXPECT(extra_candidates(mapped, false, stun, 0xC6336407u).empty());
-  // A router that mapped the port but did not say its address: the STUN address, else the one another launcher saw.
-  mapped.external.ip = 0;
-  extra = extra_candidates(mapped, false, stun, 0xCB007109u);   // 203.0.113.9
-  EXPECT(extra.size() == 1 && extra[0] == "203.0.113.9:41001");
-  EXPECT(extra_candidates(mapped, false, stun, 0).empty());
-  extra = extra_candidates(mapped, true, stun, 0xCB007109u);
-  EXPECT(extra.size() == 2 && extra[0] == "198.51.100.7:41001");
-  // No mapping, and a STUN answer that is itself a carrier-shared address: nothing worth naming.
-  stun.ip = 0x64400009u;
-  EXPECT(extra_candidates(PortMapping(), true, stun, 0).empty());
-  // The same port mapped and seen by STUN is named once.
-  stun.ip = 0xC6336407u;
-  stun.port = 41001;
-  mapped.external.ip = 0xC6336407u;
-  EXPECT(extra_candidates(mapped, true, stun, 0).size() == 1);
-
-  // What the other launcher dials: the address it hears us from, the public extras, the LAN addresses.
-  const std::vector<std::string> order = order_candidates(
-      "203.0.113.9:41000",
-      {"203.0.113.9:41000", "198.51.100.4:50000", "192.168.1.9:1", "198.51.100.5:1", "198.51.100.6:1"},
-      {"192.168.1.20:41000", "10.0.0.5:41000", "not an address", "192.168.56.1:41000", "192.168.57.1:41000"});
-  EXPECT(order.size() == 6);
-  if (order.size() == 6) {
-    EXPECT(order[0] == "203.0.113.9:41000" && order[1] == "198.51.100.4:50000" && order[2] == "198.51.100.5:1");
-    EXPECT(order[3] == "192.168.1.20:41000" && order[4] == "10.0.0.5:41000" && order[5] == "192.168.56.1:41000");
-  }
-  // An older launcher names no extras: the list is what it always was.
-  const std::vector<std::string> old = order_candidates("127.0.0.1:41000", {}, {"192.168.1.20:41000", "127.0.0.1:41000"});
-  EXPECT(old.size() == 2 && old[0] == "127.0.0.1:41000" && old[1] == "192.168.1.20:41000");
-  // Nothing usable in, nothing out; and never more than asked for.
-  EXPECT(order_candidates("", {"0.0.0.0:5", "224.0.0.1:5", "1.2.3.4:0"}, {"x"}).empty());
-  EXPECT(order_candidates("203.0.113.9:41000", {"198.51.100.4:50000"}, {"192.168.1.20:41000"}, 2).size() == 2);
-}
-
+// ---------------------------------------------------------------- the punch list
 static void test_port_prediction() {
   // Neighbours of the public candidates only: +1, +2, +3, -1, never a candidate, never one twice.
   const std::vector<Endpoint> candidates = {
@@ -1657,10 +1658,20 @@ static void test_connect_diagnosis() {
   }
 }
 
-int main() {
-  test_stun_codec();
-  test_nat_addresses_and_mapping_text();
-  test_candidate_order();
+int main(int argc, char** argv) {
+  if (argc == 2 && std::strcmp(argv[1], "confirmed-gap") == 0) return enumerate_pair_lockstep();
+  if (argc == 2 && std::strcmp(argv[1], "stall-bound") == 0) {
+    test_stall_rule();
+    return g_failures != 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "advance-bound") == 0) {
+    test_advance_bound();
+    return g_failures != 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "disconnect-bound") == 0) {
+    test_disconnect_boundaries();
+    return g_failures != 0;
+  }
   test_port_prediction();
   test_descriptor_digest();
   test_security_packets();
@@ -1668,8 +1679,8 @@ int main() {
   test_handshake_and_match_state();
   test_wrong_expected_key();
   test_descriptor_mismatch();
-  test_stall_rule();
-  test_checksum_desync();
+  test_checksum_desync(2, false);
+  test_checksum_desync(0x100, true);
   test_lossy_two_thousand_frames();
   test_fake_game_states();
   test_time_sync_decisions();

@@ -5,11 +5,10 @@
 namespace lcancel::policy {
 // Slippi mode ids: Ranked=0, Unranked=1, Direct=2, Teams=3, Party=4; offline < 0.
 constexpr const char* auto_suppressed_mode(int mode) {
-  if (mode < 0 || mode == 2) return nullptr;
+  if (mode < 0 || mode == 2 || mode == 3) return nullptr;
   switch (mode) {
     case 0: return "Ranked";
     case 1: return "Unranked";
-    case 3: return "Teams";
     case 4: return "Party";
     default: return "this online mode";
   }

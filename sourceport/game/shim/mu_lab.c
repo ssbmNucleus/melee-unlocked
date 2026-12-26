@@ -22,19 +22,28 @@
 #include "mu_test_env.h"
 #include <dolphin/os.h>
 #include <melee/ft/fighter.h>
+#include <melee/ft/ft_0D31.h>
+#include <melee/ft/ft_0892.h>
 #include <melee/ft/types.h>
 #include <melee/ft/kinds/ftCommon/forward.h>
 #include <melee/ft/kinds/ftCommon/ftCo_0A01.h>
+#include <melee/ft/kinds/ftCommon/ftCo_Throw.h>
+#include <melee/ft/kinds/ftYoshi/forward.h>
 #include <melee/gm/gm_1A3F.h>
 #include <melee/gm/forward.h>
 #include <melee/gm/gmvs.h>
+#include <melee/gr/stage.h>
+#include <melee/it/it_279C.h>
+#include <melee/it/item.h>
+#include <melee/it/kinds/itmball.h>
+#include <melee/it/types.h>
 #include <melee/mp/mplib.h>
 #include <melee/pl/player.h>
 #include <sysdolphin/baselib/controller.h>
 #include <sysdolphin/baselib/gobj.h>
 
-#include "mu_hp.h"
 #include "mu_native.h"
+#include <mu_commands.h>
 
 int mu_online_active(void);
 int mu_online_pending(void);
@@ -43,11 +52,10 @@ int mu_online_abi_command(unsigned int command, const unsigned char* payload, un
                           unsigned char* response, unsigned int capacity, unsigned int* response_size);
 void mu_alarms_hold(void);
 void mu_alarms_release(void);
+int mu_boot_match_requested(void);
 
 /* Host commands (source_host.cpp), native only. */
-#define CMD_LAB_SAVE 0xF2
-#define CMD_LAB_LOAD 0xF3
-#define CMD_LAB_ADVANTAGE 0xF4   /* payload: s32 frames (BE), u8 1 hit / 2 shield */
+/* MU_CMD_LAB_ADVANTAGE (mu_commands.h): payload: s32 frames (BE), u8 1 hit / 2 shield */
 
 static int lab_saved;            /* a state is kept for the current Training session */
 enum { LAB_IDLE, LAB_RECORDING, LAB_PLAYING };
@@ -77,7 +85,6 @@ static unsigned int dummy_rng = 0x2545F491u;
 static int dummy_tech_side;        /* armed tech: 0 none, else stick side (+2 = in place) */
 static int dummy_tech_pressed;     /* the one shield press for this fall was made */
 
-char* getenv(const char* name);
 int mu_practice_dpad_keys(void);   /* shim/mu_practice_cpu.c: the Practice panel's "D-pad" row */
 
 static int lab_on(void)
@@ -86,26 +93,17 @@ static int lab_on(void)
     /* MELEE_LAB_ANY_MODE (tests only): the tools in any offline match, for scripted checks. */
     static int any_mode = -1;
     if (any_mode < 0) {
-        any_mode = getenv("MELEE_LAB_ANY_MODE") != NULL;
+        any_mode = mu_test_getenv("MELEE_LAB_ANY_MODE") != NULL;
     }
-    /* The 20XX Hack Pack's "SAVE STATES/REPLAYS" switch (its debug menu, shim/mu_hp_menu.c) turns
-     * the same tools on with the pack loaded, without the lab option. */
-    return ((options & MU_OPTION_LAB) != 0 || mu_hp_training(MU_HP_TRAINING_ON)) &&
+    return (options & MU_OPTION_LAB) != 0 &&
            (gm_GetCurrentGameMode() == GM_TRAINING || any_mode) &&
            !mu_online_active() && !mu_online_pending() && !mu_replay_abi_active();
-}
-
-/* The lab sets the bubble display only when its own option is on (not for the Hack Pack's switch,
- * which leaves the bubbles to 20XX TE's "Collision bubbles"). */
-static int lab_owns_bubbles(void)
-{
-    return (mu_game_options() & MU_OPTION_LAB) != 0 && lab_on();
 }
 
 /* A played back recording repeats: the lab's option or the Hack Pack's "LOOP REPLAY". */
 static int lab_loop(void)
 {
-    return (mu_game_options() & MU_OPTION_LAB_LOOP) != 0 || mu_hp_training(MU_HP_TRAINING_LOOP);
+    return (mu_game_options() & MU_OPTION_LAB_LOOP) != 0;
 }
 
 static int lab_command(unsigned int cmd)
@@ -125,7 +123,7 @@ static void lab_send_advantage(int frames, int kind)
     payload[2] = (unsigned char) ((unsigned int) frames >> 8);
     payload[3] = (unsigned char) frames;
     payload[4] = (unsigned char) kind;
-    mu_online_abi_command(CMD_LAB_ADVANTAGE, payload, sizeof payload, response, sizeof response, &got);
+    mu_online_abi_command(MU_CMD_LAB_ADVANTAGE, payload, sizeof payload, response, sizeof response, &got);
 }
 
 /* A fighter can act: its animation allows an interrupt, or it is in a free state (standing,
@@ -228,7 +226,7 @@ static void lab_bubbles(void)
 
 /* The lab's hitboxes switched off: with no other lab tool on, the lab itself turns off and its frame
  * code stops, so the fighters kept showing hitboxes until Training was left (player report, 0.9.991).
- * The model comes back once; 20XX TE's own "Collision bubbles" keeps them when it is on. */
+ * The model comes back once. */
 static void lab_bubbles_release(void)
 {
     HSD_GObj* gobj;
@@ -236,63 +234,12 @@ static void lab_bubbles_release(void)
         return;
     }
     lab_bubbles_shown = 0;
-    if (mu_te2(MU_TE2_BUBBLES)) {
-        return;
-    }
     for (gobj = HSD_GObjPLinkHead[HSD_GOBJ_PLINK_FIGHTER]; gobj != NULL; gobj = gobj->next) {
         Fighter* fp = GET_FIGHTER(gobj);
         if (fp != NULL) {
             fp->x21FC_flag.byte = 1;
         }
     }
-}
-
-/* 20XX TE "Collision bubbles": hitboxes and hurt capsules over the model in any offline match
- * (the lab's own setting wins in Training while the lab is on). Switching it off puts the model back. */
-void mu_te_frame_begin(void)
-{
-    int mu_console_frame_begin(void);
-    static int shown;
-    int want;
-    HSD_GObj* gobj;
-    mu_console_frame_begin();
-    want = mu_te2(MU_TE2_BUBBLES) && !lab_owns_bubbles();
-    if (mu_te2(MU_TE2_COLOR_OVERLAYS)) {
-        /* 20XX TE "Color overlays": green on every frame a fighter can act, so gaps between
-         * actions (frame holes) show. The tint lasts two frames and is renewed while it applies;
-         * an effect the game is already showing on that slot is left alone. */
-        for (gobj = HSD_GObjPLinkHead[HSD_GOBJ_PLINK_FIGHTER]; gobj != NULL; gobj = gobj->next) {
-            Fighter* fp = GET_FIGHTER(gobj);
-            ColorOverlay* co;
-            if (fp == NULL || !lab_can_act(fp)) {
-                continue;
-            }
-            co = &fp->x488;
-            if (fp->x408.x28_colanim.i != 0 || co->x28_colanim.i != 0 || co->x8_ptr1 != NULL ||
-                (co->x7C_color_enable && co->x34_color_green < 200.0F))
-            {
-                continue;
-            }
-            co->x4_pri = 2;
-            co->x7C_color_enable = true;
-            co->x30_color_red = 40.0F;
-            co->x34_color_green = 255.0F;
-            co->x38_color_blue = 40.0F;
-            co->x3C_color_alpha = 110.0F;
-            co->x40_colorblend_red = co->x44_colorblend_green = co->x48_colorblend_blue = 0.0F;
-            co->x4C_colorblend_alpha = 0.0F;
-        }
-    }
-    if (!want && !shown) {
-        return;
-    }
-    for (gobj = HSD_GObjPLinkHead[HSD_GOBJ_PLINK_FIGHTER]; gobj != NULL; gobj = gobj->next) {
-        Fighter* fp = GET_FIGHTER(gobj);
-        if (fp != NULL) {
-            fp->x21FC_flag.byte = want ? 3 : 1;
-        }
-    }
-    shown = want;
 }
 
 /* MELEE_LAB_TEST=frame,frame,... (tests only): key presses at those match frames, so a scripted run
@@ -307,7 +254,7 @@ static u32 lab_test_presses(void)
     const int now = (int) gm_GetFrameCount();
     int i;
     if (!parsed) {
-        const char* spec = getenv("MELEE_LAB_TEST");
+        const char* spec = mu_test_getenv("MELEE_LAB_TEST");
         parsed = 1;
         while (spec != NULL && *spec && count < 16) {
             int v = 0;
@@ -351,9 +298,9 @@ void mu_lab_frame_begin(void)
         lab_session = (unsigned int) gm_GetCurrentSceneIndex() + 1u;
         lab_saved = 0;   /* a new Training session starts without a state */
     }
-    /* The keys follow the Practice panel's "D-pad" row (or the Hack Pack's switch): its hitboxes
-     * also turn the lab on, and must not take over the D-pad (Up is a taunt) by themselves. */
-    pressed = (mu_practice_dpad_keys() || mu_hp_training(MU_HP_TRAINING_ON) ? lab_pressed() : 0u) | lab_test_presses();
+    /* The keys follow the Practice panel's "D-pad" row: its hitboxes also turn the lab on, and must
+     * not take over the D-pad (Up is a taunt) by themselves. */
+    pressed = (mu_practice_dpad_keys() ? lab_pressed() : 0u) | lab_test_presses();
     if (pressed & (HSD_PAD_DPADDOWN | HSD_PAD_DPADUP | HSD_PAD_DPADLEFT | HSD_PAD_DPADRIGHT)) {
         lab_loop_pending = 0;   /* any lab key ends a loop */
     }
@@ -361,7 +308,7 @@ void mu_lab_frame_begin(void)
         lab_loop_pending = 0;
         if (lab_saved && lab_rec_len > 0 && lab_loop()) {
             mu_alarms_hold();
-            lab_command(CMD_LAB_LOAD);
+            lab_command(MU_CMD_LAB_LOAD);
             mu_alarms_release();
             lab_mode = LAB_PLAYING;
             lab_pos = 0;
@@ -371,7 +318,7 @@ void mu_lab_frame_begin(void)
         if (lab_mode == LAB_RECORDING) {
             lab_mode = LAB_IDLE;
             OSReport("[lab] recording stopped, %d frames\n", lab_rec_len);
-        } else if (lab_command(CMD_LAB_SAVE) == 0) {
+        } else if (lab_command(MU_CMD_LAB_SAVE) == 0) {
             lab_saved = 1;
             lab_mode = LAB_RECORDING;
             lab_rec_len = 0;
@@ -380,19 +327,19 @@ void mu_lab_frame_begin(void)
         }
     } else if ((pressed & HSD_PAD_DPADUP) && lab_saved && lab_rec_len > 0) {
         mu_alarms_hold();
-        lab_command(CMD_LAB_LOAD);
+        lab_command(MU_CMD_LAB_LOAD);
         mu_alarms_release();
         lab_mode = LAB_PLAYING;
         lab_pos = 0;
         OSReport("[lab] playing back %d frames\n", lab_rec_len);
     } else if (pressed & HSD_PAD_DPADRIGHT) {
-        if (lab_command(CMD_LAB_SAVE) == 0) {
+        if (lab_command(MU_CMD_LAB_SAVE) == 0) {
             lab_saved = 1;
             OSReport("[lab] state saved\n");
         }
     } else if ((pressed & HSD_PAD_DPADLEFT) && lab_saved) {
         mu_alarms_hold();   /* timers are hardware: they keep their schedule through a load */
-        lab_command(CMD_LAB_LOAD);
+        lab_command(MU_CMD_LAB_LOAD);
         mu_alarms_release();
         lab_mode = LAB_IDLE;   /* a plain return stops any recording or playback */
         OSReport("[lab] state loaded\n");
@@ -531,83 +478,142 @@ static int dummy_behavior(Fighter* fp, MuLabInput* out)
     return 0;
 }
 
-/* 20XX TE "CPU smart DI": every CPU DIs at random (toward, away or not at all), uses survival DI
- * (up and toward the stage) against strong hits, and techs at random (in place, either way, or
- * not). State per player; it is ordinary game state, and its random numbers are its own. */
-typedef struct SmartDi {
-    int was_hit, side_x, side_y, tech_side, tech_pressed;
-} SmartDi;
-static SmartDi smart_di[6];
-static unsigned int smart_rng = 0x6A09E667u;
-
-static unsigned int smart_rand(unsigned int n)
+/* Drive the regular fighter input path. Every phase starts on level ground and
+ * leaves enough time for the move and its effect to finish before resetting. */
+static int recipe_combat(Fighter* fp, MuLabInput* out, u32 frame)
 {
-    smart_rng = smart_rng * 1103515245u + 12345u;
-    return (smart_rng >> 16) % n;
+    enum { first_frame = 150, phase_length = 170, actions = 9 };
+    static unsigned int observed[2];
+    const int port = fp->player_idx;
+    if (port >= 2 || frame < first_frame) return 0;
+    const int phase = (frame - first_frame) / phase_length;
+    if (phase >= 2 * actions) return 0;
+    const int active_port = phase / actions;
+    const int action = phase % actions;
+    const int throwing = action >= 1 && action <= 4;
+    const int phase_time = (frame - first_frame) % phase_length;
+    const int retry = throwing && phase_time >= 84 && !(observed[active_port] & (1u << action));
+    const int time = retry ? phase_time - 84 : phase_time;
+    const float inward = port == 0 ? 1.0f : -1.0f;
+    __builtin_memset(out, 0, sizeof *out);
+    if (time < 3) {
+        if (fp->victim_gobj) ftCo_800DC920(fp->gobj, fp->victim_gobj);
+        Vec3 start = { -inward * (throwing ? (retry ? 1.0f : 2.5f) : 36.0f), 1, 0 };
+        if (!mpLib_80054ED8(fp->coll_data.floor.index)) {
+            const int floor = mpLib_8005199C_Floor(&start, -1, -1);
+            if (floor < 0) return 0;
+            fp->coll_data.floor.index = floor;
+        }
+        fp->facing_dir = inward;
+        fp->cur_pos = start;
+        fp->gr_vel = 0;
+        fp->self_vel = (Vec3) { 0 };
+        fp->x8c_kb_vel = (Vec3) { 0 };
+        ft_8008A2BC(fp->gobj);
+    }
+    if (port != active_port) return 1;
+    if (time >= 12 && time < 52) {
+        if (action == 0) {
+            out->buttons = HSD_PAD_L;
+            out->l = 1;
+        } else if (!throwing) {
+            out->buttons = HSD_PAD_B;
+            out->lx = action == 6 ? inward : 0;
+            out->ly = action == 7 ? 1 : action == 8 ? -1 : 0;
+        }
+    }
+    const int state = fp->motion_id;
+    if (throwing && time >= 12 && time < 17) out->buttons = HSD_PAD_Z;
+    if (throwing && state == ftCo_MS_CatchWait) {
+        out->lx = out->cx = action == 1 ? inward : action == 2 ? -inward : 0;
+        out->ly = out->cy = action == 3 ? 1 : action == 4 ? -1 : 0;
+    }
+    if (action == 1 && time >= 75 && time < 90 && fp->victim_gobj && state >= ftCo_MS_Count) {
+        // The initial forward throw can leave its victim in a cargo hold.
+        out->buttons = HSD_PAD_A;
+        out->lx = inward;
+    }
+    const int shielding = (state >= ftCo_MS_GuardOn && state <= ftCo_MS_GuardReflect) ||
+                          (fp->kind == Ft_Kind_Yoshi && state >= ftYs_MS_GuardOn_0 && state <= ftYs_MS_GuardOn_1);
+    if (time > 12 && !(observed[port] & (1u << action)) &&
+        ((action == 0 && shielding) ||
+         (throwing && state == ftCo_MS_ThrowF + action - 1) ||
+         (action >= 5 && state >= ftCo_MS_Count))) {
+        observed[port] |= 1u << action;
+        OSReport("recipe action port=%d action=%d state=%d\n", port + 1, action, state);
+    }
+    return 1;
 }
 
-static int cpu_smart_di(Fighter* fp, MuLabInput* out)
+/* Render fixtures run through normal item/KO logic with scripted, repeatable setup. */
+static int recipe_fixture(Fighter* fp, MuLabInput* out)
 {
-    SmartDi* s = &smart_di[fp->player_idx < 6 ? fp->player_idx : 0];
-    const int hitlag = fp->dmg.x195c_hitlag_frames > 0.0f;
-    const int hit = hitlag || fp->x221C_b6;
-    const int tumbling = fp->ground_or_air == GA_Air &&
-                         (hit || fp->motion_id == ftCo_MS_DamageFall ||
-                          (fp->motion_id >= ftCo_MS_DamageHi1 && fp->motion_id <= ftCo_MS_DamageFlyRoll));
-    if (hit && !s->was_hit) {
-        /* a new hit: survival DI for a strong one (long hitlag), otherwise a random side */
-        const int toward_center = fp->cur_pos.x > 0.0f ? -1 : 1;
-        if (fp->dmg.x195c_hitlag_frames >= 12.0f) {
-            s->side_x = toward_center;
-            s->side_y = 1;
-        } else {
-            const unsigned int pick = smart_rand(3);
-            s->side_x = pick == 0 ? 0 : pick == 1 ? 1 : -1;
-            s->side_y = 0;
+    static const char* items;
+    static int blast_zones;
+    static int combat;
+    static int initialized;
+    if (!initialized) {
+        items = mu_test_getenv("MELEE_TEST_RECIPE_ITEMS");
+        blast_zones = mu_test_getenv("MELEE_TEST_RECIPE_BLAST_ZONES") != NULL;
+        combat = mu_test_getenv("MELEE_TEST_RECIPE_COMBAT") != NULL;
+        initialized = 1;
+    }
+    if ((!items && !blast_zones && !combat) || fp->is_sub_fighter || !mu_boot_match_requested() ||
+        mu_online_active() || mu_replay_abi_active()) return 0;
+    const u32 frame = gm_GetFrameCount();
+    if (combat) return recipe_combat(fp, out, frame);
+    if (blast_zones) {
+        /* Leave the other fighter in the camera while this port dies and respawns. */
+        const u32 start = 170 + 200 * fp->player_idx;
+        const char* side = NULL;
+        if (frame == start) {
+            fp->cur_pos.x = Stage_GetBlastZoneLeftOffset() - 5;
+            side = "left";
+        } else if (frame == start + 420) {
+            fp->cur_pos.x = Stage_GetBlastZoneRightOffset() + 5;
+            side = "right";
+        } else if (frame == start + 840) {
+            fp->cur_pos.y = Stage_GetBlastZoneBottomOffset() - 5;
+            side = "bottom";
+        } else if (frame == start + 1260) {
+            fp->cur_pos.y = Stage_GetBlastZoneTopOffset() + 5;
+            fp->x8c_kb_vel.y = 1000;
+            side = "top";
         }
-        s->tech_side = 0;
-        s->tech_pressed = 0;
-    }
-    s->was_hit = hit;
-    if (hitlag) {
-        __builtin_memset(out, 0, sizeof *out);
-        out->lx = s->side_y ? 0.7f * (float) s->side_x : (float) s->side_x;
-        out->ly = s->side_y ? 0.7f : 0.0f;
-        return 1;
-    }
-    if (!tumbling) {
-        s->tech_side = 0;
-        s->tech_pressed = 0;
-        return 0;
-    }
-    if (!s->tech_pressed) {
-        const float vx = fp->self_vel.x + fp->x8c_kb_vel.x;
-        const float vy = fp->self_vel.y + fp->x8c_kb_vel.y;
-        const float ax = fp->coll_data.cur_pos.x + fp->coll_data.ecb.bottom.x;
-        const float ay = fp->coll_data.cur_pos.y + fp->coll_data.ecb.bottom.y + 1.0f;
-        Vec3 floor_pos, normal;
-        int line = -1;
-        u32 flags = 0;
-        if (vy < 0.0f && mpCheckFloor(ax, ay, ax + vx * 6.0f, ay + vy * 6.0f - 2.0f, 0.0f, &floor_pos, &line,
-                                      &flags, &normal, -1, -1, -1, NULL, NULL))
-        {
-            const unsigned int pick = smart_rand(4);   /* in place, left, right, no tech */
-            s->tech_pressed = 1;
-            if (pick == 3) {
-                s->tech_side = 0;
-                return 0;
-            }
-            s->tech_side = pick == 0 ? 2 : pick == 1 ? -1 : 1;
-            __builtin_memset(out, 0, sizeof *out);
-            out->buttons = HSD_PAD_R;
-            out->r = 1.0f;
-            out->lx = s->tech_side == 2 ? 0.0f : (float) s->tech_side;
-            return 1;
+        if (side && ftCo_800D3158(fp->gobj)) {
+            OSReport("recipe KO port=%d side=%s state=%d\n", fp->player_idx + 1, side, fp->motion_id);
         }
-    } else if (s->tech_side != 0) {
-        __builtin_memset(out, 0, sizeof *out);
-        out->lx = s->tech_side == 2 ? 0.0f : (float) s->tech_side;
-        return 1;
+    }
+    if (items && fp->player_idx == 0 && frame >= 120 && (frame - 120) % 300 == 0) {
+        const char* p = items;
+        int offset = (frame - 120) / 300;
+        int kind = 0;
+        SpawnItem spawn = { 0 };
+        Item_GObj* item;
+        for (; *p && offset; ++p) if (*p == ',') --offset;
+        if (offset || *p < '0' || *p > '9') return 0;
+        do { kind = 10 * kind + *p++ - '0'; } while (kind <= 255 && *p >= '0' && *p <= '9');
+        if (!(kind <= It_Kind_M_Ball || (kind >= It_PKind_Start && kind < It_PKind_Terminate))) return 0;
+        spawn.kind = kind >= It_PKind_Start ? It_Kind_M_Ball : kind;
+        spawn.prev_pos = fp->cur_pos;
+        spawn.prev_pos.x = 0;
+        spawn.prev_pos.y += 15;
+        spawn.prev_pos.z = 0;
+        spawn.pos = spawn.prev_pos;
+        spawn.facing_dir = 1;
+        spawn.x44_flag.b0 = 1;
+        item = Item_80268B18(&spawn);
+        if (item == NULL) return 0;
+        if (kind >= It_PKind_Start) {
+            gm_GetStartMeleeRules()->x28 = kind;
+            itMball_80297E8C(item);
+            /* Use the actual Poké Ball spawn path, then prevent its delayed duplicate. */
+            Item* ball = item->user_data;
+            ball->on_accessory = NULL;
+            ball->xDD4_itemVar.mball.b1 = it_8027AB64(item);
+            if (!ball->xDD4_itemVar.mball.b1) return 0;
+        }
+        OSReport("recipe item kind=%d\n", kind);
     }
     return 0;
 }
@@ -616,6 +622,7 @@ int mu_lab_input(void* fighter, MuLabInput* out)
 {
     Fighter* fp = fighter;
     const int dummy = fp->player_idx == 1 && !fp->is_sub_fighter;
+    if (recipe_fixture(fp, out)) return 1;
     /* MELEE_TEST_CPU_FALL=<frame> (tests only): after that match frame every fighter but player 1 is
      * moved below the blast zone, so a hidden Classic run wins its stage and reaches STAGE CLEAR. */
     static int cpu_fall = -2;
@@ -634,32 +641,8 @@ int mu_lab_input(void* fighter, MuLabInput* out)
         fp->cur_pos.y = -1000.0f;
     }
     if (!lab_on()) {
-        /* MELEE_TE_FAKE_ATTACK (tests only): player 1 walks to player 2 and forward smashes it once
-         * a second in any offline match, so CPU smart DI can be checked without a controller. */
-        static int te_fake = -1;
-        if (te_fake < 0) {
-            te_fake = mu_test_getenv("MELEE_TE_FAKE_ATTACK") != NULL;
-        }
-        if (te_fake && fp->player_idx == 0 && !fp->is_sub_fighter && !mu_online_active()) {
-            HSD_GObj* d = Player_GetEntity(1);
-            const int t = gm_GetFrameCount() % 60;
-            float dx = 0.0f;
-            if (d != NULL && d->user_data != NULL) {
-                dx = ((Fighter*) d->user_data)->cur_pos.x - fp->cur_pos.x;
-            }
-            __builtin_memset(out, 0, sizeof *out);
-            if (dx > 18.0f || dx < -18.0f) {
-                out->lx = dx > 0.0f ? 0.6f : -0.6f;
-            } else if (t < 3) {
-                out->cx = dx >= 0.0f ? 1.0f : -1.0f;
-            }
-            return 1;
-        }
         if (mu_practice_cpu_drive(fp, out)) {
             return 1;
-        }
-        if (ftCo_IsCpuControlled(fp) && mu_te2(MU_TE2_CPU_SMART_DI)) {
-            return cpu_smart_di(fp, out);
         }
         return 0;
     }
@@ -669,7 +652,7 @@ int mu_lab_input(void* fighter, MuLabInput* out)
     if (lab_mode == LAB_IDLE) {
         static int fake_attack = -1;
         if (fake_attack < 0) {
-            fake_attack = getenv("MELEE_LAB_FAKE_ATTACK") != NULL;
+            fake_attack = mu_test_getenv("MELEE_LAB_FAKE_ATTACK") != NULL;
         }
         if (fake_attack && fp->player_idx == 0 && !fp->is_sub_fighter) {
             /* MELEE_LAB_FAKE_ATTACK (tests only): player 1 walks to the dummy and forward smashes
@@ -713,7 +696,7 @@ int mu_lab_input(void* fighter, MuLabInput* out)
                  * walk right and left in half-second turns, jumping every second and a half. */
                 static int fake = -1;
                 if (fake < 0) {
-                    fake = getenv("MELEE_LAB_FAKE_INPUT") != NULL;
+                    fake = mu_test_getenv("MELEE_LAB_FAKE_INPUT") != NULL;
                 }
                 if (fake) {
                     __builtin_memset(out, 0, sizeof *out);
@@ -744,13 +727,6 @@ int mu_lab_input(void* fighter, MuLabInput* out)
         return 1;
     }
     return 0;
-}
-
-/* A Training session ends (scene exit): the kept state belongs to it. */
-void mu_lab_session_end(void)
-{
-    lab_saved = 0;
-    lab_session = 0;
 }
 
 /* Snapshot exclusions: the lab's own bookkeeping must survive the loads it asks for. */
@@ -785,7 +761,7 @@ int mu_test_classic_stage(void)
 
 /* MELEE_TEST_VS_STAGE=<n> (tests only): VS mode goes straight to stage n, the external id the stage
  * select would pick (32 Final Destination, 31 Battlefield, 28 Dream Land, 2 Fountain of Dreams,
- * 3 Pokemon Stadium, 8 Yoshi's Story, or an m-ex disc's added ids), so a hidden run reaches any stage.
+ * 3 Pokemon Stadium, 8 Yoshi's Story), so a hidden run bypasses stage select.
  * Unset: -1, the select. */
 int mu_test_vs_stage(void)
 {
@@ -801,41 +777,6 @@ int mu_test_vs_stage(void)
         }
     }
     return *v == '\0' ? n : -1;
-}
-
-/* MELEE_TEST_MEX_ICON=<n>[,<n>...] (tests only): on an m-ex disc's stage select, A or START picks
- * icon n wherever the cursor is, the next number at the next stage select (the last one repeats),
- * so a hidden run reaches any added stage, or a series of them. Unset: -1. */
-static int mu_test_mex_icon_index;
-int mu_test_mex_icon(void)
-{
-    const char* v = mu_test_getenv("MELEE_TEST_MEX_ICON");
-    int k = 0, n = -1;
-    if (v == NULL) {
-        return -1;
-    }
-    while (*v != '\0') {
-        int value = 0, digits = 0;
-        while (*v >= '0' && *v <= '9' && value <= 1023) {
-            value = value * 10 + (*v++ - '0');
-            ++digits;
-        }
-        if (digits == 0 || value > 1023 || (*v != ',' && *v != '\0')) {
-            return -1;
-        }
-        n = value;
-        if (k++ == mu_test_mex_icon_index) {
-            return n;
-        }
-        if (*v == ',') {
-            ++v;
-        }
-    }
-    return n;
-}
-void mu_test_mex_icon_next(void)
-{
-    ++mu_test_mex_icon_index;
 }
 
 /* MELEE_TEST_CSS_CHAR=<a>[,<b>,<c>,<d>] (tests only): on each visit to a character select, the hand
@@ -879,7 +820,7 @@ int mu_test_css_char(int port)
             n = -1;
         } else if (*p >= '0' && *p <= '9') {
             n = (n < 0 ? 0 : n * 10) + (*p - '0');
-            if (n > 127) {   /* m-ex discs add external ids past 32 */
+            if (n > 127) {
                 return -1;
             }
         } else {
@@ -892,19 +833,60 @@ int mu_test_css_char(int port)
 /* MELEE_TEST_CSS_HAND=<x>,<y>[,<after>] (tests only): P1's hand is held at x, y (the select's
  * units: the right limit is x 26) every frame of a CSS visit from frame <after> of the visit on
  * (0 by default), so a capture can put the hand on what lies there. A plain A can pick a fighter
- * first (MELEE_TEST_CSS_CHAR) when <after> leaves it the time. */
+ * first (MELEE_TEST_CSS_CHAR) when <after> leaves it the time. More places follow after ';'
+ * (<x>,<y>,<after>;<x>,<y>,<after>...): from each one's frame on the hand is held there instead, so
+ * a script can walk the hand to a door's button, a coin and a fighter in turn. */
+#define CSS_HAND_STOPS 8
+static int css_hand_stops;
+static float css_hand_stop[CSS_HAND_STOPS][3];
 int mu_test_css_hand(int port, float* x, float* y)
 {
-    static int parsed = 0, on = 0, after = 0, visit = 0, frames = 0;
-    static float hx = 0.0f, hy = 0.0f;
+    /* ...[,<x2>,<y2>,<after2>]: from frame <after2> of the visit on, held at x2, y2 instead. While the
+     * hand drives a CPU's AI list (shim/mu_cpu_ai.c) it is let go, so a script's stick moves it there. */
+    static int parsed = 0, on = 0, after = 0, visit = 0, frames = 0, after2 = -1;
+    static float hx = 0.0f, hy = 0.0f, hx2 = 0.0f, hy2 = 0.0f;
     if (!parsed) {
         const char* v = mu_test_getenv("MELEE_TEST_CSS_HAND");
-        float field[3] = { 0.0f, 0.0f, 0.0f };
+        float field[6] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
         int n = 0;
         parsed = 1;
         if (v != NULL && *v != '\0') {
             const char* p = v;
-            while (n < 3) {
+            const char* semi;
+            for (semi = v; *semi != '\0'; ++semi) {
+                if (*semi == ';' && css_hand_stops < CSS_HAND_STOPS) {
+                    float f[3] = { 0.0f, 0.0f, 0.0f };
+                    const char* q = semi + 1;
+                    int k;
+                    for (k = 0; k < 3; k++) {
+                        float sign = 1.0f, value = 0.0f, scale = 0.0f;
+                        if (*q == '-') {
+                            sign = -1.0f;
+                            ++q;
+                        }
+                        for (; (*q >= '0' && *q <= '9') || *q == '.'; ++q) {
+                            if (*q == '.') {
+                                scale = 1.0f;
+                                continue;
+                            }
+                            value = value * 10.0f + (float) (*q - '0');
+                            if (scale > 0.0f) {
+                                scale *= 10.0f;
+                            }
+                        }
+                        f[k] = sign * (scale > 0.0f ? value / scale : value);
+                        if (*q == ',') {
+                            ++q;
+                        }
+                    }
+                    css_hand_stop[css_hand_stops][0] = f[0];
+                    css_hand_stop[css_hand_stops][1] = f[1];
+                    css_hand_stop[css_hand_stops][2] = f[2];
+                    ++css_hand_stops;
+                }
+            }
+            /* the first place (up to ';'): <x>,<y>[,<after>[,<x2>,<y2>,<after2>]] */
+            while (n < 6) {
                 float sign = 1.0f, value = 0.0f, scale = 0.0f;
                 int digits = 0;
                 if (*p == '-') {
@@ -936,6 +918,11 @@ int mu_test_css_hand(int port, float* x, float* y)
         hx = field[0];
         hy = field[1];
         after = n >= 3 ? (int) field[2] : 0;
+        if (n >= 6) {
+            hx2 = field[3];
+            hy2 = field[4];
+            after2 = (int) field[5];
+        }
     }
     if (!on || port != 0) {
         return 0;
@@ -944,11 +931,24 @@ int mu_test_css_hand(int port, float* x, float* y)
         visit = css_char_visit;
         frames = 0;
     }
-    if (frames++ < after) {
+    if (frames++ < after || mu_cpu_ai_hand_busy(port)) {
         return 0;
     }
     *x = hx;
     *y = hy;
+    if (after2 >= 0 && frames > after2) {
+        *x = hx2;
+        *y = hy2;
+    }
+    {   /* places after ';' override the ones above from their own frame on */
+        int k;
+        for (k = 0; k < css_hand_stops; k++) {
+            if (frames > (int) css_hand_stop[k][2]) {
+                *x = css_hand_stop[k][0];
+                *y = css_hand_stop[k][1];
+            }
+        }
+    }
     return 1;
 }
 

@@ -1,0 +1,38 @@
+{
+  "data": [
+    {
+      "id": 16606,
+      "mod_id": 14265,
+      "mod_card_count": 1,
+      "mod_card_count_with_duplicates": null,
+      "type": "custom_stage",
+      "title": "Asgard - Rumble Arena",
+      "description": "Stage import from Rumble Arena Goes over Bowser's Target test and loads with this code Mute City loads Bowser's Target Test: 043F0898 0210082A\n\nOriginally posted by Pigs on ssbmtextures.com on December 31, 2020",
+      "author": "SSBM Textures",
+      "creator": "Pigs",
+      "filename": "Asgard/Asgard(GrTKp).dat",
+      "character": null,
+      "color": null,
+      "stage": "Bowser's Target Test",
+      "stage_file": "GrTKp.dat",
+      "slippi_safe": null,
+      "download_count": 2,
+      "updated_at": "2026-12-02T02:06:10.145438Z",
+      "page_url": "https://ssbmnucleus.net/post/14265/asgard-rumble-arena",
+      "thumbnail_url": "https://media.ssbmnucleus.net/posts/2020/12/post_14265/screenshot_0__thumb.webp",
+      "csp_url": null,
+      "stock_url": null,
+      "portrait_shared": false,
+      "hidden_duplicate": false,
+      "preview_url": "https://media.ssbmnucleus.net/posts/2020/12/post_14265/screenshot_0.png",
+      "export_url": null,
+      "zip_url": "https://media.ssbmnucleus.net/posts/2020/12/post_14265/files.zip",
+      "download_url": "https://media.ssbmnucleus.net/posts/2020/12/post_14265/Asgard/Asgard(GrTKp).dat",
+      "file_url": "https://media.ssbmnucleus.net/posts/2020/12/post_14265/Asgard/Asgard(GrTKp).dat",
+      "size": 1500290,
+      "sha256": "f7015b42a3204e0e549b7dbc736d808092df4de6c28842040a69074ac86945f2"
+    }
+  ],
+  "next_cursor": null,
+  "total": 11
+}

@@ -2,8 +2,6 @@
  * Squad Strike idea: Chris's friend Tyler (Squad Strike Gecko codes).
  */
 #include "mu_squad.h"
-#if MU_SQUAD
-#ifndef MU_NO_SLIPPI
 #include <string.h>
 int snprintf(char* buffer, __SIZE_TYPE__ size, const char* format, ...);
 #include <dolphin/dvd.h>
@@ -14,24 +12,11 @@ int snprintf(char* buffer, __SIZE_TYPE__ size, const char* format, ...);
 #include <melee/lb/lbfile.h>
 #include <melee/ef/types.h>
 #include <mu_native.h>
-#include <mu_lobby_wire.h>
+#include <mu_wire.gen.h>
 
 static bool online_chosen, online_ready, host_supported, selection_accepted;
 /* Squad Strike in a friend room (Direct): each lock-in carries its lineup, there is no search. */
 static bool online_friend;
-static bool lobby_chosen;
-bool gmSquad_LobbyChosen(void) { return lobby_chosen; }
-void gmSquad_LobbyChoose(bool chosen)
-{
-    if (lobby_chosen != chosen) { gmSquad_ClearAll(); gmSquad_Disable(); online_ready = false; }
-    lobby_chosen = chosen;
-}
-bool gmSquad_LobbyAdmission(void)
-{
-    u8 op = MU_LOBBY_OP_SQUAD_ADMISSION;
-    if (!gmSquad_OnlineBudget()) return false;
-    return mu_lobby_send(&op, 1) != 0;
-}
 /* A friend room's lock-in, held until the friend's game is heard from (MU_SQUAD_ROOM_WAITING).
  * It is the one line shown without Squad Strike chosen: the friend may still pick it. */
 static const char wait_text[] = "Waiting for your friend's game...";
@@ -76,8 +61,12 @@ static GmSquadMember own_extras[GMSQUAD_EXTRA];
 static u8 own_coin_pos;
 static bool saved_own;
 
+/* Squad Strike in Direct: this match's setup came from the host (gmSquad_DirectSetup). */
+static bool direct_ready;
+bool gmSquad_DirectLive(void) { return direct_ready; }
+
 bool gmSquad_OnlineChosen(void) { return online_chosen; }
-bool gmSquad_OnlineReady(void) { return (online_chosen || lobby_chosen) && online_ready; }
+bool gmSquad_OnlineReady(void) { return (online_chosen && online_ready) || direct_ready; }
 bool gmSquad_OnlineFriend(void) { return online_chosen && online_friend; }
 bool gmSquad_OnlineLive(int mode)
 {
@@ -96,7 +85,7 @@ bool gmSquad_OnlineEditable(void)
 }
 void gmSquad_OnlineChoose(bool chosen)
 {
-    u8 payload[2] = { 0, chosen ? 1 : 0 }, accepted = 0;
+    u8 payload[2] = { MUW_SQUAD_OP_CHOOSE, chosen ? 1 : 0 }, accepted = 0;
     unsigned got = 0;
     online_friend = false; /* the friend-room choice is made again by gmSquad_OnlineChooseFriend */
     if (online_error == wait_text) online_error = "";
@@ -147,25 +136,6 @@ void gmSquad_OnlineRoom(int mode)
         OSReport("squad: Squad Strike off, this friend room is not Squad Strike\n");
         gmSquad_OnlineChoose(false);
     }
-}
-bool gmSquad_OnlineFriendJoin(void)
-{
-    const MuMatchState* match = mu_slippi_match_state();
-    int answer;
-    if (mu_slippi_state()->mode != MU_SLP_MODE_DIRECT || match->connection_state != MU_SLP_MM_CONNECTION_SUCCESS) {
-        if (online_error == wait_text) online_error = "";
-        return false;
-    }
-    friend_refusal();
-    /* Only a connected room can have the friend's pick; never after this side locked in. */
-    if (online_chosen || match->local_ready) return false;
-    answer = friend_room_answer();
-    if (answer != MU_SQUAD_ROOM_WAITING && online_error == wait_text) online_error = "";
-    if (answer != MU_SQUAD_ROOM_SQUAD) return false;
-    gmSquad_OnlineChooseFriend(true);
-    gmSquad_OnlineCss();
-    friend_refusal();
-    return true;
 }
 /* gmSquad_OnlineFriendLockIn said no only to wait for the friend's game (not a refusal). */
 bool gmSquad_OnlineFriendHeld(void) { return online_error == wait_text; }
@@ -247,7 +217,7 @@ void gmSquad_OnlineCss(void)
 bool gmSquad_OnlineSelect(u8 coin_ck, u8 coin_color)
 {
     GmSquadMember lineup[GMSQUAD_SIZE];
-    u8 payload[2 + 2 * GMSQUAD_SIZE] = { 1, 0 };
+    u8 payload[2 + 2 * GMSQUAD_SIZE] = { MUW_SQUAD_OP_SELECT, 0 };
     u8 accepted = 0;
     unsigned got = 0;
     int i, count;
@@ -303,7 +273,7 @@ static void put32(u8* p, u32 value)
 }
 static void budget_fact(void* ctx, const char* name, int use)
 {
-    u8 payload[137] = { 3 };
+    u8 payload[137] = { MUW_SQUAD_OP_BUDGET_FACT };
     int entry;
     size_t length;
     u32 bytes = 0xFFFFFFFFu;
@@ -322,16 +292,11 @@ static void budget_fact(void* ctx, const char* name, int use)
     if (mu_slippi_cmd(MU_SQUAD_COMMAND, payload, (unsigned) (11 + length), NULL, 0, NULL))
         budget_ok = false;
 }
-/* The host answers the budget with 1, or 2 when a costume's standard copy (the disc's own) is
- * itself over its fighter's fixed size, 3 when that copy is a mod profile's: a skin over it loads
- * that copy instead, so only then can the trim's sizes not hold. Cosmetics never refuse a search
- * otherwise. */
+/* The host checks whether retail costume files fit the online budget. */
 static bool budget_answer(u8 accepted)
 {
-    if (accepted == 2 || accepted == 3) {
-        online_error = accepted == 3 ?
-            "This mod's costumes are too big for Squad Strike online. Search refused." :
-            "This disc's own costumes are too big for Squad Strike online. Search refused.";
+    if (accepted == 2) {
+        online_error = "This disc's own costumes are too big for Squad Strike online. Search refused.";
         search_refused = true;
         return false;
     }
@@ -341,15 +306,15 @@ extern const char* mu_ground_stage_file(int grkind);
 extern int Stage_8022519C(int stkind);
 bool gmSquad_OnlineBudget(void)
 {
-    u8 payload[9] = { 2 }, finish = 4, accepted = 0;
+    u8 payload[9] = { MUW_SQUAD_OP_BUDGET_BEGIN }, finish = MUW_SQUAD_OP_BUDGET_FINISH, accepted = 0;
     u32 main_bytes, animation_bytes;
     int ck, color, target, i;
     unsigned got = 0;
-    if (!online_chosen && !mu_lobby_css()) return false;
+    if (!online_chosen) return false;
     /* Every check below sets its own refusal again: drop a stale one before re-checking. */
     if (search_refused) online_error = "";
     search_refused = false;
-    if (!host_supported && !mu_lobby_css()) {
+    if (!host_supported) {
         online_error = online_friend ? friend_refused : "Host has no Squad Strike support. Search refused.";
         search_refused = true;
         OSReport("squad: host has no squad support, search refused\n");
@@ -406,55 +371,6 @@ bool gmSquad_OnlineBudget(void)
     return budget_accepted;
 }
 
-/* Friends' costume rule (MU_SQUAD_OP_CONSOLE): one costume or hat fact, op 3's bytes after the
- * console op, with the same fixed size and name the identity scan sends. ctx is the fighter kind. */
-static void console_fact(void* ctx, const char* name, int use)
-{
-    u8 payload[138] = { MU_SQUAD_OP_CONSOLE, MU_SQUAD_CONSOLE_FACT };
-    size_t length;
-    s32 kind;
-    if (name == NULL || ctx == NULL || (use != GMSQUAD_FILE_COSTUME && use != GMSQUAD_FILE_HAT)) return;
-    length = strlen(name);
-    if (length > 126) return;
-    kind = *(const s32*) ctx;
-    payload[2] = (u8) use;
-    put32(payload + 3, (u32) kind);
-    put32(payload + 7, gmSquad_CostumeBytes(kind, use));
-    memcpy(payload + 11, name, length + 1);
-    mu_slippi_cmd(MU_SQUAD_COMMAND, payload, (unsigned) (12 + length), NULL, 0, NULL);
-}
-u8 gmSquad_ConsoleCostumes(bool want)
-{
-    u8 op[2] = { MU_SQUAD_OP_CONSOLE, MU_SQUAD_CONSOLE_OFF }, answer = 0;
-    unsigned got = 0;
-    int ck, color, target;
-    if (!want) {
-        mu_slippi_cmd(MU_SQUAD_COMMAND, op, sizeof op, NULL, 0, NULL);
-        return 0;
-    }
-    op[1] = MU_SQUAD_CONSOLE_ARM;
-    if (mu_slippi_cmd(MU_SQUAD_COMMAND, op, sizeof op, &answer, 1, &got) || got != 1) return 0;
-    if (answer != 0) return answer;
-    /* The host has no facts: every fighter's costumes, then every Kirby hat, as the identity scan. */
-    for (ck = 0; ck < 26; ++ck) {
-        for (color = 0; color < (int) mu_squad_colors((unsigned) ck); ++color) {
-            s32 extra, kind = mu_squad_fighter_kinds(ck, &extra);
-            mu_squad_fighter_files(kind, (u8) color, &kind, console_fact);
-            mu_squad_fighter_files(extra, (u8) color, &extra, console_fact);
-        }
-    }
-    for (color = 0; color < (int) mu_squad_colors(CKind_Kirby); ++color) {
-        for (target = 0; target < 26; ++target) {
-            s32 extra, kind = mu_squad_fighter_kinds(target, &extra);
-            mu_squad_copy_files(kind, (u8) color, &kind, console_fact);
-            mu_squad_copy_files(extra, (u8) color, &extra, console_fact);
-        }
-    }
-    got = 0;
-    if (mu_slippi_cmd(MU_SQUAD_COMMAND, op, sizeof op, &answer, 1, &got) || got != 1) return 0;
-    return answer;
-}
-
 /* Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026)
  * Test-only menu/CSS substitute, called solely by --online-test squad with --local-peer. */
 int gmSquad_OnlineTest(const int* picks, int n)
@@ -486,14 +402,14 @@ int gmSquad_OnlineTest(const int* picks, int n)
 
 void gmSquad_OnlineSetup(StartMeleeData* start)
 {
-    u8 query = 5, bytes[MU_SQUAD_WIRE_MAX];
+    u8 query = MUW_SQUAD_OP_LEGACY_SETUP, bytes[MU_SQUAD_WIRE_MAX];
     unsigned got = 0;
     MuSquadSetup setup;
     int p, i, before[2];
     online_ready = false;
     trim_text[0] = 0;
     gmSquad_ClearAll();
-    if ((!online_chosen && !lobby_chosen) || mu_slippi_cmd(MU_SQUAD_COMMAND, &query, 1, bytes, sizeof bytes, &got) ||
+    if (!online_chosen || mu_slippi_cmd(MU_SQUAD_COMMAND, &query, 1, bytes, sizeof bytes, &got) ||
         !mu_squad_decode(bytes, got, &setup)) return; /* agreed normal 1v1 */
     start->rules.match_kind = MatchKind_Stock;
     start->rules.is_teams = false;
@@ -527,33 +443,182 @@ void gmSquad_OnlineSetup(StartMeleeData* start)
     for (p = 0; p < 2; ++p) start->players[p].stocks = (s8) gmSquad_StocksFor();
     online_ready = true;
 }
-#else
-/* Offline/Friends engine remains usable; this build has no squad online row. */
-bool gmSquad_LobbyChosen(void) { return false; }
-void gmSquad_LobbyChoose(bool chosen) { (void) chosen; }
-bool gmSquad_LobbyAdmission(void) { return false; }
-bool gmSquad_OnlineChosen(void) { return false; }
-bool gmSquad_OnlineReady(void) { return false; }
-bool gmSquad_OnlineEditable(void) { return false; }
-void gmSquad_OnlineChooseFriend(bool friends_pick) { (void) friends_pick; }
-bool gmSquad_OnlineFriend(void) { return false; }
-bool gmSquad_OnlineLive(int mode) { (void) mode; return false; }
-bool gmSquad_OnlineFriendJoin(void) { return false; }
-void gmSquad_OnlineRoom(int mode) { (void) mode; }
-bool gmSquad_OnlineFriendLockIn(void) { return true; }
-bool gmSquad_OnlineFriendHeld(void) { return false; }
-const char* gmSquad_OnlineError(void) { return ""; }
-void gmSquad_OnlineNeedLineup(int count) { (void) count; }
-void gmSquad_OnlinePickCount(int count) { (void) count; }
-const char* gmSquad_OnlineTrimNotice(void) { return ""; }
-void gmSquad_OnlineChoose(bool chosen) { (void) chosen; }
-void gmSquad_OnlineCss(void) {}
-bool gmSquad_OnlineSelect(u8 ck, u8 color) { (void) ck; (void) color; return false; }
-bool gmSquad_OnlineAgentLineup(MuSquadSide* out) { (void) out; return false; }
-bool gmSquad_OnlineBudget(void) { return false; }
-u8 gmSquad_ConsoleCostumes(bool want) { (void) want; return 0; }
-bool gmSquad_OnlineSearchReady(void) { return false; }
-void gmSquad_OnlineSetup(StartMeleeData* start) { (void) start; }
-int gmSquad_OnlineTest(const int* picks, int n) { (void) picks; (void) n; return -1; }
-#endif /* MU_NO_SLIPPI */
-#endif /* MU_SQUAD */
+
+/* ---- Squad Strike in Direct (mu_squad_wire.h version 4) ----
+ * The host answers MU_SQUAD_OP_MATCH_SETUP with the setup both games agreed on (its bytes are in the
+ * setup hash, so two games that would load different squads refuse the match before any frame), or
+ * with nothing for a normal match. Each side keeps the match's own stocks, as offline. */
+static GmSquadMember direct_first[2];
+/* The online select's own lineup (door 0's rows), kept while a match's setup has the rows (both
+ * sides, by port), and put back for the next visit: a set keeps its squad from game to game. */
+static GmSquadMember direct_css_rows[GMSQUAD_EXTRA];
+static u8 direct_css_coin_pos;
+
+/* ---- the online select: picking (shim/mu_squad_css.c) and this player's lineup ---- */
+
+/* The Squad Strike row's statuses (ItemsStatus, port/runtime/hle/slippi_online.h). */
+enum { DIRECT_ROW_NO_PEERS = 0, DIRECT_ROW_ON = 1 };
+static int direct_row = -1;   /* 1 pickable, 0 not, -1 not asked on this visit yet */
+static int direct_status = -1;   /* the row's status the host gave last (for the log) */
+static u32 direct_row_asked;
+static u8 direct_sent[1 + 2 * GMSQUAD_SIZE];
+static bool direct_sent_any;
+
+/* The online select picks squads: Direct (not a --p2p-* session), this player's Squad Strike row is On,
+ * and every peer there plays it and has it On (none yet counts: Direct picks before it connects).
+ * Asked of the host every 20 frames of the select (`frame`), at once on a visit's first call. */
+bool gmSquad_DirectPickable(u32 frame)
+{
+    if (mu_slippi_state()->mode != MU_SLP_MODE_DIRECT || mu_online_p2p_menus()) return false;
+    if (direct_row < 0 || frame - direct_row_asked >= 20 || frame < direct_row_asked) {
+        u8 ask[2] = { MUW_ONLINE_OPTION_OP_SQUAD, 0xFF }, reply[5];
+        unsigned got = 0;
+        const int was = direct_row, was_status = direct_status;
+        const bool asked = mu_slippi_cmd(MU_CMD_ONLINE_OPTION, ask, sizeof ask, reply, sizeof reply, &got) == 0 && got >= 5;
+        direct_row_asked = frame;
+        direct_row = asked && reply[0] == 1 && reply[1] == 1 &&
+                     (reply[2] == DIRECT_ROW_NO_PEERS || reply[2] == DIRECT_ROW_ON);
+        direct_status = asked ? reply[2] : -1;
+        if (was != direct_row || was_status != direct_status)
+            OSReport("squad: online select %s (Squad Strike status %d)\n",
+                     direct_row ? "picks squads" : "has no squads", direct_status);
+    }
+    return direct_row > 0;
+}
+
+/* A new online select visit asks again at once. */
+void gmSquad_DirectVisit(void) { direct_row = -1; }
+
+bool gmSquad_DirectRepeatsAllowed(void)
+{
+    const u8 ask[2] = { MUW_ONLINE_OPTION_OP_SQUAD, 0xFF };
+    u8 reply[6];
+    unsigned got = 0;
+    return mu_slippi_cmd(MU_CMD_ONLINE_OPTION, ask, sizeof ask, reply, sizeof reply, &got) == 0 &&
+           got >= sizeof reply && reply[5] != 0;
+}
+
+/* This player's lineup, to the host whenever it changes (MU_SQUAD_OP_DIRECT_LINEUP): fighter 1 the coin
+ * pick, then door 0's tokens. The host sends it to the peer with the Squad Strike choice, and uses it
+ * only when both players have Squad Strike on. Nothing (0 fighters) while the coin is in a hand, and
+ * for a lineup that is not retail fighters (an added fighter's coin). */
+void gmSquad_DirectLineup(u8 coin_ck, u8 coin_color)
+{
+    GmSquadMember lineup[GMSQUAD_SIZE];
+    u8 payload[2 + 2 * GMSQUAD_SIZE] = { MU_SQUAD_OP_DIRECT_LINEUP, 0 };
+    int i, count = 0;
+    if (mu_slippi_state()->mode != MU_SLP_MODE_DIRECT || mu_online_p2p_menus()) return;
+    if (coin_ck < 26) count = gmSquad_Lineup(0, coin_ck, mu_squad_color(coin_ck, coin_color), lineup);
+    for (i = 0; i < count; ++i) {
+        if (lineup[i].ckind >= 26) count = 0;
+    }
+    payload[1] = (u8) count;
+    for (i = 0; i < count; ++i) {
+        payload[2 + 2 * i] = lineup[i].ckind;
+        payload[3 + 2 * i] = lineup[i].color;
+    }
+    if (direct_sent_any && memcmp(direct_sent, payload + 1, (size_t) (1 + 2 * count)) == 0 &&
+        direct_sent[0] == count) return;
+    memset(direct_sent, 0, sizeof direct_sent);
+    memcpy(direct_sent, payload + 1, (size_t) (1 + 2 * count));
+    direct_sent_any = true;
+    mu_slippi_cmd(MU_SQUAD_COMMAND, payload, (unsigned) (2 + 2 * count), NULL, 0, NULL);
+    {
+        char text[64];
+        int used = snprintf(text, sizeof text, "squad: Direct lineup");
+        for (i = 0; i < count && used > 0 && used < (int) sizeof text; ++i)
+            used += snprintf(text + used, sizeof text - (size_t) used, "%s%u:%u", i ? "," : " ", lineup[i].ckind,
+                             lineup[i].color);
+        OSReport("%s%s\n", text, count ? "" : " none");
+    }
+}
+
+static void direct_log(const char* what, const MuSquadSetup* s)
+{
+    char text[128];
+    int used = snprintf(text, sizeof text, "squad: %s", what), p, i;
+    for (p = 0; p < 2 && used > 0 && used < (int) sizeof text; ++p)
+        for (i = 0; i < s->sides[p].count && used > 0 && used < (int) sizeof text; ++i)
+            used += snprintf(text + used, sizeof text - (size_t) used, "%s%u:%u", i ? "," : p ? " P2 " : " P1 ",
+                             s->sides[p].members[i].kind, s->sides[p].members[i].color);
+    OSReport("%s (%u stocks)\n", text, s->stocks);
+}
+
+void gmSquad_DirectReset(void)
+{
+    if (!direct_ready) return;
+    direct_ready = false;
+    trim_text[0] = 0;
+    gmSquad_ClearAll();
+    gmSquad_Disable();
+    /* The select's own lineup again (the match's setup had the rows). */
+    memcpy(gmSquad_rows[0], direct_css_rows, sizeof direct_css_rows);
+    gmSquad_coin_pos[0] = direct_css_coin_pos;
+}
+
+bool gmSquad_DirectSetup(StartMeleeData* start)
+{
+    static u8 bytes[4096];   /* the host answers into no less */
+    const u8 query = MU_SQUAD_OP_MATCH_SETUP;
+    unsigned got = 0;
+    MuSquadSetup setup;
+    int p, i, before[2];
+    gmSquad_DirectReset();
+    if (online_chosen || start == NULL) return false;   /* the earlier search design sets its own up */
+    if (mu_slippi_cmd(MU_SQUAD_COMMAND, &query, 1, bytes, sizeof bytes, &got) != 0 || got == 0) return false;
+    if (!mu_squad_match_decode(bytes, got, &setup)) {
+        OSReport("squad: the host's Direct setup is not readable (%u bytes); a normal match\n", got);
+        return false;
+    }
+    if (start->players[0].slot_type == Gm_PKind_NA || start->players[1].slot_type == Gm_PKind_NA ||
+        start->players[2].slot_type != Gm_PKind_NA || start->players[3].slot_type != Gm_PKind_NA) {
+        OSReport("squad: Direct setup for a match that is not P1 against P2; a normal match\n");
+        return false;
+    }
+    (void) gmSquad_Count(0);   /* the rows are set up (empty, never zeros) before they are kept */
+    memcpy(direct_css_rows, gmSquad_rows[0], sizeof direct_css_rows);   /* gmSquad_DirectReset puts it back */
+    direct_css_coin_pos = gmSquad_coin_pos[0];
+    gmSquad_ClearAll();
+    gmSquad_Disable();
+    start->rules.match_kind = MatchKind_Stock;
+    start->rules.is_teams = false;
+    for (p = 0; p < 2; ++p) {
+        direct_first[p].ckind = setup.sides[p].members[0].kind;
+        direct_first[p].color = setup.sides[p].members[0].color;
+        start->players[p].ckind = (s8) direct_first[p].ckind;
+        start->players[p].color = direct_first[p].color;
+        gmSquad_coin_pos[p] = 0;
+        for (i = 1; i < setup.sides[p].count; ++i) {
+            gmSquad_rows[p][i - 1].ckind = setup.sides[p].members[i].kind;
+            gmSquad_rows[p][i - 1].color = setup.sides[p].members[i].color;
+        }
+    }
+    direct_log("Direct setup", &setup);
+    /* Trimmed before any preload, against the online floors (gmSquad_Budget), so both games keep the
+     * same fighters whatever each one's own heaps are. */
+    for (p = 0; p < 2; ++p) before[p] = gmSquad_Count(p);
+    direct_ready = true;
+    gmSquad_TrimOnline(start);
+    if (gmSquad_Count(0) != before[0] || gmSquad_Count(1) != before[1]) {
+        const int a = gmSquad_Count(0) + 1, b = gmSquad_Count(1) + 1;
+        if (a == b)
+            snprintf(trim_text, sizeof trim_text, "Squads too big to load together: each side plays %d fighter%s.",
+                     a, a == 1 ? "" : "s");
+        else
+            snprintf(trim_text, sizeof trim_text, "Squads too big to load together: P1 plays %d, P2 plays %d.", a, b);
+        OSReport("squad: %s\n", trim_text);
+    }
+    return true;
+}
+
+/* gmSquad_OnEnterVs and the harness: each side's fighter 1 into the match's own start (the selections
+ * name whoever the coin was on; the squad starts with its first). */
+void gmSquad_DirectFirst(StartMeleeData* start)
+{
+    int p;
+    if (!direct_ready || start == NULL) return;
+    for (p = 0; p < 2; ++p) {
+        start->players[p].ckind = (s8) direct_first[p].ckind;
+        start->players[p].color = direct_first[p].color;
+    }
+}

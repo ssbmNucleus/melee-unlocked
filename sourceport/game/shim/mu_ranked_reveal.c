@@ -1,380 +1,343 @@
-/* YouGame CSS-return rank reveal. GPL-3.0-or-later.
- * Presentation only: the room's result is the only rating authority. No E4,
- * matchmaking, scene changes, inputs or writes to the simulation/set state.
- * The portable model is also compiled directly by the host regression test. */
+/* Rank update after a Ranked set. GPL-3.0-or-later.
+ * Ported from project-slippi/slippi-ssbm-c d7174ca, Scenes/CSS/RankInfo/RankInfo.c:190-435 and
+ * RankInfo.h:90-112 (GPL-3.0): the rank and rating from before the set first, then the rating
+ * counting to the new one with a tick every other frame, the change in green or red with its sound,
+ * the new rank with a bob of its art, and the rank sound. It plays in the CSS rank panel's own
+ * local column (mu_ranked_rank.c), as Slippi's does; until 0.1.1 it was a panel of its own over
+ * the CSS (client ticket 70).
+ * Presentation only: Slippi's match result is the only rating authority. No E4, matchmaking,
+ * scene changes, inputs or writes to the simulation/set state.
+ * The timeline model and the per-frame step also compile without the game for
+ * port/tests/ranked_reveal_test.cpp (MU_RANKED_REVEAL_TEST), which stands in for the panel, the
+ * sound driver, the log and the self-update guard and records every call to them. */
+#ifdef MU_NATIVE
+#include "mu_slippi_character_select.h"
+#include "mu_slippi_chat.h"
+#endif
 #include <mu_ranked_wire.h>
 #include <stdio.h>
 #include <string.h>
-#ifndef MU_RANKED_REVEAL_TEST
-/* The game's MSL stdio.h has no snprintf; the host CRT does (as in mu_css_state.c). */
-int snprintf(char* dst, __SIZE_TYPE__ size, const char* format, ...);
-#endif
-
+/* RankInfo.h:90-112. The count takes a quarter of RATING_CHANGE_LEN for a change under 10, half
+ * for one under 20 and all of it otherwise. RANK_CHANGE_LEN is the art's bob: the change shows
+ * halfway through it and the rank sound plays at its end. The change stays RATING_NOTIFICATION_LEN
+ * frames less one. */
 enum {
-    REVEAL_OLD_START = 48, REVEAL_OLD_END = 72, /* .8s + .4s */
-    REVEAL_NEW_START = 66, REVEAL_NEW_END = 102, /* 1.1s + .6s */
-    REVEAL_POP_END = 114, REVEAL_GLOW_END = 126, /* .8s / 1s */
-    REVEAL_RATING_START = 15, REVEAL_RATING_END = 99, /* .25s + 1.4s */
-    /* Build 29 (11-01): held for good, the panel hid the CSS's own rank panel and
-     * "Press START to search". A final result now gives the CSS back 3s after the glow. */
-    REVEAL_HOLD_END = REVEAL_GLOW_END + 180
+    REVEAL_CHANGE_LEN = 140, REVEAL_RANK_LEN = 10, REVEAL_NOTE_LEN = 200,
+    REVEAL_NOTE_AT = REVEAL_RANK_LEN / 2 + 1,
+    /* Not Slippi's: how long a result that is still being fetched holds the client's
+     * self-update back (mu_ranked_update_result_shown), as the 0.1.1 reveal did. */
+    REVEAL_WAIT_RELEASE = 126
 };
+/* RankInfo.h:96-107: the game's own sounds, played raw: a tick while counting (quieter down,
+ * silent for no change), the change, and the rank (0xD0 when it stays). */
+enum {
+    REVEAL_TICK_UP = 0xBB, REVEAL_TICK_DOWN = 0xEA, REVEAL_SAME = 0xD0,
+    REVEAL_RATING_UP = 0x69, REVEAL_RATING_DOWN = 0x19E,
+    REVEAL_RANK_UP = 0xAA, REVEAL_RANK_DOWN = 0xBE,
+    REVEAL_TICK_UP_VOL = 150, REVEAL_TICK_DOWN_VOL = 100, REVEAL_VOL = 255, REVEAL_PAN = 64
+};
+/* RankInfo.c:20-22: the change in green or red, "result pending" in yellow. */
+#define REVEAL_GREEN 0x03FC1Cu
+#define REVEAL_RED 0xFF0000u
+#define REVEAL_YELLOW 0xFFC800u
+/* RankInfo.c:390: the font's full-width plus and minus (the SIS encoder has no ASCII '+'). */
+#define REVEAL_PLUS "\x81\x7B"
+#define REVEAL_MINUS "\x81\x7C"
 typedef struct MuReveal {
-    MuYgResult result;
-    unsigned frame;
-    int active, reduced, logged;
+    MuRankResult result;
+    unsigned frame;   /* frames since the result arrived; RankInfo.c's timer is frame - 1 */
+    unsigned length;  /* the count's length (ratingChangeLen) */
+    int running, reduced;
 } MuReveal;
-typedef struct MuRevealPose {
-    float old_y, old_alpha, new_y, new_alpha, scale, glow;
-    MuYgI32 rating;
-    int direction, changed, tier_up;
-} MuRevealPose;
-
-static float reveal_progress(unsigned frame, unsigned first, unsigned last)
+/* What the local column shows on one frame. */
+typedef struct MuRevealView {
+    MuPlayerRank shown;  /* the rank, with the counting rating */
+    char note[24];       /* "+14.6", "-12.3", "result pending" or nothing */
+    unsigned note_rgb;
+    float lift;          /* the art's bob, 0 at rest and 1 at the top */
+    int sound, volume;   /* a sound to start on this frame, 0 for none */
+    int release, done;   /* the rank sound has played; the change has gone (the end) */
+} MuRevealView;
+static int reveal_rank_changed(const MuRankResult* r)
 {
-    if (frame <= first) return 0;
-    if (frame >= last) return 1;
-    return (float)(frame - first) / (float)(last - first);
+    return r->rank_before.order != r->rank_after.order;
 }
 
-static int reveal_direction(const MuYgResult* r)
+/* RankInfo.h:93: the rated sets that place a player. */
+static int reveal_placed(const MuPlayerRank* rank)
 {
-    return (r->rank_after.order > r->rank_before.order) -
-           (r->rank_after.order < r->rank_before.order);
+    return rank->matches >= (rank->placement_total ? rank->placement_total : 5u);
 }
 
-static const char* reveal_note(const MuYgResult* r)
+/* The host's change, unrounded, decides up, down or none (RankInfo.c:209, 317-324, 360-365, 387):
+ * two ratings in tenths can round a change of +0.06 away. */
+static int reveal_sign(const MuRankResult* r)
 {
-    if (r->status == MU_YG_RESULT_RECORDING) return "Result being recorded";
-    if (r->status == MU_YG_RESULT_UNRATED) return "Unrated result";
-    if (r->status == MU_YG_RESULT_ERROR) return "Result unavailable";
-    if (!r->rank_after.placed) return "Placement progress";
-    if (!r->rank_before.placed) return "Rank revealed";
-    if (reveal_direction(r) < 0) return "Demoted to";
-    if (reveal_direction(r) > 0)
-        return r->rank_before.tier == r->rank_after.tier ? "Division promotion" : "Promoted to";
-    return "Ranked result";
+    return r->change > 0 ? 1 : r->change < 0 ? -1 : 0;
 }
 
-static const char* reveal_reason(unsigned reason)
+/* The change's size in tenths, rounded as RankInfo.c:391's "%0.1f" rounds it: ten times a float is
+ * exact in a double, and an exact half goes to the even tenth. */
+static unsigned long long reveal_change_tenths(const MuRankResult* r)
 {
-    switch (reason) {
-    case MU_YG_REASON_PACK: return "Pack is not eligible for rating";
-    case MU_YG_REASON_VOID: return "Set was voided";
-    case MU_YG_REASON_OTHER: return "Room marked this set unrated";
-    case MU_YG_REASON_MALFORMED: return "Room result could not be read";
-    case MU_YG_REASON_UNAVAILABLE: return "Room result is unavailable";
-    /* An unrated set the room gave by a leave (a test build's set). */
-    case MU_YG_REASON_FORFEIT_WON: return "Opponent left - set not rated";
-    case MU_YG_REASON_FORFEIT_LOST: return "You left - set not rated";
-    default: return "No rated result supplied by the room";
-    }
+    double x = (r->change < 0 ? -(double)r->change : (double)r->change) * 10, whole, rest;
+    if (!(x < 1e9)) x = 1e9;
+    whole = (double)(unsigned long long)x;
+    rest = x - whole;
+    return (unsigned long long)whole + (rest > .5 || (rest == .5 && ((unsigned long long)whole & 1)));
 }
 
-static int reveal_same_rank(const MuYgRank* a, const MuYgRank* b)
+/* RankInfo.c:207-243. A recorded result starts from the rank and rating before it. Only a player
+ * placed by this set or earlier plays it (:210, 234), the first placement included: from the
+ * unranked art and the rating before the set to the new rank. Still in placements, the panel
+ * shows the rank after the set at once, with no change. */
+static int reveal_begin(MuReveal* s, const MuRankResult* r, int reduced)
 {
-    return a->known == b->known && a->placed == b->placed && a->tier == b->tier &&
-           a->division == b->division && a->order == b->order && a->rating == b->rating &&
-           a->matches == b->matches && a->placement_total == b->placement_total &&
-           memcmp(a->label, b->label, sizeof(a->label)) == 0;
-}
-
-/* Repeated polls never restart an animation. No memcmp of padded C structs. */
-static void reveal_accept(MuReveal* s, const MuYgResult* input)
-{
-    MuYgResult r = *input;
-    if (r.status > MU_YG_RESULT_ERROR || (r.status == MU_YG_RESULT_RECORDED &&
-        (!r.rank_before.known || !r.rank_after.known))) {
-        memset(&r, 0, sizeof r);
-        r.status = MU_YG_RESULT_ERROR; r.reason = MU_YG_REASON_MALFORMED;
-    }
-    if (r.status != MU_YG_RESULT_RECORDED) {
-        /* Non-authoritative numbers and rank labels can never leak into UI. */
-        r.before = r.after = 0;
-        memset(&r.rank_before, 0, sizeof r.rank_before);
-        memset(&r.rank_after, 0, sizeof r.rank_after);
-    }
-    if (s->result.status != r.status || s->result.reason != r.reason ||
-        s->result.before != r.before || s->result.after != r.after ||
-        !reveal_same_rank(&s->result.rank_before, &r.rank_before) ||
-        !reveal_same_rank(&s->result.rank_after, &r.rank_after)) {
-        s->result = r; s->frame = 0; s->logged = 0;
-    }
-    s->active = r.status != MU_YG_RESULT_NONE;
-}
-
-/* Tenths as the panel shows them: "872", "1534.7", "-25" (mu_rank_number, whose header needs the
- * game's SIS headers). */
-static void reveal_tenths(char out[24], long long tenths)
-{
-    unsigned long long v = tenths < 0 ? 0ULL - (unsigned long long)tenths : (unsigned long long)tenths;
-    if (v % 10) snprintf(out, 24, "%s%llu.%u", tenths < 0 ? "-" : "", v/10, (unsigned)(v%10));
-    else snprintf(out, 24, "%s%llu", tenths < 0 ? "-" : "", v/10);
-}
-
-/* One plain log line the first time the panel shows a rated result: ranks, ratings and the
- * change, never a name or id. Zero when there is nothing new to log. */
-static int reveal_shown_line(MuReveal* s, char out[160])
-{
-    const MuYgResult* r = &s->result;
-    char before[24], after[24], delta[24];
-    long long d = (long long)r->after - r->before;
-    if (!s->active || r->status != MU_YG_RESULT_RECORDED || s->logged) return 0;
-    s->logged = 1;
-    reveal_tenths(before, r->before); reveal_tenths(after, r->after); reveal_tenths(delta, d);
-    snprintf(out, 160, "yougame: ranked reveal shown: %.24s %s -> %.24s %s (%s%s)\n",
-             r->rank_before.label, before, r->rank_after.label, after, d > 0 ? "+" : "", delta);
+    const float size = r->change < 0 ? -r->change : r->change;
+    memset(s, 0, sizeof *s);
+    if (r->status != MU_RANK_RESULT_RECORDED || !r->rank_before.known || !r->rank_after.known ||
+        !reveal_placed(&r->rank_after)) return 0;
+    s->result = *r;
+    s->running = 1;
+    s->reduced = reduced;
+    /* :215-222, on the host's change: +9.96 counts as under 10. (abs() of the float there
+     * truncates it, which against these whole limits is the same.) Reduced motion lands on the
+     * new rating at once. */
+    s->length = reduced ? 0 : size < 10 ? REVEAL_CHANGE_LEN / 4 :
+                size < 20 ? REVEAL_CHANGE_LEN / 2 : REVEAL_CHANGE_LEN;
     return 1;
 }
 
-static MuRevealPose reveal_pose(const MuReveal* s)
+/* RankInfo.c:310-314, 349-377: the rating at timer t. It moves on odd frames, in a straight line,
+ * and lands exactly on the new rating at the end. Tenths, rounded as "%0.1f" rounds. */
+static MuRankI32 reveal_rating(const MuReveal* s, unsigned t)
 {
-    MuRevealPose p;
-    const MuYgResult* r = &s->result;
-    float old_t, new_t, pop_t, glow_t, rating_t;
-    memset(&p, 0, sizeof p); p.scale = 1;
-    if (!s->active || r->status != MU_YG_RESULT_RECORDED) return p;
-    p.direction = reveal_direction(r);
-    p.changed = r->rank_before.placed != r->rank_after.placed ||
-                r->rank_before.order != r->rank_after.order ||
-                memcmp(r->rank_before.label, r->rank_after.label, 24) != 0;
-    p.tier_up = r->rank_after.placed && p.direction > 0 &&
-                r->rank_before.tier != r->rank_after.tier;
-    old_t = reveal_progress(s->frame, REVEAL_OLD_START, REVEAL_OLD_END);
-    new_t = reveal_progress(s->frame, REVEAL_NEW_START, REVEAL_NEW_END);
-    pop_t = reveal_progress(s->frame, REVEAL_NEW_START, REVEAL_POP_END);
-    glow_t = reveal_progress(s->frame, REVEAL_NEW_START, REVEAL_GLOW_END);
-    rating_t = reveal_progress(s->frame, REVEAL_RATING_START, REVEAL_RATING_END);
-    if (s->reduced) { old_t = new_t = pop_t = glow_t = rating_t = 1; }
-    /* Rating ease-out follows sdk.js animateRating; double avoids i32 overflow. */
-    {
-        double t = rating_t, u = 1-t;
-        double rating = r->before + ((double)r->after-r->before)*(1-u*u*u);
-        p.rating = rating_t >= 1 ? r->after : (MuYgI32)rating;
+    const MuRankResult* r = &s->result;
+    long long q;
+    if (t >= s->length) return r->after;
+    if (!(t & 1)) {
+        if (!t) return r->before;
+        --t;
     }
-    p.old_alpha = p.changed ? 1-old_t : 0;
-    p.old_y = -18*old_t;
-    p.new_alpha = p.changed ? new_t : 1;
-    p.new_y = p.changed && !p.tier_up ? (p.direction < 0 ? -22 : 22)*(1-new_t) : 0;
-    if (p.tier_up) {
-        p.new_alpha = pop_t < .65f ? pop_t/.65f : 1;
-        p.scale = pop_t < .65f ? .65f + (.47f*pop_t/.65f) : 1.12f - (.12f*(pop_t-.65f)/.35f);
-        p.glow = glow_t < .5f ? glow_t*2 : (1-glow_t)*2;
+    q = ((long long)r->after - r->before) * (long long)t;
+    q = q >= 0 ? (q + s->length / 2) / s->length : -((-q + s->length / 2) / s->length);
+    return (MuRankI32)(r->before + q);
+}
+
+/* One frame of RankInfo.c:207-243 and 337-435. On frame 0 the column takes the rank and rating
+ * from before the set; Slippi's timer counts from the next frame. */
+static void reveal_view(const MuReveal* s, MuRevealView* v)
+{
+    const MuRankResult* r = &s->result;
+    const int d = reveal_sign(r);
+    const int changed = reveal_rank_changed(r);
+    const unsigned len = s->length;
+    unsigned t;
+    memset(v, 0, sizeof *v);
+    v->shown = changed ? r->rank_before : r->rank_after;
+    v->shown.rating = r->before;
+    /* :226-230: the rank before the set with the set count after it, so a first placement shows
+     * its rating (not the sets still required) while it counts. */
+    v->shown.matches = r->rank_after.matches;
+    if (!s->running || !s->frame) return;
+    t = s->frame - 1;
+    v->shown.rating = reveal_rating(s, t);
+    if (t >= len + REVEAL_NOTE_AT) {
+        /* :415-424: the new rank with the change. */
+        if (changed) { v->shown = r->rank_after; v->shown.rating = r->after; }
+        if (t < len + REVEAL_RANK_LEN + REVEAL_NOTE_LEN - 1) {
+            if (d) {
+                const unsigned long long size = reveal_change_tenths(r);
+                sprintf(v->note, "%s%llu.%u", d > 0 ? REVEAL_PLUS : REVEAL_MINUS, size / 10,
+                        (unsigned)(size % 10));
+                v->note_rgb = d > 0 ? REVEAL_GREEN : REVEAL_RED;
+            } else {
+                /* :408-413: no change means the result did not go through. */
+                strcpy(v->note, "result pending");
+                v->note_rgb = REVEAL_YELLOW;
+            }
+        }
     }
-    /* The incoming phase keeps its existing timing, but never crossfades two
-     * words/badges in the same slot. SIS subtext alpha alone is insufficient. */
-    if (p.new_alpha > 0) p.old_alpha = 0;
-    return p;
+    /* :337-345: with a new rank the art bobs on frames 1-9 of its animation. Slippi's is a joint
+     * animation in slpCSS.dat; this badge draws a hop of its own. */
+    if (changed && !s->reduced && t >= len && t + 1 - len < REVEAL_RANK_LEN) {
+        const float f = (float)(t + 1 - len) / REVEAL_RANK_LEN;
+        v->lift = 4 * f * (1 - f);
+    }
+    if (t < len && (t & 1)) {
+        /* :359-371 */
+        v->sound = d > 0 ? REVEAL_TICK_UP : d < 0 ? REVEAL_TICK_DOWN : REVEAL_SAME;
+        v->volume = d > 0 ? REVEAL_TICK_UP_VOL : d < 0 ? REVEAL_TICK_DOWN_VOL : 0;
+    } else if (t == len + REVEAL_NOTE_AT && d) {
+        /* :398-407 */
+        v->sound = d > 0 ? REVEAL_RATING_UP : REVEAL_RATING_DOWN;
+        v->volume = REVEAL_VOL;
+    } else if (t == len + REVEAL_RANK_LEN) {
+        /* :379-382 */
+        const int rank = (int)r->rank_after.order - (int)r->rank_before.order;
+        v->sound = rank > 0 ? REVEAL_RANK_UP : rank < 0 ? REVEAL_RANK_DOWN : REVEAL_SAME;
+        v->volume = REVEAL_VOL;
+    }
+    v->release = t >= len + REVEAL_RANK_LEN;
+    v->done = t >= len + REVEAL_RANK_LEN + REVEAL_NOTE_LEN - 1;
 }
 
-static void reveal_tick(MuReveal* s)
+/* Tenths as the log shows them: "1534.7", "-25.0". */
+static void reveal_tenths(char out[24], long long tenths)
 {
-    /* No wrapping/replaying if the CSS stays open for hours. */
-    if (s->active && s->frame < REVEAL_HOLD_END) ++s->frame;
+    const unsigned long long v = tenths < 0 ? 0ULL - (unsigned long long)tenths : (unsigned long long)tenths;
+    sprintf(out, "%s%llu.%u", tenths < 0 ? "-" : "", v / 10, (unsigned)(v % 10));
 }
 
-/* "Waiting for the room's result" stays until the room answers; the answer restarts the frame. */
-static int reveal_done(const MuReveal* s)
+/* One plain log line when an update starts: ranks, ratings and the change, never a name or id. */
+static void reveal_shown_line(const MuRankResult* r, char out[160])
 {
-    return s->active && s->result.status != MU_YG_RESULT_RECORDING && s->frame >= REVEAL_HOLD_END;
+    char before[24], after[24];
+    const int d = reveal_sign(r);
+    const unsigned long long change = reveal_change_tenths(r);
+    reveal_tenths(before, r->before); reveal_tenths(after, r->after);
+    sprintf(out, "slippi: ranked reveal shown: %.24s %s -> %.24s %s (%s%llu.%u)\n",
+            r->rank_before.label, before, r->rank_after.label, after,
+            d > 0 ? "+" : d < 0 ? "-" : "", change / 10, (unsigned)(change % 10));
 }
 
-#ifndef MU_RANKED_REVEAL_TEST
+/* The game's side of the update. */
+#ifdef MU_RANKED_REVEAL_TEST
+int HSD_AudioSFXStartParam(int sound_id, unsigned char volume, unsigned char pan, int track, int channel);
+void OSReport(const char* msg, ...);
+void mu_ranked_update_result_shown(void);
+#else
 #include <mu_ranked_setup_online.h>
 #include <mu_native.h>
 #include <mu_ranked.h>
-#include <mu_rank_badge.h>
-#include "mu_rank_text.h"
 #include <dolphin/os.h>
-#include <sysdolphin/baselib/gobj.h>
-#include <sysdolphin/baselib/sislib.h>
-#include <melee/lb/lbaudio_ax.h>
-#include <stdio.h>
+#include <sysdolphin/baselib/axdriver.h>
+#include <mu_chat_settings.h>
+#endif
+/* shim/mu_ranked_rank.c: the panel's local column while the update runs. */
+void mu_ranked_rank_reveal(const MuPlayerRank* shown, const char* note, unsigned rgb, float lift);
+void mu_ranked_rank_reveal_end(void);
 
-/* Private renderer extension: the public badge API used by A/B stays intact. */
-void mu_rank_badge_pose(MuRankBadge*, float y, float scale, float alpha, float glow);
-int mu_rank_badge_reduced_motion(void);
-void mu_rank_badge_art_only(MuRankBadge*);
+/* How far the art rises at the top of its bob, in world units (a third of the art's half-size). */
+#define REVEAL_LIFT .45f
 
 static struct {
     MuReveal model;
-    HSD_Text *panel, *old_label, *new_label;
-    MuRankBadge *old_badge, *new_badge;
+    unsigned waited;
+    int finished, drawn;   /* drawn: the panel shows the update (mu_ranked_rank_reveal) */
 } reveal;
 
-/* CSS subtext coordinates: origin (0,0), y down, font size .1.
- * x < -124 below y=0 belongs to the P1 card. Leave a four-unit gap.
- * Keep object scale at 1 so subtext offsets and the background share units.
- * Build 23 on Windows (10-31): at REVEAL_Y 8 the background's top edge cut the name plates of
- * the bottom portrait row and its bottom edge sat just above "X: Practice vs CPU" (CSS y 152.5).
- * The drawn background starts about 20 units above pos_y, so y 18 clears the grid and height 146
- * keeps the bottom edge where it was. */
-enum { REVEAL_X = -120, REVEAL_Y = 18, REVEAL_W = 430, REVEAL_H = 146,
-       REVEAL_LABEL_X = -42, REVEAL_LABEL_Y = 78, REVEAL_BADGE_Y = 66, REVEAL_RATING_Y = 104 };
-#define REVEAL_PLUS MU_RANK_PLUS /* mu_rank_text.h: the SIS encoder has no ASCII '+' */
-static float reveal_x(float x) { return x * .1f; }
-static float reveal_y(float y) { return y * .1f; }
-
-static HSD_Text* reveal_text(float x, float y, float scale)
+/* The panel takes itself back; the update's timeline is untouched. */
+static void reveal_undraw(void)
 {
-    HSD_Text* t = mu_rank_text_create();
-    if (!t) return NULL;
-    t->pos_x = reveal_x(x); t->pos_y = reveal_y(y);
-    t->box_size_x = t->box_size_y = 20;
-    t->default_kerning = 1;
-    t->font_size.x = t->font_size.y = .1f;
-    t->x34.x = t->x34.y = 1;
-    HSD_SisLib_803A6B98(t, 0, 0, "%s", "");
-    HSD_SisLib_803A7548(t, 0, scale, scale);
-    return t;
+    if (reveal.drawn) mu_ranked_rank_reveal_end();
+    reveal.drawn = 0;
 }
 
-/* SIS entities die on CSS exit. Clear static text pointers in their destructor. */
-static void reveal_text_destroy(void* data)
+static void reveal_stop(void)
 {
-    if (data == reveal.panel) reveal.panel = NULL;
-    if (data == reveal.old_label) reveal.old_label = NULL;
-    if (data == reveal.new_label) reveal.new_label = NULL;
-    HSD_SisLib_803A5A2C(data);
+    reveal_undraw();
+    reveal.model.running = 0;
 }
 
-static void reveal_close(void)
+/* RankInfo.c:368-371, 381, 401, 406: SFX_PlayRaw(sound, volume, 64, 0, 0), which is
+ * HSD_AudioSFXStartParam (m-ex melee.link:1108): the volume and pan as given, track 0 and
+ * channel 0. lbAudioAx_800237A8 would double the volume and pan and play on channel 7. */
+static void reveal_sound(const MuRevealView* v)
 {
-    if (reveal.old_badge) mu_rank_badge_free(reveal.old_badge);
-    if (reveal.new_badge) mu_rank_badge_free(reveal.new_badge);
-    reveal.old_badge = reveal.new_badge = NULL;
-    if (reveal.old_label) HSD_SisLib_803A5CC4(reveal.old_label);
-    if (reveal.new_label) HSD_SisLib_803A5CC4(reveal.new_label);
-    if (reveal.panel) HSD_SisLib_803A5CC4(reveal.panel);
-    reveal.panel = reveal.old_label = reveal.new_label = NULL;
+    if (v->sound) HSD_AudioSFXStartParam(v->sound, (unsigned char)v->volume, REVEAL_PAN, 0, 0);
 }
 
-static void reveal_label(HSD_Text* t, const MuYgRank* rank, float offset, float scale, float alpha)
+/* One select frame of the update, from the host's answer about the set's result. owed: the set
+ * that came back to this select has a winner, so its result is asked for (mu_ranked_rank_enter).
+ * shown: Rank Display shows the player's own rank (ticket 49). Without it the update draws
+ * nothing and plays no sound, but keeps its timeline, so the self-update guard goes when it would. */
+static void reveal_step(const MuRankResult* result, int owed, int reduced, int shown)
 {
-    unsigned c = mu_rank_text_rgb(rank->tier);
-    GXColor color = {c >> 16, c >> 8, c, (unsigned char)(alpha*255)};
-    char label[32];
-    if (!t) return;
-    mu_rank_text_label(label, rank);
-    /* No badge during placements: the label takes the badge's place instead of leaving a hole. */
-    t->pos_x = reveal_x(rank->known && rank->placed ? REVEAL_LABEL_X : REVEAL_X + 12);
-    t->pos_y = reveal_y(REVEAL_LABEL_Y + offset);
-    /* Fit the longest wire label, reserving room for the 1.12 reveal pop. */
-    {
-        float width = (float)strlen(label) * 20.5f;
-        float fit = width > 0 ? 340.0f / (width * 1.12f) : .5f;
-        if (fit > .5f) fit = .5f;
-        HSD_SisLib_803A7548(t, 0, fit*scale, fit*scale);
-    }
-    t->hidden = alpha <= 0;
-    HSD_SisLib_803A70A0(t, 0, "%s", label);
-    HSD_SisLib_803A74F0(t, 0, &color);
-}
-
-static void reveal_draw(void)
-{
+    MuRevealView v;
     MuReveal* s = &reveal.model;
-    MuYgResult* r = &s->result;
-    MuRevealPose p = reveal_pose(s);
-    GXColor chip = {0xb5, 0xc0, 0xcd, 0xff};
-    char d[24], current[24], line[128];
-    int practice = mu_ranked_practice();
-    int recorded = !practice && r->status == MU_YG_RESULT_RECORDED;
-    if (!reveal.panel) {
-        reveal.panel = reveal_text(REVEAL_X, REVEAL_Y, .42f);
-        reveal.old_label = reveal_text(REVEAL_LABEL_X, REVEAL_LABEL_Y, .5f);
-        reveal.new_label = reveal_text(REVEAL_LABEL_X, REVEAL_LABEL_Y, .5f);
-        if (!reveal.panel || !reveal.old_label || !reveal.new_label) { reveal_close(); return; }
-        reveal.panel->entity->user_data_remove_func = reveal_text_destroy;
-        reveal.old_label->entity->user_data_remove_func = reveal_text_destroy;
-        reveal.new_label->entity->user_data_remove_func = reveal_text_destroy;
-        reveal.panel->bg_color = (GXColor){0x0f, 0x17, 0x2a, 0xff};
-        reveal.panel->box_size_x = REVEAL_W; reveal.panel->box_size_y = REVEAL_H;
-        /* Coordinates are independent of the per-row glyph scales. */
-        HSD_SisLib_803A746C(reveal.panel, 0, 12, 10);
-        HSD_SisLib_803A6B98(reveal.panel, 12, REVEAL_RATING_Y, "%s", "");
-        HSD_SisLib_803A7548(reveal.panel, 1, .38f, .38f);
-    }
-    HSD_SisLib_803A70A0(reveal.panel, 0, "%s", practice ? "Practice - not rated" : "Ranked");
-    reveal.old_label->hidden = reveal.new_label->hidden = !recorded;
-    if (!recorded) {
-        if (reveal.old_badge) mu_rank_badge_free(reveal.old_badge);
-        if (reveal.new_badge) mu_rank_badge_free(reveal.new_badge);
-        reveal.old_badge = reveal.new_badge = NULL;
-        if (practice) {
-            const MuRankedSet* set = mu_ranked_set();
-            if (set->score[0] > set->score[1])
-                sprintf(line, "You won %u-%u", (unsigned)set->score[0], (unsigned)set->score[1]);
-            else if (set->score[1] > set->score[0])
-                sprintf(line, "CPU won %u-%u", (unsigned)set->score[1], (unsigned)set->score[0]);
-            else sprintf(line, "Set tied %u-%u", (unsigned)set->score[0], (unsigned)set->score[1]);
-        } else {
-            sprintf(line, "%s", r->status == MU_YG_RESULT_RECORDING ?
-                    "Waiting for the room's result" : reveal_reason(r->reason));
-        }
-        HSD_SisLib_803A70A0(reveal.panel, 1, "%s", line);
+    switch (result->status) {
+    case MU_RANK_RESULT_NONE:
+        /* No result asked for. A set that ended with no winner (a disconnect in game one, a setup
+         * abort before anyone won) never asks, so there is nothing to show and the self-update
+         * may go on now. A won set whose request has not gone out yet waits as a result being
+         * recorded does. */
+        reveal_stop();
+        if (!owed || ++reveal.waited >= REVEAL_WAIT_RELEASE) mu_ranked_update_result_shown();
+        return;
+    case MU_RANK_RESULT_RECORDING:
+        /* RankInfo.c:266-307: the panel keeps the rank from before the set beside its loader. */
+        reveal_stop();
+        reveal.finished = 0;
+        if (++reveal.waited >= REVEAL_WAIT_RELEASE) mu_ranked_update_result_shown();
+        return;
+    case MU_RANK_RESULT_RECORDED:
+        break;
+    default:
+        /* RankInfo.c:244-265: the panel shows the error. */
+        reveal_stop();
+        reveal.finished = 0;
+        mu_ranked_update_result_shown();
         return;
     }
-    if (!reveal.old_badge) reveal.old_badge = mu_rank_badge_create(NULL, reveal_x(-108), reveal_y(REVEAL_BADGE_Y), .14f, &r->rank_before);
-    if (!reveal.new_badge) reveal.new_badge = mu_rank_badge_create(NULL, reveal_x(-108), reveal_y(REVEAL_BADGE_Y), .14f, &r->rank_after);
-    mu_rank_badge_art_only(reveal.old_badge);
-    mu_rank_badge_art_only(reveal.new_badge);
-    mu_rank_badge_set(reveal.old_badge, &r->rank_before);
-    mu_rank_badge_set(reveal.new_badge, &r->rank_after);
-    mu_rank_badge_pose(reveal.old_badge, p.old_y * .1f, 1, p.old_alpha, 0);
-    mu_rank_badge_pose(reveal.new_badge, p.new_y * .1f, p.scale, p.new_alpha, p.glow);
-    reveal_label(reveal.old_label, &r->rank_before, p.old_y, 1, p.old_alpha);
-    reveal_label(reveal.new_label, &r->rank_after, p.new_y, p.scale, p.new_alpha);
-    mu_rank_number(current, p.rating);
-    mu_rank_number(d, (long long)r->after-r->before);
-    if (r->after > r->before) chip = (GXColor){0x86,0xef,0xac,0xff};
-    if (r->after < r->before) chip = (GXColor){0xfd,0xa4,0xaf,0xff};
-    HSD_SisLib_803A70A0(reveal.panel, 1, "Rating %s  %s%s", current, r->after > r->before ? REVEAL_PLUS : "", d);
-    HSD_SisLib_803A74F0(reveal.panel, 1, &chip);
+    if (reveal.finished) return;
+    if (!s->running) {
+        char line[160];
+        if (!reveal_begin(s, result, reduced)) {
+            /* Placements: the panel's own refresh shows the rank after the set. */
+            reveal.finished = 1;
+            mu_ranked_update_result_shown();
+            return;
+        }
+        if (shown) {
+            reveal_shown_line(&s->result, line);
+            OSReport("%s", line);
+        }
+    }
+    reveal_view(s, &v);
+    if (shown) {
+        mu_ranked_rank_reveal(&v.shown, v.note, v.note_rgb, v.lift * REVEAL_LIFT);
+        reveal.drawn = 1;
+        reveal_sound(&v);
+    } else {
+        reveal_undraw();
+    }
+    if (v.release) mu_ranked_update_result_shown();
+    if (v.done) { reveal_stop(); reveal.finished = 1; return; }
+    ++s->frame;
+}
+
+#ifndef MU_RANKED_REVEAL_TEST
+int mu_rank_badge_reduced_motion(void);
+int mu_slippi_ranked_preview(void);   /* shim/mu_slippi_menu.c: the agent copy's Ranked select preview */
+
+/* mu_ranked_rank_enter asks for a set's result only once someone has won it. */
+static int reveal_owed(void)
+{
+    const MuRankedSet* set = mu_ranked_set();
+    const unsigned need = (set->max_games + 1u) / 2u;
+    return set->result_requested || (need && (set->score[0] >= need || set->score[1] >= need));
 }
 
 void mu_ranked_reveal_enter(void)
 {
-    /* The scene allocator has already destroyed entities from the prior CSS. */
+    /* The scene allocator has already destroyed the prior CSS's panel. */
     memset(&reveal, 0, sizeof reveal);
-    reveal.model.reduced = mu_rank_badge_reduced_motion();
     mu_ranked_reveal_frame();
 }
 
 void mu_ranked_reveal_frame(void)
 {
-    MuYgRanks ranks;
-    MuYgResult error;
-    MuReveal* s = &reveal.model;
-    unsigned previous;
+    MuPlayerRanks ranks;
     if (!mu_slippi_css_online() || mu_slippi_state()->mode != MU_SLP_MODE_RANKED ||
-        !(mu_slippi_ranked_available() || mu_slippi_yougame_pick())) {   /* the app's Ranked, or the launcher's YouGame Ranked row */
-        reveal_close(); memset(s, 0, sizeof *s); return;
+        (!mu_slippi_ranked_available() && !mu_slippi_ranked_preview())) {
+        reveal_stop(); memset(&reveal, 0, sizeof reveal); return;
     }
-    if (mu_slippi_css_scene_request()) { reveal_close(); return; }
-    s->reduced = mu_rank_badge_reduced_motion();
-    if (mu_ranked_read_ranks(&ranks)) reveal_accept(s, &ranks.result);
-    else {
-        memset(&error, 0, sizeof error); error.status = MU_YG_RESULT_ERROR;
-        error.reason = MU_YG_REASON_UNAVAILABLE;
-        /* A failed poll cannot imply that a set exists on an idle CSS, nor reopen a result
-         * that has already had its turn (the panel would flicker back over the CSS). */
-        if (s->active && s->result.status != MU_YG_RESULT_RECORDED && !reveal_done(s))
-            reveal_accept(s, &error);
-    }
-    if (!s->active || reveal_done(s)) { reveal_close(); return; }
-    previous = s->frame;
-    reveal_draw();
-    {
-        char line[160];
-        if (reveal.panel && !mu_ranked_practice() && reveal_shown_line(s, line)) OSReport("%s", line);
-    }
-    reveal_tick(s);
-    // Allow the result to finish drawing/animating before handing the game back.
-    if (reveal.panel && previous >= REVEAL_GLOW_END) mu_ranked_update_result_shown();
-    /* Existing game's menu confirmation, once at the swap; no imported sounds. */
-    if (!s->reduced && s->result.status == MU_YG_RESULT_RECORDED &&
-        previous < REVEAL_NEW_START && s->frame == REVEAL_NEW_START &&
-        reveal_direction(&s->result)) lbAudioAx_80024030(1);
+    if (mu_slippi_css_scene_request()) return;
+    /* A failed read is an error only for a set that asked for its result. */
+    if (!mu_ranked_read_ranks(&ranks))
+        ranks.result.status = mu_ranked_set()->result_requested ? MU_RANK_RESULT_ERROR : MU_RANK_RESULT_NONE;
+    reveal_step(&ranks.result, reveal_owed(), mu_rank_badge_reduced_motion(),
+                (mu_ranked_rank_visibility() & MU_RANK_SHOW_SELF) != 0);
 }
 #endif

@@ -80,19 +80,11 @@ def compile_command():
     return cmd, cmd.index('-c') + 1
 
 
-def main():
-    global BUILD, DECOMP, NINJA
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('--json', type=Path)
-    ap.add_argument('--build', type=Path, default=BUILD)
-    ap.add_argument('--decomp', type=Path, default=DECOMP)
-    ap.add_argument('--ninja', default=NINJA)
-    a = ap.parse_args()
-    BUILD, DECOMP, NINJA = a.build, a.decomp, a.ninja
+def probe_layout(probe_dir):
     cmd, src_index = compile_command()
     headers = sorted(p for p in (DECOMP / 'src').rglob('*.h') if 'DISC_STRUCT' in p.read_text(errors='replace'))
-    report, probe_dir = [], Path(tempfile.mkdtemp(prefix='disc_probe_'))
-    for header in headers:
+    report = []
+    for index, header in enumerate(headers):
         text = header.read_text(errors='replace')
         structs = list(disc_structs(text))
         if not structs:
@@ -107,7 +99,7 @@ def main():
                 # A conflicting pair is a hard error even under -w; the note carries the real offset.
                 lines.append(f'extern char {probe}[__builtin_offsetof(struct {name}, {field}) + 1];')
                 lines.append(f'extern char {probe}[{off + 1}];')
-        probe_file = probe_dir / (header.stem + '_probe.c')
+        probe_file = probe_dir / f'probe_{index}.c'
         probe_file.write_text('\n'.join(lines) + '\n')
         probe_cmd = cmd.copy()
         probe_cmd[src_index] = str(probe_file)
@@ -131,11 +123,37 @@ def main():
                                    annotation=off, decl=decl))
         if failed_compile:
             report.append(dict(header=rel, struct=None, field=None, error=out.strip().splitlines()[:3]))
+    return len(headers), report
+
+
+def main():
+    global BUILD, DECOMP, NINJA
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--json', type=Path)
+    ap.add_argument('--build', type=Path, default=BUILD)
+    ap.add_argument('--decomp', type=Path, default=DECOMP)
+    ap.add_argument('--ninja', default=NINJA)
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument('--prepare', type=Path, help='write the build-time probe results')
+    mode.add_argument('--result', type=Path, help='check existing build-time probe results')
+    a = ap.parse_args()
+    BUILD, DECOMP, NINJA = a.build, a.decomp, a.ninja
+    if a.result:
+        result = json.loads(a.result.read_text(encoding='utf-8'))
+        count, report = result['headers'], result['errors']
+    else:
+        with tempfile.TemporaryDirectory(prefix='disc_probe_') as directory:
+            count, report = probe_layout(Path(directory))
+        if a.prepare:
+            temporary = a.prepare.with_suffix('.tmp')
+            temporary.write_text(json.dumps({'headers': count, 'errors': report}), encoding='utf-8')
+            temporary.replace(a.prepare)
+            return 0
     by_struct = {}
     for r in report:
         if r.get('struct'):
             by_struct.setdefault((r['header'], r['struct']), []).append(r)
-    print(f'{len(headers)} headers, {sum(1 for r in report if r.get("struct"))} misplaced fields in {len(by_struct)} structs')
+    print(f'{count} headers, {sum(1 for r in report if r.get("struct"))} misplaced fields in {len(by_struct)} structs')
     for (h, s), rows in sorted(by_struct.items()):
         first = min(rows, key=lambda r: r['disc'])
         print(f'  {h}: struct {s}: {len(rows)} fields off; first +{first["disc"]:X} {first["field"]} at host +{first["host"]:X} ({first["decl"]})')

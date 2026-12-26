@@ -7,7 +7,7 @@ import zipfile
 from crash_report_privacy import private_text, report_names, scrub_line
 from crash_report_text import markdown
 
-VECTORS = Path(__file__).resolve().parent / "crash_relay" / "test" / "privacy_vectors.json"
+VECTORS = Path(__file__).resolve().parents[1] / "port" / "tests" / "fixtures" / "crash_privacy_vectors.json"
 
 
 class CrashReportPrivacyVectors(unittest.TestCase):

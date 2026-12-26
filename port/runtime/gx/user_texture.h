@@ -1,6 +1,6 @@
 // A picture the overlay keeps for the whole session (the practice menu's game font, a room's
 // portraits, the character select's extra) while the overlay itself can be rebuilt: Direct3D 12
-// rebuilds it, with a new ImGui context, when HDR output turns on or off (at start, too).
+// can rebuild it with a new ImGui context.
 //
 // Two things went wrong with such a texture. It was registered again only when the context
 // pointer changed, but a new context can be allocated at the old one's address: the texture then

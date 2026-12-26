@@ -12,7 +12,7 @@ void mu_native_pose_step_view(MuNativePoseSnapshot* snapshot)
      * retains the camera-only view. Alternating +a/-a must not be predicted
      * as camera velocity (which exaggerates it to as much as 3a). */
     if (snapshot->has_view && camera != NULL &&
-        mu_pose_view_model_shift(snapshot->view, &camera->view_mtx[0][0], model_shift)) {
+        mu_pose_view_model_shift(snapshot->view, &HSD_CObjGetDrawViewingMtxPtr(camera)[0][0], model_shift)) {
         snapshot->quake |= MU_NATIVE_POSE_VIEW_MODEL_SHIFT;
         snapshot->quake_shift[0] -= model_shift[0];
         snapshot->quake_shift[1] -= model_shift[1];

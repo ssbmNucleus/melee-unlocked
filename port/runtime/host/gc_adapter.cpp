@@ -1,29 +1,4 @@
 #include "test_env.h"
-#ifdef __APPLE__
-#include "host.h"
-#include "gc_adapter_mirror_mac.h"
-namespace host {
-// PhobGCC (0.9.80): the settings shape the adapter's own reports, but the app's mirror decodes pads
-// before they reach this process, so on macOS the settings are kept for the menu and not applied yet;
-// there is no raw stick report to calibrate from or to show in the scope menus. Defined here, not in
-// gc_adapter_mirror_mac.h: pad_mirror_posix_test includes that header with its own minimal host stand-ins.
-namespace { phob::Settings g_phob_settings[4]; }
-void gcadapter_phob_set(int port, const phob::Settings& settings) {
-  if (port < 0 || port > 3) return;
-  std::lock_guard<std::mutex> lock(g_app_mutex);
-  g_phob_settings[port] = settings;
-}
-phob::Settings gcadapter_phob_get(int port) {
-  if (port < 0 || port > 3) return {};
-  std::lock_guard<std::mutex> lock(g_app_mutex);
-  return g_phob_settings[port];
-}
-bool gcadapter_phob_raw(int, phob::HardwareInput&) { return false; }
-int gcadapter_scope(int, GCScopeSample*, int) { return 0; }
-// MELEE_TEST_ADAPTER_SCRIPT plays through the libusb adapter's report path, which macOS doesn't have.
-void gcadapter_test_script_start() {}
-}  // namespace host
-#else
 // Official / Mayflash / Hand Held Legend "GameCube Controller Adapter for Wii U", through libusb as
 // Dolphin uses it. Same protocol as Dolphin's GCAdapter: one 0x13 byte starts the 37-byte report
 // stream on endpoint 0x81 (status + 9 bytes per port), 0x11 + 4 bytes sets rumble.
@@ -36,11 +11,12 @@ void gcadapter_test_script_start() {}
 // That is the case under Wine and Proton, which have no WinUSB for a real USB device but can pass the
 // adapter through as a HID device, and on Windows for an adapter still on its stock HID driver.
 // SPDX-License-Identifier: GPL-2.0-or-later
-#include "host.h"
-#include "yougame_link.h"
-#ifndef _WIN32
-#include "pad_mirror_posix.h"
-#endif
+#include "host_events.h"
+#include "host_input.h"
+#include "host_log.h"
+#include "host_options.h"
+#include "host_timing.h"
+#include "tick_timing.h"
 #include "phob.h"
 #include "phob_adapter_input.h"
 #define NOMINMAX
@@ -73,7 +49,7 @@ namespace {
 
 // The app's helper is the sole adapter owner in stdio-bridge mode. Keep this check at
 // startup and at the transport entry points, including reset and the I/O workers.
-bool direct_adapter_allowed() { return !options.no_gc_adapter && !yougame::stdio_bridge(); }
+bool direct_adapter_allowed() { return !options.no_gc_adapter; }
 #ifdef GC_ADAPTER_TEST_HOOK
 unsigned g_test_scanner_starts = 0, g_test_libusb_opens = 0, g_test_hid_opens = 0;
 #endif
@@ -118,6 +94,32 @@ std::string g_problem;
 void set_problem(const std::string& text) { std::lock_guard<std::mutex> lock(g_problem_mutex); g_problem = text; }
 constexpr const char* kFrame1Note = " A box controller plugged in normally, such as a Frame1, counts as an adapter.";
 struct Origin { bool set = false; uint8_t sx = 128, sy = 128, cx = 128, cy = 128, tl = 0, tr = 0; } g_origin[4];
+// The last neutral point per port that was taken with the sticks and triggers at rest. An adapter
+// can drop a port for one report mid-match and bring it straight back; a neutral taken then, with the
+// stick held, made the released stick read as a full push the other way for the rest of the session.
+// Ported from Hero88go/melee-unlocked 2254208a, 0eeaf636 and 005798c3 (1.0.27).
+Origin g_rest_origin[4];
+// How far from centre a reading still counts as a stick at rest: real controllers sit within about
+// 30 steps of 128, a held stick is 70 or more away.
+constexpr int kRestStick = 48, kRestTrigger = 64;
+// Takes the neutral point from this report. When any stick axis or trigger is clearly held (a
+// held stick can sit near centre on its other axis), the whole neutral point stays the last one
+// taken at rest for that port, or the centre when there is none.
+void take_origin(int port, const uint8_t* c) {
+  Origin& o = g_origin[port];
+  auto off = [](uint8_t v) { return std::abs((int)v - 128) > kRestStick; };
+  const bool held = off(c[3]) || off(c[4]) || off(c[5]) || off(c[6]) || c[7] > kRestTrigger || c[8] > kRestTrigger;
+  if (held) o = g_rest_origin[port];
+  else { o.sx = c[3]; o.sy = c[4]; o.cx = c[5]; o.cy = c[6]; o.tl = c[7]; o.tr = c[8]; }
+  o.set = true;
+  if (!held) g_rest_origin[port] = o;
+  if (held)
+    log("gc adapter: port %d connected with a stick or trigger held (stick %u,%u c-stick %u,%u triggers %u,%u): "
+        "neutral stick %u,%u c-stick %u,%u triggers %u,%u kept", port + 1, c[3], c[4], c[5], c[6], c[7], c[8],
+        o.sx, o.sy, o.cx, o.cy, o.tl, o.tr);
+  else
+    log("gc adapter: port %d connected, neutral stick %u,%u c-stick %u,%u triggers %u,%u", port + 1, o.sx, o.sy, o.cx, o.cy, o.tl, o.tr);
+}
 
 // PhobGCC settings per adapter port (phob.h). The firmware's loop runs on the reader thread, once
 // per millisecond of adapter reports, so its filters see every report the adapter sends; the poll
@@ -183,87 +185,6 @@ std::atomic<bool> g_rumble_dirty{false};
 std::thread g_writer;
 std::mutex g_rumble_mutex;
 std::condition_variable g_rumble_wake;
-
-// Launched by YouGame, the game never opens the adapter: the YouGame app's controller helper holds
-// it (and inside the app's sandbox no USB device can be opened at all). The helper keeps every raw
-// report it reads in a shared section, the "pad mirror", whose handle the app passes over the bridge
-// (yougame_link.h pad_mirror_handle), and takes the rumble back from it. The reports are the
-// adapter's own bytes, so everything below (neutral points, triggers, recalibration) is unchanged.
-// The layout is the helper's (desktop/native/src/main.cpp in the YouGame repository).
-#ifdef _WIN32
-struct PadMirror {
-  char magic[4];               // "YGPM"
-  uint32_t version;            // 1
-  volatile LONG seq;           // even: stable; odd: being written
-  uint32_t reports;            // reports written
-  double at_ms;                // the helper's clock
-  float rate_hz;               // the helper's reads per second
-  uint8_t connected;           // the adapter is open and reporting
-  uint8_t report[37];          // the raw report
-  uint8_t reserved[2];
-  volatile LONG rumble_seq;    // ours: bumped after each rumble change
-  uint8_t rumble[4];           // ours: motor on per port
-};
-static_assert(offsetof(PadMirror, report) == 29 && offsetof(PadMirror, rumble_seq) == 68 && sizeof(PadMirror) == 80, "the helper's layout");
-PadMirror* g_mirror = nullptr;           // under g_mutex
-uintptr_t g_mirror_handle = 0;
-uint32_t g_mirror_reports = 0;
-std::chrono::steady_clock::time_point g_mirror_moved;
-
-// Maps the section the app named, once per handle (a restarted helper hands over a new one).
-void attach_mirror() {
-  const uintptr_t handle = yougame::pad_mirror_handle();
-  if (!handle || handle == g_mirror_handle) return;
-  if (g_mirror) UnmapViewOfFile(g_mirror);
-  g_mirror_handle = handle;
-  g_mirror = (PadMirror*)MapViewOfFile((HANDLE)handle, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(PadMirror));
-  if (g_mirror && (std::memcmp(g_mirror->magic, "YGPM", 4) != 0 || g_mirror->version != 1)) {
-    UnmapViewOfFile(g_mirror);
-    g_mirror = nullptr;
-  }
-  for (auto& o : g_origin) o.set = false;
-  log(g_mirror ? "gc adapter: reading the YouGame app's adapter" : "gc adapter: the YouGame app's adapter could not be read (error %lu)", GetLastError());
-}
-
-// The latest report from the mirror; false when there is none, the adapter is gone or it went quiet.
-bool read_mirror(uint8_t rep[37]) {
-  for (int attempt = 0; attempt < 8; ++attempt) {
-    const LONG before = g_mirror->seq;
-    if (before & 1) { YieldProcessor(); continue; }
-    MemoryBarrier();
-    std::memcpy(rep, g_mirror->report, 37);
-    const bool connected = g_mirror->connected != 0;
-    const uint32_t reports = g_mirror->reports;
-    const float rate = g_mirror->rate_hz;
-    MemoryBarrier();
-    if (g_mirror->seq != before) continue;
-    const auto now = std::chrono::steady_clock::now();
-    if (reports != g_mirror_reports) { g_mirror_reports = reports; g_mirror_moved = now; }
-    // The helper rewrites the report on every read, changed or not, so half a second without a new
-    // one means the helper or the adapter stopped.
-    const bool live = connected && reports && now - g_mirror_moved < std::chrono::milliseconds(500) && rep[0] == 0x21;
-    g_poll_rate_hz.store(live ? rate : 0.0, std::memory_order_relaxed);
-    return live;
-  }
-  g_poll_rate_hz.store(0.0, std::memory_order_relaxed);
-  return false;
-}
-
-// A live report from an attached mirror (read_mirror itself assumes one is attached).
-bool mirror_live(uint8_t rep[37]) { return g_mirror && read_mirror(rep); }
-#else
-yougame::pad_mirror::Reader g_posix_mirror;
-void attach_mirror() {
-  g_posix_mirror.attach_once(yougame::pad_mirror_attachment(),
-      [] { for (auto& o : g_origin) o.set = false; }, log);
-}
-bool read_mirror(uint8_t rep[37]) {
-  const bool live = g_posix_mirror.read(rep);
-  g_poll_rate_hz.store(g_posix_mirror.rate_hz(), std::memory_order_relaxed);
-  return live;
-}
-bool mirror_live(uint8_t rep[37]) { return g_posix_mirror.attached() && read_mirror(rep); }
-#endif
 
 // Finds the adapter and records the VID:PID of everything else, so a log from someone whose adapter
 // is not recognised says what they actually had plugged in.
@@ -630,7 +551,7 @@ bool open_libusb() {
   }
   int rc = libusb_open(adapter, &g_dev);
   libusb_free_device_list(list, 1);
-#ifndef _WIN32
+#ifdef __linux__
   // Linux: no access to the device node means the udev rule that gives the logged-in player the
   // adapter is not installed (or the adapter was plugged in before it was).
   if (rc == LIBUSB_ERROR_ACCESS) {
@@ -650,6 +571,11 @@ bool open_libusb() {
 #endif
   if (rc != 0) {
     g_dev = nullptr;
+#ifdef __APPLE__
+    set_problem(std::string("Cannot open the GameCube adapter: ") + libusb_strerror(rc));
+    if (!g_logged_missing) log("gc adapter: open failed (%s)", libusb_error_name(rc));
+    g_logged_missing = true;
+#else
     // Access denied with a driver in place means another program has the adapter open: Windows gives
     // it to one program at a time. Steam takes GameCube adapters for its own controller support.
     if (rc == LIBUSB_ERROR_ACCESS)
@@ -658,27 +584,20 @@ bool open_libusb() {
           : "Your GameCube adapter is in use by another program, such as Dolphin, so the game cannot read it. Close that program.")
           + kFrame1Note + " It is picked up without a restart.");
     else
-#ifdef MELEE_NO_SLIPPI
-      set_problem(std::string("A GameCube adapter is plugged in but has no driver the game can use. Install WinUSB on it with Zadig.") + kFrame1Note);
-#else
       set_problem(std::string("A GameCube adapter is plugged in but has no driver the game can use. Install WinUSB on it with Zadig, or install Slippi's adapter driver.") + kFrame1Note);
-#endif
     if (rc == LIBUSB_ERROR_ACCESS && !g_logged_missing) {
       log("gc adapter: found, but another program has it open (LIBUSB_ERROR_ACCESS).%s Close that program and the adapter is picked up without a restart.",
           steam_is_running() ? " Steam is running and takes GameCube adapters for its own controller support: close Steam, or turn that off in its Controller settings." : "");
       g_logged_missing = true;
     }
     if (!g_logged_missing) {
-#ifdef MELEE_NO_SLIPPI
-      log("gc adapter: found but cannot open (%s): it may have no usable driver. Install WinUSB, libusbK or libusb-win32 on it with Zadig.", libusb_error_name(rc));
-#else
       log("gc adapter: found but cannot open (%s): it may have no usable driver. Install WinUSB, libusbK or libusb-win32 on it with Zadig, as Slippi does.", libusb_error_name(rc));
-#endif
       g_logged_missing = true;
     }
+#endif
     return false;
   }
-#ifndef _WIN32
+#ifdef __linux__
   // The kernel's HID driver is let go first, as Dolphin does: the request below went to an adapter
   // the kernel still held (LIBUSB_ERROR_IO), and claiming detaches it only afterwards.
   if (libusb_kernel_driver_active(g_dev, g_iface) == 1) {
@@ -704,11 +623,7 @@ bool open_libusb() {
     set_problem(std::string("Your GameCube adapter is in use by another program, such as Dolphin, so the game cannot read it. Close that program.")
                 + kFrame1Note + " It is picked up without a restart.");
     if (!g_logged_missing) {
-#ifdef MELEE_NO_SLIPPI
-      log("gc adapter: cannot claim the adapter (%s): another program (Dolphin?) is using it. Close it and try again.", libusb_error_name(rc));
-#else
       log("gc adapter: cannot claim the adapter (%s): another program (Dolphin or Slippi?) is using it. Close it and try again.", libusb_error_name(rc));
-#endif
       g_logged_missing = true;
     }
     libusb_close(g_dev); g_dev = nullptr;
@@ -735,21 +650,23 @@ std::thread g_scanner;
 std::atomic<bool> g_scanner_run{false};
 std::mutex g_scanner_mutex;
 std::condition_variable g_scanner_wake;
-std::once_flag g_scanner_started;
+std::mutex g_scanner_lifecycle;
+std::atomic<bool> g_scanner_started{false};
 
 void scanner_thread();
 
 void ensure_scanner_started() {
   // The app owns the adapter in stdio-bridge mode; hidden tests also never open it.
-  if (!direct_adapter_allowed()) return;
-  std::call_once(g_scanner_started, [] {
-    g_scanner_run.store(true);
+  if (!direct_adapter_allowed() || g_scanner_started.load()) return;
+  std::lock_guard<std::mutex> lock(g_scanner_lifecycle);
+  if (g_scanner_started.load()) return;
+  g_scanner_run.store(true);
 #ifdef GC_ADAPTER_TEST_HOOK
-    ++g_test_scanner_starts;  // Exercise lazy startup without ever scanning real hardware.
+  ++g_test_scanner_starts;  // Exercise lazy startup without ever scanning real hardware.
 #else
-    g_scanner = std::thread(scanner_thread);
+  g_scanner = std::thread(scanner_thread);
 #endif
-  });
+  g_scanner_started.store(true);
 }
 
 void scanner_thread() {
@@ -775,22 +692,12 @@ void scanner_thread() {
 
 double gcadapter_poll_rate_hz() {
   if (options.no_gc_adapter) return 0.0;
-  if (yougame::stdio_bridge()) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    attach_mirror();
-    uint8_t rep[37];
-    if (!mirror_live(rep)) return 0.0;
-  }
+
   return g_poll_rate_hz.load(std::memory_order_relaxed);
 }
 
 std::string gcadapter_problem() {
-  if (yougame::stdio_bridge()) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    attach_mirror();
-    uint8_t rep[37];
-    return mirror_live(rep) ? "Controllers come from the YouGame app" : "No GameCube adapter from the YouGame app";
-  }
+
   ensure_scanner_started();
   std::lock_guard<std::mutex> lock(g_problem_mutex);
   return g_problem;
@@ -835,25 +742,13 @@ static void lag_test_trace(int port, const uint8_t* c, uint16_t buttons) {
       ++lines == 400 ? " (last line)" : "");
 }
 
-// Fills ports that have a controller plugged into the adapter; returns the mask of those ports.
+// Fills connected ports if out is supplied. Origin tracking and lag tracing run on both paths.
 uint32_t gcadapter_poll(PadState out[4]) {
   if (options.no_gc_adapter || g_resetting.load()) return 0;
   uint8_t rep[37];
   // Held for the whole report: the scanner thread resets the origins under it when the adapter closes.
   std::unique_lock<std::mutex> lk(g_mutex, std::defer_lock);
-  if (yougame::stdio_bridge()) {
-    // YouGame: the app's adapter through the pad mirror, never our own USB.
-    lk.lock();
-    attach_mirror();
-#ifdef _WIN32
-    if (!g_mirror || !read_mirror(rep)) return 0;
-#else
-    if (!read_mirror(rep)) return 0;
-#endif
-    // The PhobGCC settings (calibration, trigger modes, filters) run on every report, as they do on
-    // the adapter's own reports below; without this a YouGame launch ignored the whole PhobGCC menu.
-    phob_process(rep, std::chrono::steady_clock::now());
-  } else {
+  {
     ensure_scanner_started();
     auto now = std::chrono::steady_clock::now();
     if (!g_running.load()) return 0;
@@ -869,33 +764,29 @@ uint32_t gcadapter_poll(PadState out[4]) {
     uint8_t status = c[0] & 0x30;
     if (!status) { g_origin[port].set = false; continue; }
     Origin& o = g_origin[port];
-    if (!o.set) {
-      o.set = true; o.sx = c[3]; o.sy = c[4]; o.cx = c[5]; o.cy = c[6]; o.tl = c[7]; o.tr = c[8];
-      // The neutral point is taken from this first report; a stick held while the controller
-      // connects shifts every later reading, so record it for input reports.
-      log("gc adapter: port %d connected, neutral stick %u,%u c-stick %u,%u triggers %u,%u", port + 1, o.sx, o.sy, o.cx, o.cy, o.tl, o.tr);
-    }
-    PadState& p = out[port];
-    std::memset(&p, 0, sizeof p);
-    p.err = 0;
+    if (!o.set) take_origin(port, c);
+    mask |= 1u << port;
     uint16_t b = 0;
     if (c[1] & 0x01) b |= PAD_A; if (c[1] & 0x02) b |= PAD_B; if (c[1] & 0x04) b |= PAD_X; if (c[1] & 0x08) b |= PAD_Y;
     if (c[1] & 0x10) b |= PAD_LEFT; if (c[1] & 0x20) b |= PAD_RIGHT; if (c[1] & 0x40) b |= PAD_DOWN; if (c[1] & 0x80) b |= PAD_UP;
     if (c[2] & 0x01) b |= PAD_START; if (c[2] & 0x02) b |= PAD_Z; if (c[2] & 0x04) b |= PAD_R; if (c[2] & 0x08) b |= PAD_L;
+    lag_test_trace(port, c, b);
+    if (!out) continue;
+    PadState& p = out[port];
+    std::memset(&p, 0, sizeof p);
+    p.err = 0;
     p.button = b;
     auto axis = [](uint8_t v, uint8_t origin) { int a = (int)v - (int)origin; return (int8_t)(a > 127 ? 127 : a < -128 ? -128 : a); };
     p.stick_x = axis(c[3], o.sx); p.stick_y = axis(c[4], o.sy);
     p.sub_x = axis(c[5], o.cx); p.sub_y = axis(c[6], o.cy);
     p.trig_l = (uint8_t)(c[7] > o.tl ? c[7] - o.tl : 0);
     p.trig_r = (uint8_t)(c[8] > o.tr ? c[8] - o.tr : 0);
-    lag_test_trace(port, c, b);
     if (g_phob_live[port] && g_phob[port].s.enabled) {
       const phob::Output& q = g_phob_out[port];
       p.button = q.buttons;
       p.stick_x = q.stick_x; p.stick_y = q.stick_y; p.sub_x = q.sub_x; p.sub_y = q.sub_y;
       p.trig_l = q.trig_l; p.trig_r = q.trig_r;
     }
-    mask |= 1u << port;
   }
   return mask;
 }
@@ -914,25 +805,17 @@ void gcadapter_rumble(int port, bool on) {
   if (options.no_gc_adapter || port < 0 || port > 3) return;
   if (g_resetting.load()) on = false;
   uint8_t v = on ? 1 : 0;
-  if (yougame::stdio_bridge()) {
-#ifdef _WIN32
-    std::lock_guard<std::mutex> lk(g_mutex);
-    if (g_mirror && g_mirror->rumble[port] != v) { g_mirror->rumble[port] = v; InterlockedIncrement(&g_mirror->rumble_seq); }
-#else
-    static std::once_flag said;
-    std::call_once(said, [] { log("gc adapter: rumble unavailable through the YouGame app on this system"); });
-#endif
-    return;
-  }
+
   if (g_rumble[port] != v) { g_rumble[port] = v; g_rumble_dirty = true; g_rumble_wake.notify_one(); }
 }
 
 // ---- test runs: a scripted controller on socket 1 ----
 // MELEE_TEST_ADAPTER_SCRIPT=<file>, honoured only when the real adapter is off (--no-gc-adapter, as
 // every hidden test run is). One line per step: `<ms> <ax> <ay> <cx> <cy> <la> <ra> [buttons...]`,
-// raw adapter bytes (128 is centre), buttons A B X Y Z L R S DU DD DL DR. The steps play once at
+// raw adapter bytes (128 is centre), buttons A B X Y Z L R S DU DD DL DR, and U for a step where the
+// adapter reports the controller unplugged (a dropped port). The steps play once at
 // 1 kHz through the same report path as a real adapter (phob_process); the last one then holds.
-struct ScriptStep { int ms; uint8_t ax, ay, cx, cy, la, ra; uint16_t buttons; };
+struct ScriptStep { int ms; uint8_t ax, ay, cx, cy, la, ra; uint16_t buttons; bool unplugged = false; };
 std::thread g_test_thread;
 std::atomic<bool> g_test_run{false};
 
@@ -945,7 +828,7 @@ void test_script_thread(std::vector<ScriptStep> steps) {
   uint8_t rep[37] = {0x21};
   auto fill = [&](const ScriptStep& s) {
     uint8_t* c = rep + 1;
-    c[0] = 0x10;
+    c[0] = s.unplugged ? 0x00 : 0x10;
     const uint16_t b = s.buttons;
     c[1] = (uint8_t)((b & PAD_A ? 0x01 : 0) | (b & PAD_B ? 0x02 : 0) | (b & PAD_X ? 0x04 : 0) | (b & PAD_Y ? 0x08 : 0) |
                      (b & PAD_LEFT ? 0x10 : 0) | (b & PAD_RIGHT ? 0x20 : 0) | (b & PAD_DOWN ? 0x40 : 0) | (b & PAD_UP ? 0x80 : 0));
@@ -962,7 +845,8 @@ void test_script_thread(std::vector<ScriptStep> steps) {
     const auto now = std::chrono::steady_clock::now();
     {
       std::lock_guard<std::mutex> lk(g_mutex);
-      if (!g_origin[0].set) { g_origin[0].set = true; g_origin[0].sx = g_origin[0].sy = g_origin[0].cx = g_origin[0].cy = 128; }
+      // Neutral points come from the reports through take_origin, as on a real adapter.
+      if (!(rep[1] & 0x30)) g_origin[0].set = false; else if (!g_origin[0].set) take_origin(0, rep + 1);
       std::memcpy(g_report, rep, 37);
       g_report_time = now;
       g_have_report = true;
@@ -1000,7 +884,7 @@ void gcadapter_test_script_start() {
       if (b == "A") s.buttons |= PAD_A; else if (b == "B") s.buttons |= PAD_B; else if (b == "X") s.buttons |= PAD_X;
       else if (b == "Y") s.buttons |= PAD_Y; else if (b == "Z") s.buttons |= PAD_Z; else if (b == "L") s.buttons |= PAD_L;
       else if (b == "R") s.buttons |= PAD_R; else if (b == "S") s.buttons |= PAD_START; else if (b == "DU") s.buttons |= PAD_UP;
-      else if (b == "DD") s.buttons |= PAD_DOWN; else if (b == "DL") s.buttons |= PAD_LEFT; else if (b == "DR") s.buttons |= PAD_RIGHT;
+      else if (b == "DD") s.buttons |= PAD_DOWN; else if (b == "DL") s.buttons |= PAD_LEFT; else if (b == "DR") s.buttons |= PAD_RIGHT; else if (b == "U") s.unplugged = true;
     }
     steps.push_back(s);
   }
@@ -1010,13 +894,14 @@ void gcadapter_test_script_start() {
 }
 
 void gcadapter_shutdown() {
+  std::lock_guard<std::mutex> lifecycle(g_scanner_lifecycle);
   if (g_test_thread.joinable()) { g_test_run.store(false); g_test_thread.join();
 #ifdef _WIN32
     timeEndPeriod(1);
 #endif
   }
+  { std::lock_guard<std::mutex> lock(g_scanner_mutex); g_scanner_run.store(false); }
   if (g_scanner.joinable()) {
-    { std::lock_guard<std::mutex> lock(g_scanner_mutex); g_scanner_run.store(false); }
     g_scanner_wake.notify_all();
     g_scanner.join();
   }
@@ -1024,6 +909,8 @@ void gcadapter_shutdown() {
   g_reset_requested.store(false);
   g_resetting.store(false);
   if (g_ctx) { libusb_exit(g_ctx); g_ctx = nullptr; }
+  // A standalone panel may need to claim the adapter again after the game exits.
+  g_scanner_started.store(false);
 }
 
 bool steam_running() { return steam_is_running(); }
@@ -1046,11 +933,7 @@ phob::Settings gcadapter_phob_get(int port) {
 bool gcadapter_phob_raw(int port, phob::HardwareInput& in) {
   if (port < 0 || port > 3 || options.no_gc_adapter) return false;
   std::lock_guard<std::mutex> lk(g_mutex);
-  if (yougame::stdio_bridge()) {
-    attach_mirror();
-    uint8_t report[37];
-    return mirror_live(report) && phob::mirror_input(report, port, g_origin[port], in);
-  }
+
   if (!g_have_report || !g_origin[port].set) return false;
   const uint8_t* c = g_report + 1 + port * 9;
   if (!(c[0] & 0x30)) return false;
@@ -1060,13 +943,7 @@ bool gcadapter_phob_raw(int port, phob::HardwareInput& in) {
 
 int gcadapter_scope(int port, GCScopeSample* out, int max) {
   if (port < 0 || port > 3 || max <= 0) return 0;
-  if (yougame::stdio_bridge()) {
-    phob::HardwareInput in;
-    if (!gcadapter_phob_raw(port, in)) return 0;
-    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-    out[0] = phob::live_sample<GCScopeSample>(in, (uint32_t)us);
-    return 1;
-  }
+
   std::lock_guard<std::mutex> lk(g_mutex);
   const uint32_t head = g_scope_head[port];
   const int n = (int)std::min<uint32_t>((uint32_t)std::min(max, kScopeLen), head);
@@ -1075,4 +952,3 @@ int gcadapter_scope(int port, GCScopeSample* out, int max) {
 }
 
 }  // namespace host
-#endif

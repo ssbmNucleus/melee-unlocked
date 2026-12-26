@@ -1,5 +1,4 @@
-// Replay viewer controls, shared by both viewers (the Source Port's --replay and the Static Recomp's
-// playback build): pause, frame step, slow motion, fast forward, jumps, and showing a session "as it
+// Replay viewer controls: pause, frame step, slow motion, fast forward, jumps, and showing a session "as it
 // was played" from the trace file beside the replay.
 //
 // Everything here changes only WHEN a replay frame is simulated and whether it is shown. The frames
@@ -17,8 +16,14 @@
 namespace replay_control {
 
 constexpr int32_t kNoFrame = INT32_MIN;
+constexpr int32_t kFirstFrame = -123;
 // The most states an engine is asked to keep at once (Engine::keep): size the pool for this many.
 constexpr int kMaxKeptStates = 60;
+
+struct LiveRange {
+  int32_t last_frame;
+  bool complete;
+};
 
 // What the engine playing the replay can do about a jump back. Simulation thread.
 struct Engine {
@@ -31,20 +36,39 @@ struct Engine {
   // No kept states: start the match again from its first frame. The engine calls begin() again
   // when the match restarts. False when it cannot.
   bool (*restart)() = nullptr;
+  // The first frame still retained for restore, or kNoFrame when none are kept.
+  int32_t (*oldest_kept)() = nullptr;
+  // A live recording can grow while playback is paused. Null for completed files.
+  LiveRange (*live_range)() = nullptr;
 };
 
 enum class Gate {
   Run,       // simulate the frame
   GoBack,    // a jump back is wanted: call go_back() where the engine can restore a state
   Restored,  // go_back(): an older state is in place, the game goes on from it
+  RestoredPaused,  // go_back(): draw the restored state before holding on it
   Restart,   // go_back(): the engine was asked to start the match again
 };
 
 // Command line, before the replay loads: --trace <file> names the session trace; --as-experienced
 // looks for "<replay>.trace" beside the replay. Either one turns "as it was played" on.
+double parse_speed(const char* text);  // 0 if outside the playback range or invalid
+void set_initial_speed(double speed);
 void set_trace_file(const std::string& path);
 void set_as_experienced(bool on);
 void set_replay_path(const std::string& path);
+void set_launch_range(int32_t first, int32_t last, bool threaded, bool recording);
+bool has_launch_range();
+bool validate_launch_range(int32_t first, int32_t last, bool complete);
+bool before_launch_start(int32_t frame);
+bool launch_start_frame(int32_t frame);
+bool launch_end_frame(int32_t frame);
+bool synchronous_launch();
+// Scene draws carry the frame the game actually fetched, including the first tick before gate().
+void note_input_frame(int32_t frame);
+int32_t input_frame();
+void note_drawn_frame(int32_t frame);
+bool launch_range_reached();
 
 // The match starts (or starts again after a restart): replay frames first_frame..last_frame.
 void begin(int32_t first_frame, int32_t last_frame, const Engine& engine);
@@ -56,6 +80,9 @@ bool active();
 // session's own timing, and keeps the states a jump back needs.
 Gate gate(int32_t frame);
 Gate go_back();
+// Simulation thread: timing of the released replay frame. A zero period keeps normal presentation.
+double presentation_period();
+double frame_release_time();
 
 // Simulation thread (gx_core): the frame being simulated is on the way to a jump's target and is
 // not shown.
@@ -70,7 +97,7 @@ bool repaint_wanted();
 struct Status {
   bool active = false, paused = false, seeking = false, fast = false, as_played = false;
   int32_t frame = 0, first_frame = 0, last_frame = 0, seek_target = 0;
-  double speed = 1.0;       // 1, 0.5 or 0.25
+  double speed = 1.0;
   double last_input = 0.0;  // host::now_seconds() of the last control used
 };
 Status status();
@@ -96,6 +123,11 @@ void take_over(int port);        // start (the game resumes); a port the replay 
 void retry_takeover();           // back to the takeover's frame, same port, again
 void stop_takeover();            // back to the takeover's frame, watching the recording
 int takeover_port();             // -1 while watching
+// A takeover happened since this replay was loaded (cleared by forget_takeovers, at each replay's start):
+// only then does the viewer save the game it played as a new replay. Watching alone saves no copy
+// (each watch of a replay used to leave another copy of it).
+bool took_over();
+void forget_takeovers();
 void set_live_start(bool held);  // input thread: Start on the live port (kept from the game)
 bool live_start_held();
 int32_t takeover_frame();        // kNoFrame while watching
@@ -105,7 +137,6 @@ int32_t takeover_frame();        // kNoFrame while watching
 void analyze();
 bool analyzing();
 bool analyzed();                 // a full pass was made for this replay
-float analyze_progress();        // 0..1
 // The replay's players, for the menus: bit per port present, and a short name each.
 void set_players(uint32_t ports, const std::string names[4]);
 uint32_t player_ports();

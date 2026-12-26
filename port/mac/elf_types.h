@@ -16,8 +16,14 @@ struct Sym {
   uint32_t name; uint8_t info, other; uint16_t shndx; uint64_t value, size;
 };
 struct Rela { uint64_t offset, info; int64_t addend; };
+struct Shdr {
+  uint32_t name, type;
+  uint64_t flags, address, offset, size;
+  uint32_t link, info;
+  uint64_t alignment, entry_size;
+};
 static_assert(sizeof(Ehdr)==64 && sizeof(Phdr)==56 && sizeof(Dyn)==16 &&
-              sizeof(Sym)==24 && sizeof(Rela)==24, "ELF64 disk layout");
+              sizeof(Sym)==24 && sizeof(Rela)==24 && sizeof(Shdr)==64, "ELF64 disk layout");
 constexpr uint32_t PT_LOAD=1, PT_DYNAMIC=2, PT_TLS=7, PF_X=1, PF_W=2, PF_R=4;
 constexpr int64_t DT_NULL=0, DT_NEEDED=1, DT_PLTRELSZ=2, DT_PLTGOT=3,
   DT_HASH=4, DT_STRTAB=5, DT_SYMTAB=6, DT_RELA=7, DT_RELASZ=8, DT_RELAENT=9,

@@ -1,27 +1,6 @@
-/* 20XX Hack Pack training options for CPUs, rewritten as native C (milestone 5 of
- * run-source/rel09-hackpack/PLAN.md; one row per mod in run-source/rel09-hackpack/ledger_M5.md).
- *
- * The Hack Pack hooks a handful of fighter functions and, for a fighter in a slot that is not a
- * human's, replaces the decision the game was about to make: tech or not and which way, what to do
- * from the floor, which way to hold the stick for DI and smash DI, whether an aerial landing is
- * L-cancelled, whether a taunt starts. Each function here is one of those hooks written by hand
- * against the native Fighter struct, called from the same statement, with the same tests in the
- * same order and the game's own random number calls where the original made them.
- *
- * The original reads its settings from its debug menu (percentages the player types in). Here each
- * option is a small choice in the Game tab and each choice sets those same values (the hp_*
- * variables, console address in the comment), so the code below is the original's and only the
- * numbers come from the option.
- *
- * Off by default. Offline only: never in an online match, never in a TM-CE event; in replay
- * playback the host passes the word the replay was recorded with, so playback follows the
- * recording. With every option off no function here changes anything or calls the random number
- * generator.
- *
- * State added: one byte per fighter, the frames a floored CPU still waits, kept where the original
- * keeps it: the top byte of the fighter object's gxlink_prios (console address object+0x20), which
- * only camera objects use. It is game memory, so snapshots and savestates carry it, and it starts
- * at zero with every new fighter object. */
+/* Native C port of 20XX CPU training hooks (tech, getup, DI/SDI, L-cancel, taunt).
+ * Off by default and offline only (replays pass the recorded option word; off = zero RNG/behavior
+ * impact). Floored-wait counter lives in the top byte of gxlink_prios (game memory, snapshot-safe). */
 #include "mu_test_env.h"
 #include <dolphin/os.h>
 #include <melee/ft/fighter.h>
@@ -43,7 +22,6 @@
 int mu_online_active(void);
 int mu_online_pending(void);
 int mu_replay_abi_active(void);
-char* getenv(const char* name);
 unsigned long strtoul(const char* text, char** end, int base);
 float sinf(float x);
 float cosf(float x);
@@ -119,7 +97,7 @@ static void cpu_note(int event, const Fighter* fp, int value)
     static unsigned int seen;
     static int verbose = -1;
     if (verbose < 0) {
-        verbose = getenv("MELEE_CPU_TRAIN_LOG") != NULL;
+        verbose = mu_test_getenv("MELEE_CPU_TRAIN_LOG") != NULL;
     }
     if (verbose || !(seen & (1u << event))) {
         seen |= 1u << event;
@@ -353,8 +331,14 @@ int mu_20xx_cpu_getup_wait(HSD_GObj* gobj)
  * ------------------------------------------------------------------------------------------- */
 void mu_20xx_cpu_di(Fighter* fp)
 {
-    const int mode = cpu_field(MU_CPU_DI_MASK, MU_CPU_DI_SHIFT);
+    /* With the option off, a CPU on one of the CPU AI picker's play styles DIs this way too
+     * (mu_cpu_ai.c: "Random"); in playback the replay's choices give the same answer. */
+    int mu_cpu_ai_di_mode(void* fighter);
+    int mode = cpu_field(MU_CPU_DI_MASK, MU_CPU_DI_SHIFT);
     int angle;
+    if (mode == 0) {
+        mode = mu_cpu_ai_di_mode(fp);
+    }
     if (mode == 0) {
         return;
     }

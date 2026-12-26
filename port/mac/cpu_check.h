@@ -1,6 +1,7 @@
 // Rosetta on macOS 15 implements AVX2/FMA even when CPUID does not advertise them.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#ifndef __aarch64__
 #include <cpuid.h>
 #include <sys/sysctl.h>
 namespace mac_host {
@@ -21,3 +22,8 @@ inline bool cpu_ok() {
   __cpuid_count(7, 0, a, b, c, d); return b & (1u << 5);
 }
 }
+#else
+namespace mac_host {
+inline bool cpu_ok() { return true; }
+}
+#endif

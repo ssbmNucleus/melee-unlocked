@@ -1,7 +1,11 @@
 // The Phob settings of each adapter port, kept in PhobGCC\port<N>.ini beside port-settings.ini, and
 // named setups in PhobGCC\Setups\<name>.ini that a player can copy to a friend.
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "host.h"
+#include "host_events.h"
+#include "host_input.h"
+#include "phob.h"
+#include <string>
+#include <vector>
 #include "controller_profiles.h"
 #include <filesystem>
 #include <fstream>

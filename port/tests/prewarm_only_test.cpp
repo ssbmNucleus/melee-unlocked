@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <set>
 #include <vector>
 #ifndef _WIN32
 #include <sys/wait.h>
@@ -52,14 +53,13 @@ int main(int argc, char** argv) {
   if (argc == 3 && std::string(argv[1]) == "--test-lock")
     return pw::with_cache_lock(std::filesystem::u8path(argv[2]), [] { return 0; });
 
-  // tools/ci/inputs/yougame-native.json's args (from sibling mu-ci-console; not in this base).
   // Also cover port/mac/README.md launch defaults and every path inserted by full_launch.h.
   const char* args[] = {"game", "--prewarm-only", "--iso", "{disc}", "--threaded-renderer",
       "--settings-path", "{data}/port-settings.ini", "--sys-dir", "{build}/Sys",
       "--user-dir", "{data}/User/Slippi", "--replay-dir", "{data}/Replays", "--card-dir", "{data}/User/GC/CardA",
       "--log-file", "{data}/melee.log", "--shader-cache", "{data}/shadercache", "--vanilla-only",
-      "--no-mod-autodetect", "--quiet", "--fullscreen", "--no-music", "--sysgen-data-dir", "sysgen",
-      "--music", "50", "--fps", "monitor", "--frame-mode", "authored", "--dlss", "quality",
+      "--quiet", "--fullscreen", "--no-music", "--sysgen-data-dir", "sysgen",
+      "--music", "50", "--fps", "monitor", "--frame-mode", "authored",
       "--volume", "100", "--hidden", "--load-settings", "--backend", "vulkan"};
   constexpr int count = sizeof(args) / sizeof(*args);
   check(pw::requested(count, args));
@@ -73,16 +73,31 @@ int main(int argc, char** argv) {
   check(std::filesystem::u8path(pw::log_path("logs/game.session.txt")) == std::filesystem::u8path("logs/game.session_prewarm.log"));
   const char* missing[] = {"game", "--prewarm-only", "--shader-cache"};
   check(pw::with_arguments(3, missing, [](const pw::Arguments&) { return 99; }, [](const char*) {}) == 64);
-  for (const auto* flag : {"--settings-path", "--iso", "--music", "--sysgen-data-dir", "--log-file", "--script", "--dlss-mode"}) {
-    const char* value[] = {"game", flag, "--prewarm-only", "--quiet", "--prewarm-only"};
-    check(!pw::requested(4, value));
+  namespace cli = host::cli;
+  std::set<std::string_view> seen;
+  for (const auto& flag : cli::kFlags) {
+    check(flag.name && flag.name[0] == '-' && seen.insert(flag.name).second && cli::find(flag.name) == &flag);
+    const bool takes_value = cli::takes_value(flag.argument);
+    if (cli::has_trait(flag, cli::kPath)) check(takes_value);
+    if (cli::has_trait(flag, cli::kMacPath)) check(cli::has_trait(flag, cli::kPath));
+    if (cli::has_trait(flag, cli::kPluginCli))
+      check(cli::has_trait(flag, cli::kNoDialogs) && cli::has_trait(flag, cli::kPluginCliReads));
+    check(cli::has_trait_cstr(flag.name, cli::kNoDialogs) == cli::has_trait(flag, cli::kNoDialogs));
+    const char* value[] = {"game", flag.name, "--prewarm-only", "--quiet", "--prewarm-only"};
+    if (std::string_view(flag.name) != "--prewarm-only") check(pw::requested(4, value) == !takes_value);
     check(pw::requested(5, value));
   }
+  for (auto stale : {"--online-mode", "--ranked-rules", "--capture-frames", "--true-widescreen", "--no-such-flag"})
+    check(!cli::find(stale) && !cli::takes_value(stale));
+  for (auto flag : {"-e", "-i", "--approve-plugin", "--revoke-plugin", "--settings-interface", "--settings-game-parent",
+                    "--fighters-dir", "--check-effect", "--check-effects", "--csv", "--aspect", "--p2p-unknown"})
+    check(cli::takes_value(flag));
+  check(!cli::takes_value("--hidden") && !cli::takes_value("--resume"));
   const char* after_end[] = {"game", "--", "--prewarm-only"};
-  const char* boolean[] = {"game", "--frame-generation", "--prewarm-only"};
+  const char* boolean[] = {"game", "--widescreen", "--prewarm-only"};
   check(!pw::requested(3, after_end));
-  check(pw::requested(3, boolean));
-
+  const auto* widescreen = cli::find(boolean[1]);
+  check(widescreen && widescreen->argument == cli::ArgKind::Flag && pw::requested(3, boolean));
   for (auto saved : {pw::SaveResult::Ok, pw::SaveResult::Failed, pw::SaveResult::Timeout}) {
     bool alive = false; std::vector<int> events; Renderer* raw = nullptr;
     auto rc = pw::run([&] { events.push_back(1); auto r = std::make_unique<Renderer>(alive); raw = r.get(); return r; },

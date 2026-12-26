@@ -5,9 +5,8 @@
 // overlay into the fighter (External/FlashRedFailedLCancel/TriggerColor.asm writes fp+0x564), which
 // is a change to state both clients simulate. This does the same thing from outside: it reads the
 // action state, and when an aerial lands without the halving it asks the renderer to tint that
-// player's draws red (gx::set_player_tint). A draw knows which player rendered it because the
-// observer resolves HSD_GObj_804D7814 at capture time (render_observer.cpp). The whole path is
-// reads plus a colour in a constant buffer, so the simulation is byte for byte what it was.
+// player's draws red (gx::set_player_tint). The native game tags its draws with the owner in
+// the GX stream. The tint lives in a renderer constant buffer outside simulation state.
 //
 // WHY INPUT INJECTION AND NOTHING ELSE
 // Slippi netplay has every client simulate both fighters from exchanged inputs, so any change to
@@ -37,6 +36,9 @@
 // (ftCo_AirCatch.c:54, ftCo_Attack100.c:297). The injection skips any frame on which A or Z is
 // newly pressed so it can never turn the player's aerial into a tether.
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "host_memory.h"
+#include "host_log.h"
+#include "host_events.h"
 #include "lcancel.h"
 #include "gameplay_policy.h"
 #include "test_env.h"
@@ -50,17 +52,13 @@
 #include "gx_shader.h"
 #include "ppc.h"
 #include "render_observer.h"
-#ifdef MELEE_NO_SLIPPI
-#include "netplay_state.h"   // the same names, answered from the neutral netplay state
-#else
-#include "slippi_net.h"
+#include "p2p_state.h"
 #include "slippi_online.h"
-#endif
 
 namespace lcancel {
 namespace {
 
-// ---- guest layout (NTSC 1.02; names from the decomp, addresses from port/recomp/GALE01_symbols.txt)
+// ---- guest layout (NTSC 1.02; names from the decomp, addresses from the decomp's config/GALE01/symbols.txt)
 constexpr uint32_t kPlayerSlots = 0x80453080;      // StaticPlayer player_slots[6]
 constexpr uint32_t kPlayerStride = 0xE90;
 constexpr uint32_t kPFtCommonData = 0x804D6554;    // ftCommonData* p_ftCommonData
@@ -125,7 +123,11 @@ FILE* g_log = nullptr;
 
 // ---- indicator state. One entry per Melee player slot, because that is what a draw carries.
 constexpr int kPlayerSlotCount = 6;
-struct SlotFlash { bool active = false; uint32_t start_retrace = 0; bool success = false; };
+struct SlotFlash {
+  bool active = false;
+  uint32_t start_retrace = 0;
+  bool success = false;
+};
 SlotFlash g_flash[kPlayerSlotCount];
 bool g_tints_set = false;       // something was handed to the renderer and has to be taken back
 bool g_owner_tracking = false;  // last value pushed to the observer
@@ -291,13 +293,13 @@ void raise_flash(int slot, int port, int frames_since_press, uint32_t retrace, b
 
 // Hand the renderer the colour for every flashing slot and take it back when the flash is over.
 // This is the only thing the indicator does: a colour in a constant buffer, no guest write.
-void publish_tints(uint32_t retrace) {
+void publish_tints(uint32_t retrace, bool indicate) {
   bool any = false;
   for (int slot = 0; slot < kPlayerSlotCount; ++slot) {
     SlotFlash& f = g_flash[slot];
     if (!f.active) continue;
     const uint32_t age = retrace - f.start_retrace;
-    if (age >= kFlashFrames) {
+    if (age >= kFlashFrames || !indicate) {
       f.active = false;
       gx::set_player_tint(slot, 1.f, 1.f, 1.f, 0.f);
       continue;
@@ -311,6 +313,11 @@ void publish_tints(uint32_t retrace) {
     any = true;
   }
   g_tints_set = any;
+  const bool track = indicate || any;
+  if (track != g_owner_tracking) {
+    gx::set_owner_tracking(track);
+    g_owner_tracking = track;
+  }
 }
 
 // Put the renderer back exactly as it was: no tints, and no owner resolution cost per draw.
@@ -334,15 +341,11 @@ void set_flash_mode(int mode) {
 }
 int flash_mode() { return g_indicator.load(std::memory_order_relaxed); }
 void set_native_view(void (*fill)(MuLcancelView* out)) { g_native_view = fill; }
-#ifdef YOUGAME_AGENT_TEST_HOOK
-void agent_test_view(MuLcancelView* out) { gather(*out); }
-#endif
 void set_automatic(bool on) {
-  // A parked session (warming up in Training) still counts: the opponent was told at connect time.
-  g_automatic.store(policy::automatic_after_toggle(slippi::online::session_mode_or_parked(), automatic_enabled(), on),
+  g_automatic.store(policy::automatic_after_toggle(slippi::online::session_mode(), automatic_enabled(), on),
                     std::memory_order_relaxed);
 }
-bool automatic_setting_locked() { return policy::automatic_setting_locked(slippi::online::session_mode_or_parked()); }
+bool automatic_setting_locked() { return policy::automatic_setting_locked(slippi::online::session_mode()); }
 bool indicator_enabled() { return flash_mode() != MU_LCFLASH_OFF; }
 bool automatic_enabled() { return g_automatic.load(std::memory_order_relaxed); }
 
@@ -365,23 +368,26 @@ bool online_session_pending() {
   return slippi::online::session_mode() >= 0 && slippi::online::in_online_menus();
 }
 
-bool automatic_active_online() {
-  return automatic_enabled() && !host::gameplay::vanilla_only() &&
-         policy::automatic_allowed(slippi::online::session_mode(), true);
-}
-
-void apply(host::PadState pads[4], bool allow_automatic) {
+void apply(host::PadState pads[4], uint8_t automatic_ports) {
   const bool want_indicator = indicator_enabled();
-  const bool want_auto = automatic_enabled() && !host::gameplay::vanilla_only();
+  const int mode = slippi::online::session_mode();
+  bool want_auto = mode < 0 && automatic_enabled();
+  if ((mode == host::netplay::kDirect || mode == host::netplay::kTeams) && host::netplay::session_mode() < 0)
+    want_auto = slippi::online::match_auto_lcancel();
+  if (!policy::automatic_allowed(mode, want_auto, host::gameplay::vanilla_only())) automatic_ports = 0;
   // Default state: not one guest read, not one byte changed, so the game is bit for bit the game.
-  if (!want_indicator && !want_auto && !g_log) { release_renderer(); return; }
+  if (!want_indicator && !automatic_ports && !g_log) {
+    if (g_tints_set) publish_tints(host::retrace_count(), false);
+    else release_renderer();
+    return;
+  }
 
   const uint32_t retrace = host::retrace_count();
   if (retrace == g_last_retrace) {
     // PADRead called twice inside one retrace: replay the decision instead of taking a new one, so
     // the two reads cannot disagree about what the player pressed.
     for (int p = 0; p < 4; ++p)
-      if (allow_automatic && g_ports[p].cached) { pads[p].button = g_ports[p].cached_button; pads[p].trig_l = g_ports[p].cached_l; pads[p].trig_r = g_ports[p].cached_r; }
+      if ((automatic_ports & (1u << p)) && g_ports[p].cached) { pads[p].button = g_ports[p].cached_button; pads[p].trig_l = g_ports[p].cached_l; pads[p].trig_r = g_ports[p].cached_r; }
     return;
   }
   g_last_retrace = retrace;
@@ -391,21 +397,20 @@ void apply(host::PadState pads[4], bool allow_automatic) {
   const PadCal cal = pad_cal_of(view);
   const uint8_t press = inject_value(cal);
   const int window = lcancel_window_of(view);
-  const char* suppressed = auto_suppressed_mode();
-  const bool auto_allowed = allow_automatic && policy::automatic_allowed(slippi::online::session_mode(), want_auto);
   // With the automatic press actually doing the L-cancel there is nothing to report, so the flash
   // is off entirely rather than merely never firing. It comes back the moment the press is
   // suppressed (a matchmaking mode), which is exactly when the player wants the feedback again.
-  const bool indicate = want_indicator && !auto_allowed;
-  if (indicate != g_owner_tracking) { gx::set_owner_tracking(indicate); g_owner_tracking = indicate; }
-  if (!indicate && g_tints_set) { gx::clear_player_tints(); g_tints_set = false; for (auto& f : g_flash) f.active = false; }
+  const bool indicate = want_indicator && automatic_ports != 0x0F;
   if (g_log) {
     static int last_mode = -2;
-    const int mode = slippi::online::session_mode();
-    if (mode != last_mode) {
+    static bool last_auto = false;
+    const bool any_automatic = automatic_ports != 0;
+    if (mode != last_mode || any_automatic != last_auto) {
       last_mode = mode;
-      host::log("lcancel: session mode %d (%s), auto L-cancel %s", mode, suppressed ? suppressed : "offline or Direct",
-                want_auto ? (auto_allowed ? "allowed" : "suppressed") : "off");
+      last_auto = any_automatic;
+      const char* suppressed = policy::auto_suppressed_mode(mode);
+      host::log("lcancel: session mode %d (%s), auto L-cancel %s", mode, suppressed ? suppressed : "offline or agreed",
+                want_auto ? (any_automatic ? "allowed" : "suppressed") : "off");
     }
   }
 
@@ -413,7 +418,7 @@ void apply(host::PadState pads[4], bool allow_automatic) {
   // code's to know (the view filed a second player under its slot, so the press went to a pad the
   // game never read and player 2 got no automatic L-cancel at all). Every pad is treated as that
   // fighter's; pads the game does not read are not looked at by anything.
-  const bool online = slippi::online::session_mode() >= 0;
+  const bool online = mode >= 0;
   const MuLcancelFighter* local = nullptr;
   if (online)
     for (int p = 0; p < 4; ++p) if (view.port[p].present) { local = &view.port[p]; break; }
@@ -422,6 +427,7 @@ void apply(host::PadState pads[4], bool allow_automatic) {
   const uint8_t z_value = (uint8_t)std::clamp((int)(z_level * (float)cal.scale + 0.5f) + (cal.shift ? cal.min : 0), cal.min + 1, 254);
 
   for (int p = 0; p < 4; ++p) {
+    const bool auto_allowed = (automatic_ports & (1u << p)) != 0;
     PortState& st = g_ports[p];
     host::PadState& pad = pads[p];
     st.cached = false;
@@ -444,7 +450,7 @@ void apply(host::PadState pads[4], bool allow_automatic) {
     // Indicator: the frame the fighter enters a LandingAir* state is the frame the game ran the
     // x67F < window test, and x67F has not moved since. Display only, so it is safe in every mode.
     // Online every pad stands for the one local fighter: raised once.
-    if (indicate && (!online || p == 0) && motion >= kLandingAirN && motion <= kLandingAirLw && motion != st.last_motion) {
+    if (indicate && !auto_allowed && (!online || p == 0) && motion >= kLandingAirN && motion <= kLandingAirLw && motion != st.last_motion) {
       const bool success = since < (uint8_t)std::min(window, 255);
       if (mu_lcancel_renderer_reports(flash_mode(), success))
         raise_flash(fighter.slot, p, since, retrace, success);
@@ -523,7 +529,7 @@ void apply(host::PadState pads[4], bool allow_automatic) {
     st.last_button = raw_button; st.last_c_out = c_out;
   }
 
-  if (indicate || g_tints_set) publish_tints(retrace);
+  if (indicate || g_tints_set || g_owner_tracking) publish_tints(retrace, indicate);
 }
 
 }  // namespace lcancel

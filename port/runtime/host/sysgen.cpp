@@ -189,27 +189,6 @@ std::string sha1(const std::vector<uint8_t>& input) {
   return out;
 }
 
-std::filesystem::path user_data_dir() {
-#ifdef _WIN32
-  wchar_t local[MAX_PATH] = {};
-  const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
-  if (n == 0 || n >= MAX_PATH) return {};
-  return std::filesystem::path(local) / L"MeleeUnlocked-YouGame" / L"User";
-#else
-  const char* xdg = std::getenv("XDG_DATA_HOME");
-  const char* home = std::getenv("HOME");
-  std::filesystem::path base;
-  if (xdg && xdg[0] == '/') base = xdg;
-  else if (home && *home) base = std::filesystem::path(home) / ".local" / "share";
-  else return {};
-#ifdef __APPLE__
-  return base / "melee-unlocked" / "User";
-#else
-  return base / "MeleeUnlocked-YouGame" / "User";
-#endif
-#endif
-}
-
 std::filesystem::path choose_data_dir(const std::filesystem::path& build_dir, const std::string& user_dir,
                                       const std::string& data_dir, const std::filesystem::path& fallback,
                                       std::string& note) {
@@ -236,7 +215,14 @@ bool Assets::prepare(const Config& config, const Disc& disc, std::string& error)
   try {
     std::vector<uint8_t> manifest;
     std::vector<File> files;
-    const auto manifest_path = config.build_dir / "deltas" / "manifest.json";
+    // A build or a release has the deltas in deltas/ beside Sys. A source tree (--sys-dir port/slippi_sys)
+    // keeps them in port/sys_deltas: the three Sys files are not in the repository, so a run from it
+    // generates them like any install.
+    auto deltas_dir = config.build_dir / "deltas";
+    if (!std::filesystem::exists(deltas_dir / "manifest.json") &&
+        std::filesystem::exists(config.build_dir / "sys_deltas" / "manifest.json"))
+      deltas_dir = config.build_dir / "sys_deltas";
+    const auto manifest_path = deltas_dir / "manifest.json";
     const bool has_manifest = std::filesystem::exists(manifest_path);
     if (has_manifest) {
       if (!read(manifest_path, 1024 * 1024, manifest)) return fail(error, "cannot read deltas/manifest.json");
@@ -303,7 +289,7 @@ bool Assets::prepare(const Config& config, const Disc& disc, std::string& error)
           if (!matches(chunk, s.size, s.sha1)) return fail(error, file.target + ": disc source size/SHA-1 mismatch: " + s.disc);
           source.insert(source.end(), chunk.begin(), chunk.end());
         }
-        if (!read(config.build_dir / "deltas" / file.delta, max_asset, delta)) return fail(error, file.target + ": cannot read delta");
+        if (!read(deltas_dir / file.delta, max_asset, delta)) return fail(error, file.target + ": cannot read delta");
         std::string why;
         if (!vcdiff_decode(source.data(), source.size(), delta.data(), delta.size(), output, &why))
           return fail(error, file.target + ": invalid delta: " + why);

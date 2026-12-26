@@ -288,14 +288,14 @@ def header(result: dict) -> str:
         "#pragma once",
         "#include <cstdint>",
         "",
-        "namespace gx::texpack::native_companions {",
+        "namespace gx::texture_replacements::native_companions {",
         "struct Slot { const char* target; uint64_t csp_hash; uint64_t stock_hash; uint64_t stock_tlut_hash; };",
         "inline constexpr Slot kSlots[] = {",
     ]
     for row in result["slots"]:
         lines.append(f'    {{"{row["target"]}", 0x{row["csp_hash"]}ull, 0x{row["stock_hash"]}ull, '
                      f'0x{row["stock_tlut_hash"]}ull}},')
-    lines += ["};", "}  // namespace gx::texpack::native_companions", ""]
+    lines += ["};", "}  // namespace gx::texture_replacements::native_companions", ""]
     return "\n".join(lines)
 
 

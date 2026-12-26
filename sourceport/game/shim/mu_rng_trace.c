@@ -2,7 +2,6 @@
 #include "mu_test_env.h"
 #include "mu_shim.h"
 
-char* getenv(const char* name);
 int snprintf(char* dst, __SIZE_TYPE__ size, const char* format, ...);
 
 static unsigned float_bits(float value)
@@ -88,7 +87,7 @@ static int in_range(unsigned* retrace)
     static int initialized, enabled;
     static unsigned first, last;
     if (!initialized) {
-        const char* text = getenv("MELEE_TRACE_NATIVE_RNG");
+        const char* text = mu_test_getenv("MELEE_TRACE_NATIVE_RNG");
         initialized = 1;
         if (text) {
             first = parse_decimal(&text);
@@ -103,9 +102,12 @@ static int in_range(unsigned* retrace)
     return *retrace >= first && *retrace <= last;
 }
 
+void mu_online_rng_note(void* caller);   /* shim/mu_online.c, with the online state trace */
+
 void mu_trace_native_rng(unsigned before, unsigned after, void* caller)
 {
     unsigned retrace;
+    mu_online_rng_note(caller);
     if (!in_range(&retrace)) return;
     char line[160];
     snprintf(line, sizeof line,
@@ -546,8 +548,8 @@ unsigned mu_native_retrace_count(void)
         ? mu_host->vi_retrace_count() : 0;
 }
 
-/* Diagnostic (M9 screen-shake evidence), off unless MELEE_TRACE_QUAKE is set: every retrace a quake
- * offset reaches Camera_ApplyQuake, what was requested and what the camera was moved by. */
+/* MELEE_TRACE_QUAKE: the gameplay quake offset and its scaled counterpart
+ * in the drawn view. */
 void mu_trace_native_quake_applied(float requested_x, float requested_y, float applied_x,
                                    float applied_y, int no_shake)
 {
@@ -555,7 +557,7 @@ void mu_trace_native_quake_applied(float requested_x, float requested_y, float a
     char line[160];
     if (!initialized) {
         initialized = 1;
-        enabled = getenv("MELEE_TRACE_QUAKE") != 0;
+        enabled = mu_test_getenv("MELEE_TRACE_QUAKE") != 0;
     }
     if (!enabled || (requested_x == 0.0f && requested_y == 0.0f) || !mu_host || !mu_host->log)
         return;
@@ -573,7 +575,7 @@ void mu_trace_native_effect_spawn(int async, int gfx_id)
     char line[96];
     if (!initialized) {
         initialized = 1;
-        enabled = getenv("MELEE_TRACE_EFFECTS") != 0;
+        enabled = mu_test_getenv("MELEE_TRACE_EFFECTS") != 0;
     }
     if (!enabled || !mu_host || !mu_host->log)
         return;
@@ -585,7 +587,7 @@ void mu_trace_native_effect_spawn(int async, int gfx_id)
 void mu_trace_native_quake_request(int kind, int have_model_set)
 {
     char line[96];
-    if (!getenv("MELEE_TRACE_QUAKE") || !mu_host || !mu_host->log)
+    if (!mu_test_getenv("MELEE_TRACE_QUAKE") || !mu_host || !mu_host->log)
         return;
     snprintf(line, sizeof line, "[quake-request-native] retrace=%u kind=%d model_set=%d",
              mu_native_retrace_count(), kind, have_model_set);
@@ -739,7 +741,7 @@ static int ax_voice_trace_enabled(void)
     static int initialized, enabled;
     if (!initialized) {
         initialized = 1;
-        enabled = getenv("MELEE_TRACE_AX_VOICES") != 0;
+        enabled = mu_test_getenv("MELEE_TRACE_AX_VOICES") != 0;
     }
     return enabled && mu_host && mu_host->log;
 }

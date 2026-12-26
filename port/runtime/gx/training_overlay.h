@@ -18,9 +18,6 @@ void publish(const MuStatePod& state, const MuPadStatus pads[4]);
 void draw(bool enabled, float width, float height);
 // The game's latest frame advantage reading (player 1 vs the dummy); kind 1 on hit, 2 on shield.
 void set_advantage(int frames, int kind);
-// 20XX TE "Input display": each player's controller in any offline match or replay, nothing else.
-void set_input_display(bool on);
-bool input_display();
 // The common action name for an action id ("" when it is a character's own action).
 const char* action_name(uint32_t action);
 

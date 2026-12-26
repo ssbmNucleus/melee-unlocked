@@ -4,15 +4,6 @@ This file records which third-party projects contribute to the in-game UI and
 where their code or assets live. Keep imported files inside the named source
 boundary so a later removal does not require searching shared settings code.
 
-## Launcher chat emoji
-
-The eight chat emoji icons in `port/app/emoji_*.png` and `port/app/emoji_*.ico`
-come from [Twemoji](https://github.com/twitter/twemoji), licensed under
-[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The source PNGs
-are the 72-pixel assets for waving hand, thumbs up, tears of joy, fire, heart,
-video game, handshake, and party popper. The ICO files are resized derivatives
-embedded by `port/app/launcher.rc` for the Windows lobby picker.
-
 ## GD's Melee UI
 
 The settings UI's third appearance option ports the current settings toolkit
@@ -26,25 +17,15 @@ The previous adaptation reference was commit
 `menu/pipeline/hub_layout.py`, `menu/pipeline/hub_motion.py`,
 `menu/out_hub/{hub_layout,hub_motion}.json`, and `src/melee/gm/gmfrontend*`.
 
-The upstream project is licensed under GNU GPL version 2 or later. Its native
-frontend runs inside a separate compiled-decompilation engine and is not a
-drop-in module for this checkout's static-recompilation runtime. This project
-is porting its layout and motion contracts into its own renderer. The slide
-curves are integrated in `port/runtime/gx/ui_sources/gd_melee/motion.h`, and
-the extracted source art is in that directory's `assets/`. The settings
-controls still live in `port/runtime/gx/pc_settings.cpp`, so this is
-not yet an exact port of the full frontend. Keep further ported files and
-assets under `port/runtime/gx/ui_sources/gd_melee/` with their source revision
-and notices, and call them through a small adapter. See
-`port/runtime/gx/ui_sources/README.md` for the removal boundary.
+The upstream project is licensed under GNU GPL version 2 or later. Its
+layout is a reference for the settings controls in
+`port/runtime/gx/pc_settings.cpp`. See `port/runtime/gx/ui_sources/README.md`
+for the import boundary.
 
-The current toolkit import is in `assets/kit/`: the Options palette, chrome,
-list/widget geometry, source button glyphs, and eight Source Sans 3 font atlases
-with their exact glyph metrics. `text.inl` draws the atlas glyphs with the
-original kerning and shear. Source Sans 3 has its own SIL OFL notice in
-`assets/kit/SourceSans3-OFL.md`. `tools/import_gd_kit.py` makes this import
-reproducible from the reviewed revisions. Old blue frame textures are retained
-for attribution/history but no longer define the GD settings layout.
+Settings load the Source Sans 3 OTF font directly. The imported art and fonts
+are under `port/runtime/gx/ui_sources/gd_melee/assets/`. Source Sans 3 has its
+own SIL OFL notice at `assets/kit/SourceSans3-OFL.md`. The upstream revisions
+and import instructions are in `port/runtime/gx/ui_sources/gd_melee/ORIGIN.md`.
 
 ## YAMPP
 

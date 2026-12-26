@@ -9,7 +9,12 @@
 #include <string>
 #include <vector>
 
+#include "mod_data_safety.h"
+
 namespace host::cosmetics::stage_safety {
+inline constexpr char kHiddenModelsSymbol[] = "mu_hidden_stage_models";
+inline constexpr uint32_t kModelLimit = 256;
+
 inline uint32_t word(const uint8_t* p) {
   return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
 }
@@ -61,7 +66,7 @@ struct Archive {
     }
     if (!roots.count("map_head") || !roots.count("coll_data") || !roots.count("grGroundParam")) return false;
     const uint32_t head = roots.at("map_head");
-    if (!bounds(head, 48) || !pointers.count(head + 8) || get(head + 12) > 256) return false;
+    if (!bounds(head, 48) || !pointers.count(head + 8) || get(head + 12) > kModelLimit) return false;
     const uint32_t models = get(head + 8), count = get(head + 12);
     if (!bounds(models, uint64_t(count) * 52)) return false;
     std::vector<uint32_t> pending;
@@ -322,7 +327,7 @@ struct Compare {
       if (!field(x + k, y + k)) { *reason = "map header +" + std::to_string(k) + ": " + *reason; return false; }
     }
     const uint32_t count = a.get(x + 12);
-    if (!count || count > 256 || !a.pointers.count(x + 8) || !b.pointers.count(y + 8))
+    if (!count || count > kModelLimit || !a.pointers.count(x + 8) || !b.pointers.count(y + 8))
       return fail("stage map model array is malformed");
     const uint32_t am = a.get(x + 8), bm = b.get(y + 8);
     if (!a.bounds(am, uint64_t(count) * 52) || !b.bounds(bm, uint64_t(count) * 52))
@@ -352,7 +357,7 @@ inline bool visual_root(const std::string& name) {
     const size_t n = std::strlen(suffix);
     if (name.size() >= n && name.compare(name.size() - n, n, suffix) == 0) return true;
   }
-  return name == "map_texg";
+  return name == "map_texg" || name == kHiddenModelsSymbol;
 }
 inline bool matches(const std::vector<uint8_t>& clean, const std::vector<uint8_t>& candidate, std::string* reason,
                     const std::set<uint32_t>& drawn_only = {}) {
@@ -370,6 +375,17 @@ inline bool matches(const std::vector<uint8_t>& clean, const std::vector<uint8_t
   }
   for (const auto& root : b.roots)
     if (!a.roots.count(root.first) && !visual_root(root.first)) { *reason = "unknown stage gameplay symbol: " + root.first; return false; }
+  // map_texg is only drawn, but the game relocates it in place by its own counts and offsets
+  // (particle.c): the skin keeps the original's texture bank shape, and only its pixels may differ.
+  if (a.roots.count("map_texg") || b.roots.count("map_texg")) {
+    data_safety::Archive da(clean), db(candidate);
+    std::string why;
+    if (!a.roots.count("map_texg") || !b.roots.count("map_texg")) { *reason = "map_texg is missing or added"; return false; }
+    if (!da.parse() || !db.parse() ||
+        !data_safety::texture_banks_same_shape(da, a.roots.at("map_texg"), db, b.roots.at("map_texg"), &why)) {
+      *reason = "map_texg: " + (why.empty() ? std::string("unreadable") : why); return false;
+    }
+  }
   *reason = "gameplay matches";
   return true;
 }

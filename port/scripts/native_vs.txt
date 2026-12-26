@@ -1,4 +1,4 @@
-# Native source-port build (no Slippi, no memory card): A through the card prompts, START at the
+# Native host probe (no memory card): A through the card prompts, START at the
 # title, then VS Mode -> Melee -> two human ports pick characters -> stage select -> match.
 360 A
 368

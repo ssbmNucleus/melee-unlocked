@@ -1,7 +1,8 @@
 // A frame-counted local input queue, shared by both engines.
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
-#include "host.h"
+#include "host_events.h"
+#include "host_input.h"
 #include <array>
 #include <algorithm>
 #include <cstring>
@@ -15,8 +16,8 @@ class Queue {
   bool active_ = false;
 public:
   void apply(PadState pads[4], bool active, int delay, uint32_t tick, uint32_t scene) {
-    delay = std::clamp(delay, 1, 9);
-    if (!active) { active_ = false; return; }
+    if (!active || delay <= 0) { active_ = false; return; }
+    delay = std::min(delay, static_cast<int>(history_.size()));
     const bool reset = !active_ || delay != delay_ || scene != scene_ || tick < tick_ || tick - tick_ > 1;
     if (reset) {
       history_ = {}; output_ = {}; position_ = 0;

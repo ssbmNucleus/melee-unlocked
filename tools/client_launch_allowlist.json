@@ -1,0 +1,13 @@
+[
+  "port/tests/agent_path_guard_test.py",
+  "port/tests/agent_user_dir_test.py",
+  "port/tests/linux_standalone_test.py",
+  "port/tests/print_info_test.py",
+  "port/tests/settings_interface_test.py",
+  "port/tests/startup_exit_paths_test.py",
+  "tools/build_recipes.py",
+  "tools/check_local_ranked_set.py",
+  "tools/model_check_game_load.py",
+  "tools/mods_menu_real_smoke.py",
+  "tools/replay_compare.py"
+]

@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Gate a requested number of Slippi recordings on Source or Static, hidden and muted.
+"""Gate Slippi recordings against the native client, hidden and muted.
 
-Default selection excludes added character ids. --include-mods opts into them;
-the caller supplies the matching disc, and --mod-base-iso supplies Static's vanilla
-base disc. --backend continues to select graphics. See docs/replay-validation.md.
+Default selection excludes added fighter IDs. --include-mods includes those recordings.
+See docs/replay-validation.md.
 """
 import argparse
 import hashlib
@@ -59,28 +58,24 @@ def run_identity(args):
     paths = {args.exe, args.iso, Path(__file__), ROOT / "tools/replay_compare.py",
              ROOT / "tools/melee_iso.py"}
     paths.update(args.exe.parent.glob("*.dll"))
-    # Native playback can use either the normal Sys directory or its playback
-    # fallback. Static explicitly uses the playback directory.
-    sys_dirs = ("slippi_sys", "slippi_sys_playback") if args.engine == "source" else ("slippi_sys_playback",)
-    for name in sys_dirs:
+    for name in ("slippi_sys", "slippi_sys_playback"):
         paths.update(p for p in (ROOT / "port" / name).rglob("*") if p.is_file())
-    if args.engine == "source":
-        dll = Path(os.environ.get("MELEE_GAME_DLL", str(args.exe.parent / "melee_game.dll")))
-        if not dll.is_absolute():
-            dll = ROOT / dll
-        paths.add(dll.resolve())
-        for suffix in (".dbg", ".snapexcl"):
-            sidecar = dll.with_suffix(suffix)
-            if sidecar.exists():
-                paths.add(sidecar.resolve())
-    if args.mod_base_iso:
-        paths.add(args.mod_base_iso)
+    # The three Slippi menu files are not in those folders: the game rebuilds them from the disc with these.
+    paths.update(p for p in (ROOT / "port" / "sys_deltas").glob("*") if p.is_file() and p.suffix in (".json", ".vcdiff"))
+    dll = Path(os.environ.get("MELEE_GAME_DLL", str(args.exe.parent / "melee_game.dll")))
+    if not dll.is_absolute():
+        dll = ROOT / dll
+    paths.add(dll.resolve())
+    for suffix in (".dbg", ".snapexcl"):
+        sidecar = dll.with_suffix(suffix)
+        if sidecar.exists():
+            paths.add(sidecar.resolve())
     env_options = {k: v for k, v in os.environ.items()
                    if k.startswith("MELEE_") or k in ("REPLAY_COMPARE_EXTRA",
                                                       "REPLAY_COMPARE_EXTRA_JSON")}
     return dict(cache_version=CACHE_VERSION,
                 files=[file_identity(p) for p in sorted(paths, key=str)],
-                options=dict(engine=args.engine, backend=args.backend, timeout=args.timeout,
+                options=dict(backend=args.backend, timeout=args.timeout,
                              allow_preframe_ulp=args.allow_preframe_ulp,
                              environment_sha256=hashlib.sha256(json.dumps(
                                  env_options, sort_keys=True).encode()).hexdigest()))
@@ -130,12 +125,10 @@ def run(slp, out, args, common_identity):
         run_dir = case_dir / f"attempt-{time.time_ns()}"
         run_dir.mkdir(parents=True)
         command = [sys.executable, str(ROOT / "tools/replay_compare.py"), str(slp.resolve()),
-                   "--engine", args.engine, "--iso", str(args.iso), "--exe", str(args.exe),
+                   "--iso", str(args.iso), "--exe", str(args.exe),
                    "--out", str(run_dir), "--timeout", str(args.timeout)]
         if args.backend:
             command += ["--backend", args.backend]
-        if args.mod_base_iso:
-            command += ["--mod-base-iso", str(args.mod_base_iso)]
         if args.allow_preframe_ulp:
             command.append("--allow-preframe-ulp")
         env = dict(os.environ, MELEE_NO_GC_ADAPTER="1")
@@ -178,10 +171,8 @@ def main(argv=None):
     ap.add_argument("--count", type=int, default=200, help="required replay count, not an upper bound")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--iso", type=Path)
-    ap.add_argument("--mod-base-iso", type=Path)
     ap.add_argument("--jobs", type=int, default=3)
     ap.add_argument("--exe", type=Path)
-    ap.add_argument("--engine", choices=("source", "static"), default="source")
     ap.add_argument("--include-mods", action="store_true", help="also select added-character replays")
     ap.add_argument("--backend", choices=("d3d11", "d3d12"), help="graphics backend")
     ap.add_argument("--timeout", type=float, default=1500)
@@ -217,11 +208,8 @@ def main(argv=None):
         print(message)
         return 1
     try:
-        args.iso = require_iso(args.iso).resolve()
-        if args.mod_base_iso:
-            args.mod_base_iso = require_iso(args.mod_base_iso).resolve()
-        args.exe = (args.exe or ROOT / ("build-sourceport/port/Release/melee_source.exe"
-                    if args.engine == "source" else "build-review/port/Release/melee_port_playback.exe")).resolve()
+        args.exe = (args.exe or ROOT / "build-sourceport/port/Release/melee_source.exe").resolve()
+        args.iso = require_iso(args.iso, install=args.exe.parent).resolve()
         identity = run_identity(args)
     except (OSError, ValueError) as exc:
         message = f"FAIL: {exc}"

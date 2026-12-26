@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "training_overlay.h"
+#include "../host/test_env.h"
 #include <imgui.h>
 #include <cstdio>
 #include <cstdlib>
@@ -74,7 +75,7 @@ float bits_to_float(uint32_t bits) {
 }
 
 bool any_mode() {
-  static const bool on = std::getenv("MELEE_LAB_ANY_MODE") != nullptr;
+  static const bool on = host::test_env::getenv("MELEE_LAB_ANY_MODE") != nullptr;
   return on;
 }
 
@@ -136,9 +137,6 @@ std::mutex g_adv_mutex;
 int g_adv_frames = 0, g_adv_kind = 0;
 }  // namespace
 
-std::atomic<bool> g_input_display{false};
-void set_input_display(bool on) { g_input_display.store(on); }
-bool input_display() { return g_input_display.load(); }
 
 void set_advantage(int frames, int kind) {
   std::lock_guard<std::mutex> lock(g_adv_mutex);
@@ -161,20 +159,6 @@ void draw(bool enabled, float width, float height) {
     now = g_latest;
   }
   if (!now.valid || now.state.match_frame == 0) return;
-  if (g_input_display.load() && now.state.scene_major != kTraining) {
-    // Inputs only, one compact controller per player along the bottom of the screen.
-    ImDrawList* dl = ImGui::GetForegroundDrawList();
-    int shown = 0;
-    for (int i = 0; i < 4; ++i) {
-      if (!now.state.player[i].present) continue;
-      const ImVec2 o(16.0f + shown * 176.0f, 16.0f);   // top row: the damage display is at the bottom
-      if (o.x + 164.0f > width) break;
-      ++shown;
-      dl->AddRectFilled(o, ImVec2(o.x + 164.0f, o.y + 88.0f), IM_COL32(10, 12, 18, 150), 6.0f);
-      draw_pad(dl, ImVec2(o.x + 4.0f, o.y + 4.0f), now.pads[i]);
-    }
-    return;
-  }
   if (now.state.scene_major != kTraining && !any_mode()) return;
   ImDrawList* dl = ImGui::GetForegroundDrawList();
   const float panel_w = 250.0f, panel_h = 132.0f;

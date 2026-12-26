@@ -14,13 +14,16 @@
 #include <stdint.h>
 #include "mu_native_pose.h"
 #include "mu_lcancel_view.h"
+#include "mu_commands.h"   /* every command id of slippi_command */
+#include "mu_snapshot_sidecar.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define MU_HOST_API_VERSION 33
-#define MU_GAME_API_VERSION 10
+/* Bumped at the fingerprint transition so older hosts also reject a mixed install. */
+#define MU_HOST_API_VERSION 44
+#define MU_GAME_API_VERSION 13
 #define MU_SLIPPI_RESPONSE_CAPACITY 4096u
 
 /* Values are raw IEEE-754 bits so the two builds can be compared exactly. */
@@ -56,6 +59,10 @@ typedef struct MuStatePod {
 
 /* Why the game stopped. */
 enum { MU_STOP_EXIT = 0, MU_STOP_RESET = 1, MU_STOP_PANIC = 2 };
+/* MU_STOP_EXIT's code when the game refused to start a replay's match (a fighter, stage or costume
+ * the replay names is not in this game; the log says which): the host ends with its own exit code. */
+#define MU_STOP_REPLAY_REFUSED 1
+#define MU_STOP_BOOT_MATCH_REFUSED 2
 
 /* One controller, laid out as the game's PADStatus is. */
 typedef struct MuPadStatus {
@@ -81,6 +88,7 @@ typedef struct MuMatchPlayer {
 typedef struct MuMatchOverride {
     int32_t stage;       /* the rules' stage kind */
     MuMatchPlayer players[6];
+    int32_t boot;        /* enter this offline VS match at startup */
 } MuMatchOverride;
 
 /* Version 9: Slippi replay playback (--replay). The host parses the .slp and answers what Slippi's
@@ -94,6 +102,11 @@ typedef struct MuReplayStart {
     uint8_t is_pal, preload_ps, frozen_ps, resync;
     uint8_t ps_frozen_toggle;   /* the data byte of the replay's IngameCheckIfFrozen code */
     uint8_t reserved[3];
+    /* Version 34: the fighter each port had on the replay's first frame, as recorded (the internal
+     * character id of its first post-frame event, the leader's), 0xFF when the replay has none. The
+     * game info block names characters by external id, and past Ganondorf those depend on the
+     * fighters the recording game had installed; this says which fighter the inputs were for. */
+    uint8_t first_kind[4];
 } MuReplayStart;
 
 /* One character's record in a fetched frame (Dolphin's prepareCharacterFrameData). */
@@ -325,9 +338,8 @@ typedef struct MuHostApi {
      * the joint it draws, so a draw keeps its identity when other draws come and go. */
     int32_t (*native_draw_identity)(void);
 
-    /* Version 11. Asset overlays can exceed retail's fixed audio and Stay-heap budgets.
-     * Only disc-file overlays set this bit; a GCI import alone does not alter asset sizing. */
-    uint32_t (*mod_flags)(void);
+    /* Reserved version 11 slot. */
+    uint32_t (*reserved_v11)(void);
 
     /* Version 12. The native game may use the existing Slippi matchmaking and pad transport.
      * Payloads are the same big-endian EXI command payloads used by regular Slippi clients.
@@ -346,12 +358,13 @@ typedef struct MuHostApi {
      * fills *out when one is pending, 0 otherwise. */
     int32_t (*online_test_match)(MuOnlineMatch* out);
 
-    /* Version 14. The second word of 20XX TE features (MU_GAME_OPTION2_TE_*); during replay
+    /* Version 14. The second offline option word (MU_GAME_OPTION2_*); during replay
      * playback, the word the replay was recorded with. */
     uint32_t (*game_options2)(void);
 
     /* Version 15. The HUD sizes from the settings panel, display only: stock icon percent in the
-     * low byte, damage number percent in the next (75..175; 100 is the game's own size). */
+     * low byte, damage number percent in the next (75..175; 100 is the game's own size).
+     * Bit 16 hides the damage numbers and emblems. */
     uint32_t (*hud_scales)(void);
     /* Version 15. Each drawn frame, per player slot 0..3: whether the slot is in the match, its
      * damage and stocks, and its player tag in the HUD's 640x480 space (the nickname anchor). */
@@ -381,10 +394,7 @@ typedef struct MuHostApi {
      * loops, a stage text box). MUTE_VOICES changes no timing and stays on everywhere. */
     uint32_t (*audio_options)(void);
 
-    /* Version 20. How much wider the presented picture is than the game's own camera sees: True
-     * widescreen widens in the renderer, so the game's cameras stay 73:60 (1 when it is off). A camera
-     * that renders into a texture the stage maps back onto the scene (Fountain of Dreams' reflection)
-     * widens by this so the image covers the widened water. Display only. */
+    /* Version 20. Legacy renderer widening callback. Reserved for ABI compatibility. */
     float (*picture_widen)(void);
 
     /* Version 21. The Arcade look's combo counter, each game frame per player: the player its combo
@@ -398,7 +408,7 @@ typedef struct MuHostApi {
 
     /* Version 21. The colour of the Arcade look's grid (MU_DISPLAY_OPTION_GRID), 0xRRGGBB. */
     uint32_t (*grid_color)(void);
-    /* Version 22. YouGame answers only the card scene's create/created prompts.
+    /* Version 22. Optional host answers to the card scene's create/created prompts.
      * The game still probes, creates and writes the save using its own disc assets. */
     int32_t (*card_boot_confirm)(uint32_t channel, uint32_t decision);
     /* Version 22. Session-gated diagnostic environment; NULL means unset. */
@@ -437,10 +447,23 @@ typedef struct MuHostApi {
      * its materials, textures, lights, cameras and particle passes. Display only; zero means not one
      * byte is written. */
     int32_t (*native_rtx_semantics)(void);
-    /* Version 33 (upstream's version 26). Each drawn frame, per player slot 0..3: a pro AI's tag carries a small robot after
-     * the name. `dx` is the robot's centre right of the tag's x and `width` the room the name left for
-     * it, both in 640x480 units; width 0 when this tag has none. Display only. */
+    /* Version 33 (upstream's version 26): was the named-player AI's tag robot, which is gone. The slot
+     * stays so the table keeps its layout and version; the host leaves it NULL and the game never
+     * calls it. */
     void (*hud_pro_tag)(int32_t slot, float dx, float width);
+    /* Version 36. Reads through DVDFileInfo carry the entry so that an old handle cannot read
+     * a different generation after the engine reuses a virtual archive offset. */
+    void (*disc_read_file)(int32_t entry, uint32_t offset, void* dst, uint32_t size, MuDiscDone done, void* user);
+    /* Version 40. Native display camera's target width/height, or zero for retail. */
+    float (*widescreen_aspect)(void);
+    /* Version 41. Local CSS preference: ports 0–3, online 4. UINT32_MAX reads; 0 sets
+     * the game's normal color, 0x1000000 | RGB sets a tint. Returns the effective tint. */
+    uint32_t (*css_shield_color)(int32_t profile, uint32_t color);
+    /* Version 42. Local render preferences, three bits per condition. */
+    uint64_t (*color_overlays)(void);
+    /* Version 44. Local menu only. Pointer in picture fractions, bits 0..9 digits,
+     * 10 backspace, 11 primary button. Pass null outputs when leaving. */
+    uint32_t (*menu_input)(float* x, float* y);
 } MuHostApi;
 
 /* Start each new sound in the sound frame being mixed now instead of the next one (5 ms sooner):
@@ -452,10 +475,8 @@ typedef struct MuHostApi {
  * its length, so nothing the game reads changes. */
 #define MU_AUDIO_OPTION_MUTE_VOICES 0x00000002u
 
-/* "Low poly fighters": the fighter draw shows the game's own far model (the one it draws in the
- * Fountain of Dreams reflection, the shadow pass and the magnifier bubble) in place of the full
- * one, for a fighter that has one. Only the DObj hidden flags change (ftdrawcommon.c). */
-#define MU_DISPLAY_OPTION_LOW_POLY 0x1u
+/* The published character select archive includes a custom background part. */
+#define MU_DISPLAY_OPTION_CUSTOM_CSS_BACKGROUND 0x1u
 #define MU_DISPLAY_OPTION_PLAYER_TAGS 0x2u   /* the P1 / P2 markers over the fighters stay up all match */
 /* "Fountain of Dreams reflections": offline, the native game leaves out Lagless FoD (the stage's
  * reflection, water animation and platform jets), read when the stage loads. Online keeps Lagless FoD,
@@ -466,7 +487,7 @@ typedef struct MuHostApi {
 /* "Freeze Final Destination": the background stays on its first form. */
 #define MU_DISPLAY_OPTION_FREEZE_FD 0x10u
 /* Arcade look: attack hitboxes on every fighter (no hurtboxes), item hitboxes, and the hitbox
- * capsules drawn behind the fighter. Only the draw tests widen; the game ignores them online. */
+ * capsules drawn behind the fighter. Only Codes can request attack capsules online, outside Ranked. */
 #define MU_DISPLAY_OPTION_HITBOXES 0x20u
 #define MU_DISPLAY_OPTION_PROJECTILE_HITBOXES 0x40u
 #define MU_DISPLAY_OPTION_HITBOXES_BEHIND 0x80u
@@ -497,96 +518,32 @@ typedef struct MuHostApi {
 #define MU_DISPLAY_OPTION_VCANCEL_SOUND      0x00200000u   /* the menu's confirm sound on a successful V-cancel */
 #define MU_DISPLAY_OPTION_NO_FIGHTER_SHADOWS 0x01000000u   /* No Character Shadows: fighters cast no shadow on the stage */
 #define MU_DISPLAY_OPTION_CENTER_2P_HUD      0x04000000u   /* Center Align 2P HUD: players 1 and 2 only, the HUD laid out for two */
+#define MU_DISPLAY_OPTION_NO_TRAINING_HUD    0x08000000u   /* Training's speed, enemy and damage panels are not drawn while its menu is closed */
+/* Online 1v1 port colours (bits 28-31: player 1's colour index, then player 2's; 0 for none): the tag and
+ * damage display of each player in that port colour (0 red, 1 blue, 2 yellow, 3 green). Display only. */
+#define MU_DISPLAY_OPTION_PORT_COLOURS       0xF0000000u
 #define MU_DISPLAY_OPTION_CODES_ALL 0x053FF000u
 /* Offline community codes: they change menu timing and the pause, so the host sends them only
- * outside network play (source_host.cpp h_display_options). Saved with the codes above. */
+ * outside network play (source_host_options.cpp h_display_options). Saved with the codes above. */
 #define MU_DISPLAY_OPTION_INSTANT_MELEE      0x00400000u   /* Instant Melee: faster stage, stage select and character select loads; pause during the countdown */
 #define MU_DISPLAY_OPTION_FREE_PAUSE_CAMERA  0x00800000u   /* Unrestricted pause camera */
 #define MU_DISPLAY_OPTION_BOOT_TO_CSS        0x02000000u   /* Boot to CSS: the game starts at the character select */
 #define MU_DISPLAY_OPTION_OFFLINE_CODES 0x02C00000u
+#define MU_DISPLAY_OPTION_CODES_OFFLINE_ONLY \
+    (MU_DISPLAY_OPTION_OFFLINE_CODES | MU_DISPLAY_OPTION_HQ_FOD_REFLECTIONS | MU_DISPLAY_OPTION_VCANCEL_SOUND)
+#define MU_DISPLAY_OPTION_HITBOX_CODES \
+    (MU_DISPLAY_OPTION_HITBOXES | MU_DISPLAY_OPTION_HITBOX_ID_COLORS | MU_DISPLAY_OPTION_HITBOX_ID_ORDER | \
+     MU_DISPLAY_OPTION_HITBOX_ANGLES)
+#define MU_DISPLAY_OPTION_BLOCKED_CODES(ranked) \
+    (MU_DISPLAY_OPTION_CODES_OFFLINE_ONLY | ((ranked) ? MU_DISPLAY_OPTION_HITBOX_CODES : 0u))
 
-#define MU_MOD_ASSETS_PRESENT 0x1u
-/* The 20XX Hack Pack's disc files are among the overlays (StageSwapTable.bin, numbered music,
- * stage variants). None of its code runs: the game's native rewrites of its features
- * (sourceport/game/shim/mu_hp.c) are offered only with this bit, offline. No host API version
- * change: an older host never sets the bit. */
-#define MU_MOD_HACKPACK 0x2u
-/* rogueMelee's disc (id GALERM) is the mod disc. Its code is native (sourceport/game/rogue): Rogue
- * Mode is offered only with this bit, offline. No host API version change, as above. */
-#define MU_MOD_ROGUE 0x4u
-/* Melee Maker's disc (its supported release, port/runtime/host/maker_source.h) is the mod disc. Its
- * code is native (sourceport/game/maker): builds are offered only with this bit. No host API version
- * change, as above. */
-#define MU_MOD_MAKER 0x8u
-/* Private command 0xEE on slippi_command, Melee Maker's data for the native game (host:
- * port/runtime/host/maker_source.h, game: sourceport/game/maker/mu_maker.c). The first byte picks:
- *   0x01 addr(4) len(2)   bytes of its disc's main.dol at a console address (the bone tables its
- *                         build generated from the player's game files). Data only, never run.
- *   0x02                  its build id ("1.3.8-1865b7"), which online play compares
- *   0x03                  addr(4) size(4): main memory for its loading cache (donor files and animations,
- *                         read only during a match), mapped by the host right after the game's 64 MB
- *                         at the first request; the console borrows Melee's preload caches instead
- * An empty reply means the disc is not loaded (or the request is out of range). */
-#define MU_MAKER_COMMAND         0xEEu
-#define MU_MAKER_OP_DOL_READ     0x01u
-#define MU_MAKER_OP_BUILD        0x02u
-#define MU_MAKER_OP_CACHE        0x03u
-
-/* Private command 0xFA on slippi_command, 20XX Hack Pack data and settings for the native game
- * (host: port/runtime/host/hackpack_source.h, game: shim/mu_hp.c). The first payload byte picks:
- *   0x01 addr(4) len(2)   bytes of the pack's main.dol at a console address (its data tables: music
- *                         names, playlists, default stage file names). Data only, never run.
- *   0x02                  the settings block (MU_HP_SETTINGS_SIZE bytes), kept in the settings file
- *   0x03 index value      set one settings byte; the reply is the block
- *   0x04 word(4)          the stage variant of the match about to start, as MU_GAME_OPTION3_HP_STAGE_*
- *                         bits; the host puts them in option word 3 so a replay records them
- *   0x05                  the pack's StageSwapTable.bin, whole
- *   0x06 [word(4)]        the CPU training options (MU_GAME_OPTION3_CPU_* bits), the Game tab's store:
- *                         with the word sets them (offline, not in playback), empty asks; the reply
- *                         is the word in effect. For the pack's debug menu (shim/mu_hp_menu.c).
- * An empty reply means the pack is not loaded (or the request is out of range). */
-#define MU_HP_COMMAND            0xFAu
-#define MU_HP_OP_DOL_READ        0x01u
-#define MU_HP_OP_GET_SETTINGS    0x02u
-#define MU_HP_OP_SET_SETTING     0x03u
-#define MU_HP_OP_STAGE_STATE     0x04u
-#define MU_HP_OP_STAGE_TABLE     0x05u
-#define MU_HP_OP_CPU_WORD        0x06u
-#define MU_HP_SETTINGS_SIZE      48u
-/* Settings block layout. Playlist types are the pack's: 0 the list's first track, 1 random from the
- * list, 2 random original track, 3 random custom track, 4 random of both. */
-#define MU_HP_SET_PLAYLIST_TYPE  0u    /* 11 bytes: menu, then the pack's nine stage lists, then global */
-#define MU_HP_SET_CUSTOM_SONGS   11u   /* how many custom tracks (0x31 and up) take part in types 3 and 4 */
-#define MU_HP_SET_GLOBAL_ON      12u   /* the global playlist replaces every stage song */
-#define MU_HP_SET_GLOBAL_MENUS   13u   /* and the menu songs */
-#define MU_HP_SET_LEGAL_VARIANT  14u   /* 6 bytes: Stadium, Dream Land, Fountain, Yoshi's Story, Final
-                                          Destination, Battlefield; 0..14 a variant, 15 and up random */
-#define MU_HP_SET_STAGE_PAGE     20u   /* stage select page, 0..3 */
-#define MU_HP_SET_TRAINING       21u   /* the pack's "SAVE STATES/REPLAYS" switches (shim/mu_lab.c): */
-#define MU_HP_TRAINING_ON        0x01u /*   savestates and recording on the D-pad in Training mode */
-#define MU_HP_TRAINING_LOOP      0x02u /*   a played back recording repeats until a D-pad press */
-
-#define MU_GAME_OPTION_NO_SCREEN_SHAKE 0x1u   /* camera quake offset zeroed before it is applied */
+#define MU_GAME_OPTION_NO_SCREEN_SHAKE 0x1u   /* camera quake removed from the drawn view */
 #define MU_GAME_OPTION_PAL_STOCK_ICONS 0x2u   /* stock row at PAL size and height; lost stocks hide */
 /* The retail game without Legacy's always-on code set (Slippi's "General Codes" and "Lagless FoD",
  * built into the native game): for parity runs against the code-free recompilation. Read once at
  * boot, as Legacy applies those codes once. */
 #define MU_GAME_OPTION_VANILLA 0x4u
 #define MU_GAME_OPT_SLIPPI_MENUS 0x8u
-/* 20XX Tournament Edition features, native (M2). Offline only: the game ignores every one of them in
- * an online match and in replay playback. TE is the master switch; TE_TOURNAMENT is 20XX TE's
- * Tournament Mode, which keeps only the features in MU_GAME_OPTION_TE_TOURNAMENT_SAFE. */
-#define MU_GAME_OPTION_TE                  0x00000010u
-#define MU_GAME_OPTION_TE_TOURNAMENT       0x00000020u
-#define MU_GAME_OPTION_TE_HOLD_START_PAUSE 0x00000040u   /* hold Start half a second to pause a VS match */
-#define MU_GAME_OPTION_TE_FROZEN_STAGES    0x00000080u   /* stage hazards off */
-#define MU_GAME_OPTION_TE_NO_STAR_KO       0x00000100u   /* top blast zone KOs never become Star or screen KOs */
-#define MU_GAME_OPTION_TE_INFINITE_SHIELDS 0x00000200u   /* shields never shrink; CPUs hold shield */
-#define MU_GAME_OPTION_TE_TAUNT_CANCEL     0x00000400u   /* dash into a taunt; taunt cancels on landing */
-#define MU_GAME_OPTION_TE_UNFREEZE_ENDGAME 0x00000800u   /* play on for a moment after GAME! */
-#define MU_GAME_OPTION_TE_FIXED_CAMERA     0x00001000u   /* the camera stays fixed on the whole stage */
-#define MU_GAME_OPTION_TE_CPU_ZELDA_SHEIK  0x00002000u   /* a CPU Zelda starts as Sheik and never transforms */
-#define MU_GAME_OPTION_TE_HANDICAP_STOCKS  0x00004000u   /* in stock matches, handicap sets each player's stocks */
 /* Training Lab (M3), Training mode only, offline only: savestates on D-pad Right / Left, and the
  * game's collision bubbles over the model or alone. */
 #define MU_GAME_OPTION_LAB                 0x00008000u
@@ -600,51 +557,18 @@ typedef struct MuHostApi {
 #define MU_GAME_OPTION_LAB_TECH_MASK       0x03800000u   /* tech: 0 own, 1 in place, 2 toward, 3 away, 4 random */
 #define MU_GAME_OPTION_LAB_TECH_SHIFT      23
 #define MU_GAME_OPTION_LAB_LOOP            0x04000000u   /* playback returns to the kept moment and repeats */
-/* Training Mode CE's disc files are in the mod profile, on the vanilla game (sourceport/game/tmce). */
+/* Training Mode CE's packaged assets are available. */
 #define MU_GAME_OPTION_TMCE                0x08000000u
-/* Slippi's "Widescreen 16:9" optional code, native (shim/mu_gecko.c). Only what is drawn changes,
- * so it follows each player's own setting online and in replays. */
-#define MU_GAME_OPTION_WIDESCREEN          0x10000000u
-/* True 16:9 is on (the renderer widens the picture; the game's cameras stay as they are). The game
- * only uses it to draw a fighter who is in the added sides, and puts the fighter's state back. */
+/* Reserved game option bit from the legacy renderer widening mode. */
 #define MU_GAME_OPTION_TRUE_WIDESCREEN     0x20000000u
 /* The language the player chose in the PC settings: 0 the game's own choice (its save), 1 Japanese,
  * 2 English. The game answers with it wherever it reads its saved language (lblanguage.c). */
 #define MU_GAME_OPTION_LANGUAGE_MASK       0xC0000000u
 #define MU_GAME_OPTION_LANGUAGE_SHIFT      30
-#define MU_GAME_OPTION_TE_TOURNAMENT_SAFE                                                         \
-    (MU_GAME_OPTION_TE_HOLD_START_PAUSE | MU_GAME_OPTION_TE_FROZEN_STAGES |                     \
-     MU_GAME_OPTION_TE_CPU_ZELDA_SHEIK | MU_GAME_OPTION_TE_HANDICAP_STOCKS)
 
-/* 20XX TE, second feature word (host API 14, game_options2). Offline only, with the TE save loaded
- * and "Use 20XX TE features" on. Tournament Mode keeps only MU_GAME_OPTION2_TE_TOURNAMENT_SAFE. */
-#define MU_GAME_OPTION2_TE_NEUTRAL_SPAWNS   0x00000001u   /* players always start on the neutral spawns */
-#define MU_GAME_OPTION2_TE_V100             0x00000002u   /* v1.00 game rules (hitlag, flame/boomerang cancel, PK Thunder) */
-#define MU_GAME_OPTION2_TE_DL64_QUIET       0x00000004u   /* Dream Land 64 music slightly quieter */
-#define MU_GAME_OPTION2_TE_RESET_TOURNAMENT 0x00000008u   /* Tournament Mode: rules and stages reset between games */
-#define MU_GAME_OPTION2_TE_FROZEN_TOGGLE    0x00000010u   /* Y on stage select toggles frozen stages */
-#define MU_GAME_OPTION2_TE_SKIP_RESULTS     0x00000020u
-#define MU_GAME_OPTION2_TE_RANDOM_MUSIC     0x00000040u
-#define MU_GAME_OPTION2_TE_SHIELD_COLORS    0x00000080u   /* L/R on character select cycle shield colors */
-#define MU_GAME_OPTION2_TE_NO_SCREEN_RUMBLE 0x00000100u
-#define MU_GAME_OPTION2_TE_LCANCEL_FLASH    0x00000200u
-#define MU_GAME_OPTION2_TE_SPOOF_PLUGINS    0x00000400u   /* character select treats every port as plugged in */
-#define MU_GAME_OPTION2_TE_LCANCEL_WHEELS   0x00000800u   /* automatic L-cancel, flash on a real one */
-#define MU_GAME_OPTION2_TE_BUBBLES          0x00001000u   /* collision bubbles in matches */
-#define MU_GAME_OPTION2_TE_INPUT_DISPLAY    0x00002000u   /* host only: input display in matches and replays */
-#define MU_GAME_OPTION2_TE_CPU_SMART_DI     0x00004000u   /* CPUs DI and tech at random, survival DI on strong hits */
-#define MU_GAME_OPTION2_TE_COLOR_OVERLAYS   0x00008000u   /* fighters turn green when they can act */
-#define MU_GAME_OPTION2_TE_HANDWARMERS      0x00010000u   /* 1-minute time matches: fighters pass through each other */
-#define MU_GAME_OPTION2_TE_STAGE_STRIKE     0x00020000u   /* X on stage select strikes a stage */
-#define MU_GAME_OPTION2_TE_LOCK_SETTINGS    0x00040000u   /* host only: the TE settings cannot be changed */
 /* 0x00080000 to 0x00400000: the L-cancel flash choices (mu_lcancel_flash.h). */
-#define MU_GAME_OPTION2_TE_20XX_CPUS        0x00800000u   /* CPUs play with the 20XX Hack Pack's AI */
+#define MU_GAME_OPTION2_20XX_CPUS        0x00800000u   /* CPUs play with the 20XX Hack Pack's AI */
 #define MU_GAME_OPTION2_STADIUM_FROZEN      0x01000000u   /* Pokemon Stadium never transforms (offline, a plain option) */
-#define MU_GAME_OPTION2_ARCADE_PACK         0x02000000u   /* the recognised 2D-style mod build is the profile: its codes run natively (offline) */
-#define MU_GAME_OPTION2_TE_TOURNAMENT_SAFE                                                        \
-    (MU_GAME_OPTION2_TE_NEUTRAL_SPAWNS | MU_GAME_OPTION2_TE_V100 | MU_GAME_OPTION2_TE_DL64_QUIET |  \
-     MU_GAME_OPTION2_TE_RESET_TOURNAMENT | MU_GAME_OPTION2_TE_FROZEN_TOGGLE |                     \
-     MU_GAME_OPTION2_TE_HANDWARMERS | MU_GAME_OPTION2_TE_STAGE_STRIKE | MU_GAME_OPTION2_TE_LOCK_SETTINGS)
 
 /* Third option word (host API 17, game_options3): 20XX Hack Pack training options for CPUs, native
  * (sourceport/game/shim/mu_20xx_cpu.c). Plain options from the Game tab: no pack or save needed,
@@ -662,18 +586,6 @@ typedef struct MuHostApi {
 #define MU_GAME_OPTION3_CPU_NO_RAPID_JAB 0x00002000u   /* CPU Captain Falcon never starts his rapid jab */
 #define MU_GAME_OPTION3_CPU_NO_TRANSFORM 0x00004000u   /* CPU Zelda and Sheik never use their down special */
 #define MU_GAME_OPTION3_CPU_ALL          0x00007FFFu
-/* The same word, upper bits: the 20XX Hack Pack stage of the match (shim/mu_hp.c), so a replay
- * loads the stage file the match was played on. Not a setting: the game reports them when a match
- * is picked (MU_HP_OP_STAGE_STATE) and the host only carries them, offline, with the pack loaded.
- * ON: the pack's stage file names were in use. CHAR: the variant letter of the picked stage's file
- * (0 the pack's default name, 1..10 '0'..'9', 11..36 'a'..'z'). FLAGS: the stage swap table's
- * custom flag byte for the pick. */
-#define MU_GAME_OPTION3_HP_STAGE_ON          0x00008000u
-#define MU_GAME_OPTION3_HP_STAGE_CHAR_MASK   0x003F0000u
-#define MU_GAME_OPTION3_HP_STAGE_CHAR_SHIFT  16
-#define MU_GAME_OPTION3_HP_STAGE_FLAGS_MASK  0x3FC00000u
-#define MU_GAME_OPTION3_HP_STAGE_FLAGS_SHIFT 22
-#define MU_GAME_OPTION3_HP_STAGE_ALL         0x3FFF8000u
 /* "Unlock everything" switched off (Game tab): the save file decides what is unlocked. A plain
  * option; the game ignores it in a network session (shim/mu_gecko.c mu_unlock_all). */
 #define MU_GAME_OPTION3_LOCKED_CONTENT       0x80000000u
@@ -712,37 +624,32 @@ typedef struct MuGameApi {
      * restore: audio driver state, host-coupled shim state and the online bookkeeping itself.
      * Same calling convention as state_regions. */
     uint32_t (*state_exclusions)(MuStateRegion* out, uint32_t capacity);
-    /* Version 5. The ranges a rollback snapshot covers right now: the scene's main heap, that
-     * heap's descriptor, and the image's writable sections. Call it inside a match (the main heap
-     * is re-created at every scene change). Same calling convention as state_regions. */
-    uint32_t (*snapshot_ranges)(MuStateRegion* out, uint32_t capacity);
-    /* Version 6. Practice matchmaking (Tab during an offline match): the host's coordinator reads
-     * and changes the few pieces of scene state it needs through these operations (MU_PRACTICE_*).
+    /* Version 13. Snapshot ranges, plus the draw-only sidecar if requested. The range count
+     * covers gameplay only and follows the same calling convention as state_regions. */
+    uint32_t (*snapshot_ranges)(MuStateRegion* out, uint32_t capacity, MuSnapshotSidecar* sidecar);
+    /* Version 6. The practice bridge: the host's Training tools (native_practice.cpp) read and
+     * change the few pieces of scene state they need through these operations (MU_PRACTICE_*).
      * `args` carries inputs and receives outputs; returns 0 on success, -1 for an unknown op. */
     int32_t (*practice)(int32_t op, int32_t* args, int32_t count);
     /* Version 10: exact MU_CSS_SIZE bytes; returns zero on success, before any body input. */
     int32_t (*css_state)(int32_t operation, void* bytes, uint32_t size);
+    /* Version 12: the active scene's draw aspect, or zero for its authored camera. */
+    float (*draw_aspect)(void);
 } MuGameApi;
 
+/* Ops marked retired served the practice search (removed): the game no longer answers them (-1).
+ * Their numbers stay taken; never renumber an op. */
 enum {
     MU_PRACTICE_SCENE = 0,          /* out: [0] major, [1] minor state id */
-    MU_PRACTICE_GET_PLAYER = 1,     /* in [0] slot; out [1..8] state, character, kind, costume,
-                                       pad port, cpu level, damage, start damage */
-    MU_PRACTICE_SET_PLAYER = 2,     /* in [0] slot, [1..8] as above (state ignored) */
-    MU_PRACTICE_GET_STAGE = 3,      /* out [0] stage kind of the current match */
-    MU_PRACTICE_SET_STAGE = 4,      /* in [0] */
-    MU_PRACTICE_SET_EVENT_BACKUP = 5,   /* in [0] character, [1] costume, [2] pad port */
     MU_PRACTICE_REQUEST_MAJOR = 6,  /* in [0] major: leave the current scene for it */
-    MU_PRACTICE_SET_ONLINE_MODE = 7,    /* in [0] Slippi mode id */
     MU_PRACTICE_GET_ONLINE_MODE = 8,    /* out [0] */
-    MU_PRACTICE_DIRECT_FIRST_MATCH = 9, /* reset Direct's winner and chose-stage state */
     MU_PRACTICE_CPU_MOVE = 11,          /* a[0], a[1]: move the CPU by x, y hundredths of a unit */
-    MU_PRACTICE_TRAINING_STAGE = 13,    /* a[0] stage kind: Training's stage select picks it at once */
-    MU_PRACTICE_TRAINING_PICK = 12,     /* a[0] slot (0 player, 1 CPU), a[1] character, a[2] costume: Training's select starts there */
+    MU_PRACTICE_TRAINING_STAGE = 13,    /* retired */
+    MU_PRACTICE_TRAINING_PICK = 12,     /* retired */
     MU_PRACTICE_FRAME_PAUSE = 10,       /* a[0] pause (1), run (0) or ask (-1); a[1] step one frame; a[0] out: paused */
     MU_PRACTICE_UNLOCKED = 14,          /* out a[0]: bit per character kind the memory card has unlocked */
-    MU_PRACTICE_CSS_PICK = 16,     /* out [0] live CSS fighter, [1] costume, [2] physical pad */
-    MU_PRACTICE_FRIENDS_RETURN = 17, /* leave to Online, Friends row highlighted */
+    MU_PRACTICE_CSS_PICK = 16,          /* retired (YouGame) */
+    MU_PRACTICE_FRIENDS_RETURN = 17,    /* retired (YouGame) */
     MU_PRACTICE_PAGE_PAUSE = 15,    /* in [0] -1 query, 0 resume, 1 pause; out [0] flag,
                                       [1] live match, [2] scene frame counter; with n >= 5 also
                                       [3] Start's pause, [4] a match scene (game state) */

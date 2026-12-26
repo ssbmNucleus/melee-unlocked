@@ -55,6 +55,11 @@ class DiscImageReader {
     return false;
   }
 
+  bool read_file(const std::string& name, std::vector<uint8_t>& out) {
+    uint32_t offset = 0, size = 0;
+    return find_file(name, &offset, &size) && read_bytes(offset, size, out);
+  }
+
   bool read_file(const std::string& name, size_t expected, std::vector<uint8_t>& out) {
     uint32_t offset = 0, size = 0;
     if (!find_file(name, &offset, &size) || size != expected) return false;

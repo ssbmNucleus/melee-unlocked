@@ -20,7 +20,7 @@
 #include <string>
 #include <thread>
 #include <vector>
-#include "host.h"
+#include "host_timing.h"
 #include "vblank_model.h"
 
 namespace gx {

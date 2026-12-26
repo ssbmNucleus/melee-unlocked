@@ -72,4 +72,10 @@ class Detector {
 // so the display never waits on a sync and a frame never lands mid-refresh.
 inline double under_refresh(double hz) { return hz * (1.0 - hz / 3600.0); }
 
+// A fixed or unlimited player choice survives detection. Only Monitor tracks VRR.
+inline double presentation_cap(double choice, double hz, int verdict) {
+  if (choice >= 0) return choice;
+  return verdict == 1 ? under_refresh(hz) : hz;
+}
+
 }  // namespace gx::vrr

@@ -8,7 +8,9 @@
 #endif
 #include "rollback_session.h"
 #include "session_security.h"
+#include "../hle/slippi_time_sync.h"   // the rules both hosts follow
 #include "monocypher.h"
+#include "../abi/mu_wire.gen.h"   // the channel's layouts, generated from mu_wire.toml
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -25,24 +27,18 @@ namespace {
 constexpr int kSyncInterval = 30;          // frames between time-sync decisions (one full offset ring)
 constexpr int kTranscriptMarks = 64;       // recent frames whose running digest is kept for comparison
 constexpr size_t kMaxChecksums = 600;      // ten seconds of our own finalized-frame checksums
-constexpr int32_t kSyncSlack = 10000;      // microseconds of offset the time sync leaves alone
 constexpr uint64_t kPingEveryUs = 250000;  // before the match, when no COMMIT measures the round trip
 const char kTranscriptDomain[] = "MeleeUnlockedNet1 inputs";
 constexpr uint8_t kByeLeft = 0, kByeMismatch = 1;
 constexpr uint8_t kEndQuit = 7;            // the game's end method for a quit from the pause screen
 
-// The game's match state reply: byte offsets (its own contract).
-enum {
-  kMsState = 0, kMsLocalReady = 1, kMsRemoteReady = 2, kMsLocalIndex = 3, kMsRemoteIndex = 4, kMsRng = 5, kMsDelay = 9,
-  kMsLocalName = 15, kMsNameSize = 31, kMsPlayerNames = 46, kMsOpponentName = 170, kMsError = 357, kMsErrorSize = 241,
-  kMsGameInfo = 598, kGameInfoSize = 0x138, kMsMatchId = 910, kMsMatchIdSize = 51, kMsAltStage = 961,
-  kMsStateIdle = 0, kMsStateConnecting = 3, kMsStateConnected = 4, kMsStateError = 5,
-};
-// The inputs reply: byte offsets.
-enum { kRxResult = 0, kRxRemoteCount = 1, kRxChecksums = 2, kRxLatest = 26, kRxSmallestLatest = 38, kRxInputs = 42, kRxInputFrames = 7,
-       // After three players' pads (3 x 7 x 12): the frame each remote fighter despawns on (none here),
-       // the pads to predict each remote's next seven frames with, one byte of RNG bits for the next pad.
-       kRxDespawnFrames = 294, kRxPredictedInputs = 306, kRxNextPadRngBits = 558 };
+enum { kMsStateIdle = 0, kMsStateConnecting = 3, kMsStateConnected = 4, kMsStateError = 5 };
+static_assert(kInputsPayloadSize == MUW_ONLINE_INPUTS_TX_SIZE);
+static_assert(kInputsReplySize == MUW_ONLINE_INPUTS_RX_SIZE);
+static_assert(kMatchStateReplySize == MUW_MATCH_STATE_RX_MIN_SIZE);
+static_assert(kPadGameSize == MUW_ONLINE_INPUTS_RX_PADS_BYTES &&
+              kPadGameSize == MUW_ONLINE_INPUTS_RX_PREDICTED_PADS_BYTES &&
+              MUW_ONLINE_INPUTS_RX_PADS_COUNT2 == MUW_ONLINE_INPUTS_RX_PREDICTED_PADS_COUNT2);
 
 void put32(uint8_t* p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
 
@@ -81,7 +77,7 @@ void game_text(const std::string& utf8, int max_chars, uint8_t* out, size_t out_
 // layout is the game's own start-of-match structure: a 0x60-byte header and six 0x24-byte player
 // entries. Everything a descriptor does not decide is the fixed singles setup (no items, no teams).
 void build_game_info(const SessionDescriptor& d, uint8_t* b) {
-  std::memset(b, 0, kGameInfoSize);
+  std::memset(b, 0, MUW_MATCH_STATE_RX_GAME_INFO_BYTES);
   static const uint8_t one[4] = {0x3F, 0x80, 0x00, 0x00};   // 1.0f
   b[0x00] = 0x32; b[0x01] = 0x01;
   b[0x02] = (d.features & kFeaturePauseAllowed) ? 0x86 : 0x8E;   // bit 3 set = pause off
@@ -381,7 +377,7 @@ struct RollbackSession::Impl {
     run.deadline_us = now() + opt.connect_limit_us;
     log("session starts: %s, slot %d, protocol %u, delay %u, build %s%s",
         desc.route == Route::P2PUnranked ? "P2P Unranked" : "P2P Direct", local_slot, (unsigned)kProtocolVersion,
-        (unsigned)desc.input_delay, desc.build_id.c_str(), has_expected ? ", peer identity required" : "");
+        (unsigned)local_input_delay(), desc.build_id.c_str(), has_expected ? ", peer identity required" : "");
     return true;
   }
 
@@ -594,12 +590,16 @@ struct RollbackSession::Impl {
   }
 
   // ------------------------------------------------------------ match
+  uint8_t local_input_delay() const {
+    return opt.local_input_delay ? std::min<uint8_t>(opt.local_input_delay, kMaxInputDelay) : desc.input_delay;
+  }
+
   void begin_match(uint8_t delay, uint64_t now_us) {
     (void)now_us;
     state = SessionState::Playing;
     run.match_begun = true;
     run.delay = delay;
-    if (delay != desc.input_delay) log("the game runs input delay %u, the match setup says %u", (unsigned)delay, (unsigned)desc.input_delay);
+    if (delay != local_input_delay()) log("the game runs input delay %u, the host requested %u", (unsigned)delay, (unsigned)local_input_delay());
     crypto_blake2b_init(&transcript, 32);
     crypto_blake2b_update(&transcript, reinterpret_cast<const uint8_t*>(kTranscriptDomain), sizeof kTranscriptDomain - 1);
     crypto_blake2b_update(&transcript, digest.data(), digest.size());
@@ -621,8 +621,8 @@ struct RollbackSession::Impl {
     transport.commit(target, pad);   // refused when already committed: the first commit stands
   }
 
-  // The window of the peer's pads the game is shown: the seven oldest frames held from its
-  // finalized frame on. The game reads a pad as (latest - frame) into seven entries, and the
+  // The window of the peer's pads the game is shown: the seven oldest frames held after its
+  // finalized frame (the Slippi layer shows the same frames). The game reads a pad as (latest - frame) into seven entries, and the
   // frames it still has to confirm start right after its finalized frame, so the window is
   // anchored there and NOT at the newest frame received. Anchored at the newest, a burst of eight
   // or more frames arriving at once (the peer catching up after a hitch) pushes the oldest
@@ -631,7 +631,7 @@ struct RollbackSession::Impl {
   int32_t window_base() const {
     const int32_t held = transport.remote_latest();
     if (held < 1) return 0;
-    return std::min(std::max(run.floor, 1), held);   // frames before the finalized one are gone; the newest always stays
+    return std::min(run.floor + 1, held);   // the first frame not yet final; the newest always stays
   }
   int32_t window_latest() const {
     const int32_t held = transport.remote_latest();
@@ -642,8 +642,8 @@ struct RollbackSession::Impl {
   bool should_skip(int32_t frame, uint64_t now_us) {
     const int32_t latest = window_latest();
     // The stall rule: the game can roll back kRollbackHorizon frames, so it may not run a frame
-    // more than that past the newest frame of the window.
-    if (latest < frame - kRollbackHorizon) {
+    // more than that past the newest frame of the window. And frame 2 waits for the peer's first frame.
+    if (latest < frame - kRollbackHorizon || slippi::time_sync::HoldsForFirstFrame(frame, latest)) {
       if (run.wait_frames++ == 0) {
         ++counters.waits;
         run.wait_started_us = now_us;
@@ -651,10 +651,10 @@ struct RollbackSession::Impl {
         log("waiting for the other player's inputs on frame %d (their latest frame %d, ping %u ms)", frame, latest, transport.ping_us() / 1000);
       }
       ++counters.stalls;
-      if (now_us - run.wait_started_us > opt.input_limit_us && !run.peer_gone) {
+      const int limit_s = slippi::time_sync::InputWaitSeconds(latest);
+      if (now_us - run.wait_started_us > limit_s * 1000000ull && !run.peer_gone) {
         run.peer_gone = true;
-        log("no inputs from the other player for %.1f s (frame %d, their latest %d): the match ends as disconnected",
-            (double)opt.input_limit_us / 1e6, frame, latest);
+        log("no inputs from the other player for %d s (frame %d, their latest %d): the match ends as disconnected", limit_s, frame, latest);
       }
       return true;
     }
@@ -671,12 +671,9 @@ struct RollbackSession::Impl {
     if (frame % kSyncInterval == 0 && !run.shedding) {
       const int32_t offset = transport.time_offset_us();
       counters.time_offset_us = offset;
-      // Strict while the match starts (both games should begin in step), then only when this side
-      // is more than two frames ahead: shedding a frame is visible, running slower is not.
-      const bool opening = frame <= 120;
-      if (offset > (opening ? kSyncSlack : kSyncSlack + 2 * opt.game_frame_us)) {
+      // Strict while the match starts, then only for a gap the peer's own catch-up cannot cover.
+      if ((run.frames_to_shed = slippi::time_sync::HaltFrames(offset, frame)) > 0) {
         run.shedding = true;
-        run.frames_to_shed = std::min((offset - kSyncSlack) / opt.game_frame_us + 1, opening ? 5 : 1);
         log("holding %d frames on frame %d for time sync (this side is %d us ahead)", run.frames_to_shed, frame, offset);
       }
     }
@@ -697,9 +694,9 @@ struct RollbackSession::Impl {
       if (offset <= -250) deviation = std::min(-offset / span, 1.0) * 0.01;
       else if (offset >= 8000) deviation = std::min(offset / span, 1.0) * -0.005;
       set_speed((double)opt.host_frame_us / (double)opt.game_frame_us * (1.0 + deviation));
-      if (offset < -(kSyncSlack + opt.game_frame_us) && !run.advancing) {
+      if (!run.advancing && offset < -(slippi::time_sync::kSlackUs + slippi::time_sync::kFrameUs)) {
         run.advancing = true;
-        run.frames_to_advance = std::min((-offset - kSyncSlack) / opt.game_frame_us + 1, frame > 120 ? 3 : 0);
+        run.frames_to_advance = slippi::time_sync::AdvanceFrames(offset, frame);
         if (run.frames_to_advance > 0) log("running %d extra frames from frame %d for time sync (this side is %d us behind)", run.frames_to_advance, frame, -offset);
       }
     }
@@ -790,35 +787,35 @@ struct RollbackSession::Impl {
     if (!run.have_peer_result || !transcript_at(run.peer_result_frames, ours)) return;
     run.agreement = crypto_verify32(ours.data(), run.peer_result_digest.data()) == 0 ? 1 : 0;
     if (run.agreement == 0) log("the two games disagree on the inputs through frame %d", run.peer_result_frames);
+    else log("the two games agree on the inputs through frame %d", run.peer_result_frames);
   }
 
   void build_reply(int32_t frame, uint8_t result, std::vector<uint8_t>& reply) {
+    // "Disconnected" is the one byte the Slippi layer answers: the game keeps the pads it has.
+    if (result == kInputsDisconnected) { reply.assign(1, result); return; }
     reply.assign(kInputsReplySize, 0);
     uint8_t* b = reply.data();
-    b[kRxResult] = result;
-    b[kRxRemoteCount] = 1;
-    put32(b + kRxChecksums, (uint32_t)transport.remote_checksum_frame());
-    put32(b + kRxChecksums + 4, transport.remote_checksum());
+    muw_online_inputs_rx_set_result(b, result);
+    muw_online_inputs_rx_set_remote_count(b, 1);
+    muw_online_inputs_rx_set_checksums_frame(b, 0, transport.remote_checksum_frame());
+    muw_online_inputs_rx_set_checksums_value(b, 0, transport.remote_checksum());
     // Never ahead of the frame asked for: the game indexes the pads below by (latest - frame).
-    const int32_t base = window_base();
     const int32_t latest = std::min(window_latest(), frame);
-    put32(b + kRxLatest, (uint32_t)latest);
-    put32(b + kRxLatest + 4, (uint32_t)frame);   // the two unused remotes never hold the game back
-    put32(b + kRxLatest + 8, (uint32_t)frame);
-    put32(b + kRxSmallestLatest, (uint32_t)std::min(latest, frame));
-    // Entry k is the pad of frame (latest - k). Frames outside the window are zero.
-    for (int k = 0; k < kRxInputFrames; ++k) {
-      const int32_t f = latest - k;
-      if (base < 1 || f < base) break;
+    muw_online_inputs_rx_set_latest_frame(b, 0, latest);
+    muw_online_inputs_rx_set_latest_frame(b, 1, frame);   // the two unused remotes never hold the game back
+    muw_online_inputs_rx_set_latest_frame(b, 2, frame);
+    muw_online_inputs_rx_set_smallest_latest(b, std::min(latest, frame));
+    // Entry k is the pad of frame (latest - k). Frames no longer held are zero.
+    for (int k = 0; k < MUW_ONLINE_INPUTS_RX_PADS_COUNT2; ++k) {
       uint8_t pad[kPadWireSize];
-      transport.remote_pad(f, pad);
-      std::memcpy(b + kRxInputs + k * kPadGameSize, pad, kPadWireSize);
+      if (!transport.remote_pad(latest - k, pad)) break;
+      std::memcpy(muw_online_inputs_rx_pads_mut(b, 0, k), pad, kPadWireSize);
     }
     // Predictions repeat the latest pad (the game puts an early input over them when it has one). No
     // fighter despawns in a two-player session, and no RNG bits travel with these pads: zero on both
     // sides, so both games mix the same seed.
-    for (int k = 0; k < kRxInputFrames; ++k)
-      std::memcpy(b + kRxPredictedInputs + k * kPadGameSize, b + kRxInputs, kPadGameSize);
+    for (int k = 0; k < MUW_ONLINE_INPUTS_RX_PADS_COUNT2; ++k)
+      std::memcpy(muw_online_inputs_rx_predicted_pads_mut(b, 0, k), muw_online_inputs_rx_pads(b, 0, 0), kPadGameSize);
     counters.local_frame = transport.local_latest();
     counters.remote_frame = transport.remote_latest();
   }
@@ -887,9 +884,9 @@ struct RollbackSession::Impl {
     advance_transcript();
     compare_checksums();
 
+    // A wait that just ran out still answers "skip": the game is told on its next call, as the Slippi layer does.
     uint8_t result = kInputsNormal;
-    if (run.peer_gone) result = kInputsDisconnected;
-    else if (skip) result = kInputsSkip;
+    if (skip) result = kInputsSkip;
     else if (should_advance(frame)) result = kInputsAdvance;
     build_reply(frame, result, reply);
     counters.ping_us = transport.ping_us();
@@ -928,12 +925,6 @@ void RollbackSession::configure(const SessionCallbacks& callbacks, const Session
 void RollbackSession::set_identity(const PeerIdentity& identity) {
   std::lock_guard<std::mutex> lock(impl_->mu);
   impl_->identity = identity;
-}
-
-void RollbackSession::set_session_secret(const Bytes32& x25519_secret) {
-  std::lock_guard<std::mutex> lock(impl_->mu);
-  impl_->has_secret = true;
-  impl_->session_secret = x25519_secret;
 }
 
 bool RollbackSession::start(const SessionDescriptor& descriptor, int local_slot, const EndpointInfo& endpoint) {
@@ -998,8 +989,8 @@ void RollbackSession::on_inputs(int32_t frame, int32_t finalized, uint32_t final
   try {
     impl_->inputs(frame, finalized, finalized_checksum, delay, pad, reply);
   } catch (...) {
-    // Whatever went wrong, the game gets a well-formed answer that ends the match cleanly.
-    try { reply.assign(kInputsReplySize, 0); reply[0] = kInputsDisconnected; reply[1] = 1; } catch (...) {}
+    // Whatever went wrong, the game gets the answer that ends the match cleanly.
+    try { reply.assign(1, kInputsDisconnected); } catch (...) {}
   }
 }
 
@@ -1008,7 +999,7 @@ void RollbackSession::on_inputs(const uint8_t* payload, size_t size, std::vector
     on_inputs(0, 0, 0, 0, nullptr, reply);
     return;
   }
-  on_inputs((int32_t)get_be32(payload), (int32_t)get_be32(payload + 4), get_be32(payload + 8), payload[12], payload + 13, reply);
+  on_inputs(muw_online_inputs_tx_frame(payload), muw_online_inputs_tx_finalized_frame(payload), muw_online_inputs_tx_finalized_checksum(payload), (uint8_t)muw_online_inputs_tx_delay(payload), muw_online_inputs_tx_pad(payload), reply);
 }
 
 void RollbackSession::match_state_reply(std::vector<uint8_t>& reply) {
@@ -1019,29 +1010,29 @@ void RollbackSession::match_state_reply(std::vector<uint8_t>& reply) {
     reply.assign(kMatchStateReplySize, 0);
     uint8_t* b = reply.data();
     const bool up = s.playable();
-    b[kMsState] = (uint8_t)(s.state == SessionState::Failed ? kMsStateError : up ? kMsStateConnected
+    muw_match_state_rx_set_connection_state(b, s.state == SessionState::Failed ? kMsStateError : up ? kMsStateConnected
                             : s.state == SessionState::Idle ? kMsStateIdle : kMsStateConnecting);
     // Ready is said for exactly as long as a match may start: not after a game's end, and again
     // only once the next game was agreed and begun (begin_next_game).
     const bool ready = s.state == SessionState::Ready || s.state == SessionState::Playing;
-    b[kMsLocalReady] = ready;
-    b[kMsRemoteReady] = ready;
-    b[kMsLocalIndex] = (uint8_t)s.local_slot;
-    b[kMsRemoteIndex] = (uint8_t)s.remote_slot;
-    put32(b + kMsRng, s.desc.rng_seed);
-    b[kMsDelay] = s.desc.input_delay;
-    game_text(s.desc.players[s.local_slot].name, 15, b + kMsLocalName, kMsNameSize);
-    for (int i = 0; i < kMaxSlots; ++i) game_text(s.desc.players[i].name, 15, b + kMsPlayerNames + i * kMsNameSize, kMsNameSize);
-    game_text(s.desc.players[s.remote_slot].name, 15, b + kMsOpponentName, kMsNameSize);
-    if (s.state == SessionState::Failed) game_text(s.failure, 120, b + kMsError, kMsErrorSize);
-    build_game_info(s.desc, b + kMsGameInfo);
+    muw_match_state_rx_set_local_ready(b, ready);
+    muw_match_state_rx_set_remote_ready(b, ready);
+    muw_match_state_rx_set_local_player_index(b, s.local_slot);
+    muw_match_state_rx_set_remote_player_index(b, s.remote_slot);
+    muw_match_state_rx_set_rng_offset(b, s.desc.rng_seed);
+    muw_match_state_rx_set_delay_frames(b, s.local_input_delay());
+    game_text(s.desc.players[s.local_slot].name, 15, muw_match_state_rx_local_name_mut(b), MUW_MATCH_STATE_RX_LOCAL_NAME_BYTES);
+    for (int i = 0; i < kMaxSlots; ++i) game_text(s.desc.players[i].name, 15, muw_match_state_rx_player_name_mut(b, i), MUW_MATCH_STATE_RX_PLAYER_NAME_BYTES);
+    game_text(s.desc.players[s.remote_slot].name, 15, muw_match_state_rx_opponent_name_mut(b), MUW_MATCH_STATE_RX_OPPONENT_NAME_BYTES);
+    if (s.state == SessionState::Failed) game_text(s.failure, 120, muw_match_state_rx_error_text_mut(b), MUW_MATCH_STATE_RX_ERROR_TEXT_BYTES);
+    build_game_info(s.desc, muw_match_state_rx_game_info_mut(b));
     const std::string id = "mu.p2p-" + to_hex(s.desc.match_id.data(), s.desc.match_id.size());
-    std::memcpy(b + kMsMatchId, id.data(), std::min<size_t>(id.size(), kMsMatchIdSize - 1));
-    b[kMsAltStage] = s.desc.alt_stage;
+    std::memcpy(muw_match_state_rx_match_id_mut(b), id.data(), std::min<size_t>(id.size(), MUW_MATCH_STATE_RX_MATCH_ID_BYTES - 1));
+    muw_match_state_rx_set_alt_stage_mode(b, s.desc.alt_stage);
     // The game asks for this in the menus, never during a match: full speed there.
     if (s.state != SessionState::Playing) s.set_speed(1.0);
   } catch (...) {
-    try { reply.assign(kMatchStateReplySize, 0); reply[kMsState] = kMsStateError; } catch (...) {}
+    try { reply.assign(kMatchStateReplySize, 0); muw_match_state_rx_set_connection_state(reply.data(), kMsStateError); } catch (...) {}
   }
 }
 
@@ -1080,7 +1071,7 @@ void RollbackSession::append_early_pads(std::vector<uint8_t>& reply) {
   std::lock_guard<std::mutex> lock(impl_->mu);
   if (reply.size() != kInputsReplySize) return;
   const uint8_t* b = reply.data();
-  const int32_t latest = (int32_t)(((uint32_t)b[kRxLatest] << 24) | ((uint32_t)b[kRxLatest + 1] << 16) | ((uint32_t)b[kRxLatest + 2] << 8) | b[kRxLatest + 3]);
+  const int32_t latest = muw_online_inputs_rx_latest_frame(b, 0);
   try { impl_->early_block(latest, reply); } catch (...) {}
 }
 

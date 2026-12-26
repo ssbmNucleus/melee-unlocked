@@ -15,20 +15,20 @@ void stop();                                            // CMD_STOP_MUSIC
 // mod overlay, so a replaced song plays through the jukebox as it does in the game.
 using DiscReader = bool (*)(uint32_t offset, void* dst, uint32_t size);
 void set_disc_reader(DiscReader reader);
-// Optional user audio replacement, chosen by the original disc offset. Return false for vanilla.
-using MusicPackReader = bool (*)(uint32_t offset, std::filesystem::path* file);
-void set_music_pack_reader(MusicPackReader reader);
-bool resolve_music_pack_path(const std::string& disc_path, std::filesystem::path* file);
-// The stage's main and alternate songs (the game's song ids), as it picks its music: an alternate
-// song with no music pack of its own then plays from the main song's.
+// Optional track source. The resolver runs on a decoder worker. The table must outlive playback.
+struct TrackOverrides {
+  bool (*resolve)(uint32_t offset, std::filesystem::path* file);
+  void (*note_stage_songs)(int main_song, int alternate_song);
+  void (*open_folder)();
+};
+void set_track_overrides(const TrackOverrides* overrides);
 void note_stage_songs(int main_song, int alternate_song);
-void open_music_packs_folder();
-void set_music_packs_enabled(bool enabled);
-bool music_packs_enabled();
+void open_track_overrides();
+void set_track_overrides_enabled(bool enabled);
+bool track_overrides_enabled();
 void set_melee_volume(uint8_t volume);                  // CMD_CHANGE_MUSIC_VOLUME (0..254)
 void set_user_volume(int percent);                      // PC settings "Music" (0..100)
 // A gain for the song about to start (1 = unchanged); start_song() takes it for that song only.
-void set_next_song_gain(float gain);
 int user_volume();
 // A replay viewer that is paused or seeking: the music stops where it is and goes on from there.
 void set_paused(bool paused);

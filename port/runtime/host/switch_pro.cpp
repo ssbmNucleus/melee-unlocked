@@ -13,7 +13,10 @@
 // Over Bluetooth the controller streams coarse 0x3F reports with no handshake at all, so those are
 // decoded too, and the same 0x03 0x30 subcommand moves it to full reports there as well.
 // SPDX-License-Identifier: GPL-2.0-or-later
-#include "host.h"
+#include "host_events.h"
+#include "host_input.h"
+#include "host_log.h"
+#include "host_options.h"
 #define NOMINMAX
 #include <windows.h>
 #include <hidsdi.h>
@@ -684,13 +687,6 @@ uint32_t switchpro_poll(PadState out[4], uint16_t buttons[4]) {
     mask |= 1u << s;
   }
   return mask;
-}
-
-// PADRecalibrate: forget the stored neutral so the next report establishes it again.
-void switchpro_recalibrate(int slot) {
-  std::lock_guard<std::mutex> lock(g_mutex);
-  if (slot < 0 || slot > 3) { for (auto& d : g_dev) d.origin = false; return; }
-  g_dev[slot].origin = false;
 }
 
 void switchpro_shutdown() {

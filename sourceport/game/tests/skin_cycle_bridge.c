@@ -1,14 +1,15 @@
 #include <assert.h>
 #include <stdarg.h>
 #include <string.h>
-#define CMD_SKIN_CYCLE 0xF9
+#include "../../../port/runtime/abi/mu_commands.h"
+#include "../../../port/runtime/abi/mu_wire.gen.h"
 static unsigned char answer[128], request[8];
 static unsigned answer_size, request_size;
 static int transport_error;
 static int mu_online_abi_command(unsigned command, const unsigned char* payload, unsigned size,
     unsigned char* response, unsigned capacity, unsigned* got)
 {
-    assert(command == CMD_SKIN_CYCLE && size <= sizeof request && answer_size <= capacity);
+    assert(command == MU_CMD_SKIN_CYCLE && size <= sizeof request && answer_size <= capacity);
     memcpy(request, payload, size); request_size = size;
     memcpy(response, answer, answer_size); *got = answer_size;
     return transport_error;

@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include "ax_ucode.h"
+#include "../host/test_env.h"
 #ifdef __APPLE__
 #include "../../mac/platform_paths.h"
 #endif
@@ -103,8 +104,7 @@ AXPB* acc_pb;
 // last 1 ms block is silence (Dolphin's DSPAccelerator does the same). Melee points every one-shot's
 // loop address at its own sample start, so without this each ending sound finished its block with
 // the opening of the same sound and then snapped to silence: a click on the 1 ms edge (09-29).
-// MELEE_AUDIO_OLD_ACC=1 keeps decoding past the end, as before, for comparison.
-const bool acc_stop_at_end = [] { const char* v = std::getenv("MELEE_AUDIO_OLD_ACC"); return !(v && *v == '1'); }();
+constexpr bool acc_stop_at_end = true;
 bool acc_reads_stopped = false;
 VoiceTraceFn g_voice_trace = nullptr;
 
@@ -342,9 +342,7 @@ const int16_t* polyphase_coefs() {
 #else
   paths[2] = "Sys\\GC\\dsp_coef.bin";
 #endif
-#ifndef MELEE_NO_SLIPPI
-  // The build without the Slippi layer reads nothing from another program's folders: it stops at
-  // the game folder's own table.
+#ifdef _WIN32
   if (const char* a = std::getenv("APPDATA")) {
     const std::string base = std::string(a) + "\\Slippi Launcher\\";
     paths[3] = base + "netplay\\Sys\\GC\\dsp_coef.bin";
@@ -386,7 +384,7 @@ const int16_t* polyphase_coefs() {
     host::log("audio: DSP coefficient table %s Adler-32 %08x (%s)", path.c_str(), adler, dsp_coef_name(adler));
     return table.data();
   }
-#ifdef MELEE_NO_SLIPPI
+#ifndef _WIN32
   host::log("audio: no DSP coefficient table (MELEE_DSP_COEF, User\\GC, Sys\\GC): voices use linear interpolation");
 #else
   host::log("audio: no DSP coefficient table (MELEE_DSP_COEF, User\\GC, Sys\\GC, Slippi Launcher folders): "
@@ -448,7 +446,22 @@ uint32_t resample_audio(int16_t* output, uint32_t count, int16_t* last_samples, 
 void get_input_samples(AXPB& pb, int16_t* samples, uint16_t count) {
   uint32_t cur_addr = hilo(pb.audio_addr.cur_addr_hi, pb.audio_addr.cur_addr_lo);
   accelerator_setup(&pb, &cur_addr);
-  uint32_t curr_pos = resample_audio(samples, count, pb.src.last_samples, pb.src.cur_addr_frac, hilo(pb.src.ratio_hi, pb.src.ratio_lo), pb.src_type,
+  // The ratio is how many input samples one output sample takes (16.16). Past 16 a voice would read
+  // up to 65535 samples for each one it plays; the game's sounds and music (at most 48 kHz, and
+  // 128 kHz for local music, at the pitches the game asks for) stay well below, so a larger one is
+  // held at 16.
+  constexpr uint32_t kMaxRatio = 16u << 16;
+  uint32_t ratio = hilo(pb.src.ratio_hi, pb.src.ratio_lo);
+  if (ratio > kMaxRatio) {
+    static bool reported = false;
+    if (!reported) {
+      reported = true;
+      host::log("audio: a voice asks to play %u.%02u times its rate; held at 16", ratio >> 16,
+                (unsigned)(((ratio & 0xFFFF) * 100u) >> 16));
+    }
+    ratio = kMaxRatio;
+  }
+  uint32_t curr_pos = resample_audio(samples, count, pb.src.last_samples, pb.src.cur_addr_frac, ratio, pb.src_type,
                                     pb.coef_select);
   pb.src.cur_addr_frac = (uint16_t)(curr_pos & 0xFFFF);
   pb.audio_addr.cur_addr_hi = (uint16_t)(cur_addr >> 16);
@@ -609,7 +622,7 @@ void mix_aux_samples(int aux_id, uint32_t write_addr, uint32_t read_addr) {
   }
   uint32_t ptr = read_addr;
   // Diagnostic, off unless MELEE_TRACE_AX_AUX=1: energy sent to and returned from each aux bus.
-  static const bool trace = [] { const char* v = std::getenv("MELEE_TRACE_AX_AUX"); return v && v[0] == '1'; }();
+  static const bool trace = [] { const char* v = host::test_env::getenv("MELEE_TRACE_AX_AUX"); return v && v[0] == '1'; }();
   static double sent[2], back[2], dry; static uint32_t frames;
   if (trace) {
     for (int* buffer : buffers) for (uint32_t j = 0; j < 160; ++j) sent[aux_id] += (double)buffer[j] * buffer[j];

@@ -6,13 +6,15 @@ The MexTK headers carry the console offset of most fields in comments; check() c
 """
 import os
 import re
+import shutil
 import subprocess
 from dataclasses import dataclass, field
 
 from pycparser import c_ast, c_generator, c_parser
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-GCC = 'C:/Users/user/toolchains/winlibs-gcc-15.3/mingw64/bin/gcc.exe'
+# Only its preprocessor runs (-nostdinc), so any GCC does: TMCE_GCC, else the one on PATH.
+GCC = os.environ.get('TMCE_GCC') or shutil.which('gcc') or 'gcc'
 PRIMS = {
     'char': (1, 1), 'signed char': (1, 1), 'unsigned char': (1, 1),
     'short': (2, 2), 'short int': (2, 2), 'unsigned short': (2, 2), 'unsigned short int': (2, 2),

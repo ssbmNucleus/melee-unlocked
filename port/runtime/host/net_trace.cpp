@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "net_trace.h"
 #include "net_trace_file.h"
-#include "host.h"
+#include "host_log.h"
 #include <atomic>
 #include <mutex>
 
@@ -13,6 +13,7 @@ Ring g_ring;
 std::atomic<uint32_t> g_presents{0};
 std::atomic<bool> g_file_open{false};   // a match's trace file is taking rows
 std::atomic<bool> g_file_used{false};   // the writer exists (it starts with the first online match)
+FileId g_next_id = 0, g_recording_id = 0, g_open_id = 0;   // simulation thread
 
 Writer& writer() {
   static Writer w([](const char* line) { host::log("%s", line); });
@@ -42,23 +43,30 @@ size_t snapshot(Record* out, size_t max) {
 void note_present() { g_presents.fetch_add(1, std::memory_order_relaxed); }
 uint32_t take_presents() { return g_presents.exchange(0, std::memory_order_relaxed); }
 
+FileId recording_started() { return g_recording_id = ++g_next_id; }
+
 void file_begin(const char* replay_dir, const char* slp_path) {
+  file_end();
+  g_open_id = slp_path ? ++g_next_id : g_recording_id;
+  g_recording_id = 0;
+  if (!g_open_id) return;
   g_file_used.store(true);
-  writer().begin(replay_dir ? replay_dir : "", slp_path ? slp_path : "");
+  writer().begin(g_open_id, replay_dir ? replay_dir : "", slp_path ? slp_path : "");
   g_file_open.store(true);
 }
 
 void file_end() {
-  if (g_file_open.exchange(false)) writer().end();
+  if (g_file_open.exchange(false)) writer().end(g_open_id);
 }
 
-void replay_saved(const char* slp_path) {
-  if (!slp_path || !g_file_used.load()) return;
-  writer().replay_saved(slp_path);
-  // The replay is written when its match is over, or when the game closes in the middle of one.
-  // The trace is finished here and now, so a closing game does not leave a ".part" file behind.
-  if (g_file_open.exchange(false)) writer().end();
-  writer().wait_idle();
+void replay_finished(FileId id, const char* slp_path, bool close) {
+  if (!id || !g_file_used.load()) return;
+  writer().replay_saved(id, slp_path ? slp_path : "");
+  if (close) writer().end(id);
+}
+
+void flush_file_work(FileId id) {
+  if (id && g_file_used.load()) writer().wait_idle();
 }
 
 }  // namespace net_trace

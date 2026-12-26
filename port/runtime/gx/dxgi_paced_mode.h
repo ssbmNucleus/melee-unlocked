@@ -7,7 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <vector>
-#include "host.h"
+#include "host_log.h"
 
 namespace gx {
 

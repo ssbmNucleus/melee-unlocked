@@ -8,17 +8,18 @@
 #include <dolphin/dvd.h>
 
 #include "mu_shim.h"
+#include "mu_test_env.h"
+#include "mu_wire_calls.h"
+#include <mu_commands.h>
 
 unsigned int mu_game_options(void);
-int32_t mu_slippi_command(uint8_t command, const uint8_t* payload, uint32_t payload_size,
-                          uint8_t* response, uint32_t response_capacity, uint32_t* response_size);
 
 void* mu_native_alloc(u32 size) { return mu_host->native_alloc(size); }
 
 /* Audio options (MU_AUDIO_OPTION_*): 0 online and in replays (the host decides). */
 unsigned int mu_audio_options(void)
 {
-    return mu_host && mu_host->version >= 19 && mu_host->audio_options ? mu_host->audio_options() : 0;
+    return mu_host && mu_host->audio_options ? mu_host->audio_options() : 0;
 }
 void mu_native_free(void* ptr) { mu_host->native_free(ptr); }
 
@@ -107,6 +108,11 @@ u32 ARFree(u32* length)
     return mu_ar_top;
 }
 
+void mu_voice_store_samples(u32 addr, const void* data, u32 size)
+{
+    memcpy((u8*)mu_host->aram_base() + addr, data, size);
+}
+
 u32 ARGetSize(void) { return mu_host->aram_size(); }
 
 /* ---- ARQ ----
@@ -141,31 +147,21 @@ void ARQPostRequest(struct ARQRequest* request, uintptr_t owner, u32 type, u32 p
 }
 
 /* ---- Music through the host jukebox ----
- * The static recomp plays Melee's music the way Slippi does: its codes start every song silent
- * (MuteMusic), keep the silent stream from reading further (PreventMusicAlarm), and hand the song's
- * disc location, the stops and the music group volume to the host jukebox (StartSong, Stop,
- * VolumeChange: EXI commands D6, D7, D8), which mixes the decoded song at the output device. The
- * native game does the same at the same sites, so its music is the same samples at the same level,
- * and neither a simulation hitch nor the output's clock tracking reaches it. --vanilla-game keeps
- * the console's own stream (the parity runs against the vanilla recomp need it). */
-enum { MU_JUKEBOX_PLAY = 0xD6, MU_JUKEBOX_STOP = 0xD7, MU_JUKEBOX_VOLUME = 0xD8 };
+ * The native game starts the disc stream silent and prevents further reads at the same sites
+ * as Slippi's MuteMusic and PreventMusicAlarm. The host jukebox takes song locations, stops
+ * and music volume and mixes the decoded audio at the output device. --vanilla-game keeps
+ * the console's own stream. */
 static u8 mu_jukebox_reply[MU_SLIPPI_RESPONSE_CAPACITY];
 static int mu_jukebox_last_volume = -1;
 
-char* getenv(const char* name);
-
 /* MELEE_NO_JUKEBOX (comparison runs): the console's own music stream through AX, with every other
- * code kept, so a dump holds music and sound effects as Dolphin's DSP dump of a replay does. */
+ * code kept, so a dump holds music and sound effects as Dolphin's DSP dump of a replay does. A test
+ * switch (mu_test_getenv): a public build always uses the jukebox where it would anyway. */
 int mu_jukebox_music(void)
 {
-    int mu_console_active(void);
-#ifdef MU_NO_SLIPPI
-    return 0;   /* no host music player in this build: the game's own stream through AX, always */
-#endif
     static int no_jukebox = -1;
-    if (mu_console_active()) return 1; // canonical music path; ignore local comparison flags
     if (no_jukebox < 0) {
-        no_jukebox = getenv("MELEE_NO_JUKEBOX") != 0;
+        no_jukebox = mu_test_getenv("MELEE_NO_JUKEBOX") != 0;
     }
     return !no_jukebox && (mu_game_options() & MU_GAME_OPTION_VANILLA) == 0;
 }
@@ -173,7 +169,7 @@ int mu_jukebox_music(void)
 static void mu_jukebox_send(u8 command, const u8* payload, u32 size)
 {
     uint32_t reply_size = 0;
-    mu_slippi_command(command, payload, size, mu_jukebox_reply, sizeof mu_jukebox_reply, &reply_size);
+    mu_online_abi_command(command, payload, size, mu_jukebox_reply, sizeof mu_jukebox_reply, &reply_size);
 }
 
 void mu_jukebox_play(int entrynum)
@@ -186,14 +182,14 @@ void mu_jukebox_play(int entrynum)
     payload[2] = (u8) (file.startAddr >> 8);  payload[3] = (u8) file.startAddr;
     payload[4] = (u8) (file.length >> 24);    payload[5] = (u8) (file.length >> 16);
     payload[6] = (u8) (file.length >> 8);     payload[7] = (u8) file.length;
-    mu_jukebox_send(MU_JUKEBOX_PLAY, payload, sizeof payload);
+    mu_jukebox_send(MU_CMD_MUSIC_PLAY, payload, sizeof payload);
     DVDClose(&file);
 }
 
 void mu_jukebox_stop(void)
 {
     if (mu_jukebox_music())
-        mu_jukebox_send(MU_JUKEBOX_STOP, NULL, 0);
+        mu_jukebox_send(MU_CMD_MUSIC_STOP, NULL, 0);
 }
 
 /* The music group volume as the game stores it (0-254, without the settings Music level, which the
@@ -203,7 +199,7 @@ void mu_jukebox_volume(unsigned char volume)
     if (!mu_jukebox_music() || volume == mu_jukebox_last_volume)
         return;
     mu_jukebox_last_volume = volume;
-    mu_jukebox_send(MU_JUKEBOX_VOLUME, &volume, 1);
+    mu_jukebox_send(MU_CMD_MUSIC_VOLUME, &volume, 1);
 }
 
 #ifdef MU_NATIVE

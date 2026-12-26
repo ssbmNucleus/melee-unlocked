@@ -26,7 +26,7 @@ static float Player_800360D8(int slot)
     assert(active == &fighter && fighter.user_data != NULL);
     return 12.5f;
 }
-static void lbVector_WorldToScreen(void* cobj, Vec3* in, Vec3* out, int unused)
+static void mu_lbVector_WorldToScreenAsDrawn(void* cobj, Vec3* in, Vec3* out, int unused)
 { (void)cobj; (void)unused; ++projections; *out = *in; out->x *= 2; out->y *= 2; }
 
 #include "fighter_screen_position_body.h"

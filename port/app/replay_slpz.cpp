@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "replay_slpz.h"
 
+#include "file_writers.h"
+
 #include <array>
 #include <cstring>
 #include <filesystem>
@@ -18,6 +20,10 @@ namespace {
 constexpr uint8_t kEventPayloads = 0x35, kGameStart = 0x36;
 constexpr uint8_t kRawHeader[11] = {0x7B, 0x55, 0x03, 0x72, 0x61, 0x77, 0x5B, 0x24, 0x55, 0x23, 0x6C};
 constexpr uint32_t kVersion = 0;
+// The largest event stream a .slpz may unpack to. A four-player match records about 90 KB a second,
+// so this is hours of play; the header's own size word goes up to 4 GB, all of it allocated before
+// a byte is unpacked. compress_file keeps the .slp of a longer replay (its read-back check fails).
+constexpr size_t kMaxColumns = size_t(1) << 30;
 
 uint32_t be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 void put_be32(uint8_t* p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
@@ -153,7 +159,7 @@ bool decompress(const std::vector<uint8_t>& slpz, std::vector<uint8_t>& out) {
   if (!is_slpz(slpz.data(), slpz.size())) return false;
   const size_t sizes_at = be32(slpz.data() + 4), start_at = be32(slpz.data() + 8), meta_at = be32(slpz.data() + 12);
   const size_t events_at = be32(slpz.data() + 16), columns_size = be32(slpz.data() + 20);
-  if (events_at > slpz.size() || slpz[sizes_at] != kEventPayloads) return false;
+  if (events_at > slpz.size() || slpz[sizes_at] != kEventPayloads || columns_size > kMaxColumns) return false;
   std::array<uint16_t, 256> sizes;
   size_t types = 0;
   if (!event_sizes(slpz.data() + sizes_at, start_at - sizes_at, sizes, types)) return false;
@@ -182,8 +188,11 @@ bool read_replay(const std::string& utf8_path, std::vector<uint8_t>& slp) {
 
 std::string compress_file(const std::string& utf8_slp_path, int level) {
   namespace fs = std::filesystem;
+  // Held from the read to the removal, so nothing starts writing it in between, and never taken
+  // while another program can still write it (a recording, perhaps paused): that one stays .slp.
+  file_writers::Hold held(fs::u8path(utf8_slp_path), 60.0);
   std::vector<uint8_t> slp, slpz, check;
-  if (!read_file(utf8_slp_path, slp) || !compress(slp, slpz, level) || !decompress(slpz, check) || check != slp) return {};
+  if (!held.ok() || !held.read(slp) || !compress(slp, slpz, level) || !decompress(slpz, check) || check != slp) return {};
   fs::path out = fs::u8path(utf8_slp_path);
   out.replace_extension(".slpz");
   const fs::path part = fs::path(out).concat(".part");
@@ -198,7 +207,9 @@ std::string compress_file(const std::string& utf8_slp_path, int level) {
   // Only once the .slpz is in place and reads back as the same replay.
   std::vector<uint8_t> back;
   if (!read_replay(out.u8string(), back) || back != slp) { fs::remove(out, ec); return {}; }
-  fs::remove(fs::u8path(utf8_slp_path), ec);
+  // The .slp goes only if it is still the file that was read, the same size and write time, and
+  // nothing writes it. Otherwise it stays and the .slpz goes, so the replay is not listed twice.
+  if (!held.remove()) { fs::remove(out, ec); return {}; }
   return out.u8string();
 }
 

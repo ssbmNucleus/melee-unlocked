@@ -8,6 +8,8 @@
 #include <Runtime/platform.h>
 #include <sysdolphin/baselib/forward.h>
 
+#define TMCE_ANALOG_TRIGGER_THRESHOLD 43 /* Globals.s AnalogTriggerThreshold */
+
 struct MnEventData;
 
 /* mn/mnevent.c */

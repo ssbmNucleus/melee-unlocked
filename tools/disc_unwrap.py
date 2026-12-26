@@ -11,7 +11,7 @@ import re
 import sys
 from collections import defaultdict
 
-ROOT = "C:/Users/user/NEW project/melee-sourceport/sourceport/extern/melee/"
+ROOT = "sourceport/extern/melee/"
 BAD = re.compile(r"mu_disc\.h:\d+:\d+: error: (.* is a pointer; did you mean|.*has no member named '(raw|type_)'|request for member '(raw|type_)')")
 NOTE = re.compile(r"^(?P<f>[A-Za-z]:[^:]+|[^:]+):(?P<l>\d+):(?P<c>\d+): note: in expansion of macro 'DP'")
 

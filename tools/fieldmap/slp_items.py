@@ -37,7 +37,8 @@ def item_events(path):
             frame, kind, state, facing, vx, vy, x, y, damage, timer, spawn = struct.unpack_from(
                 ">iHBfffffHfI", data, pos + 1)
             events.append(dict(frame=frame, kind=kind, state=state, facing=facing, vx=vx, vy=vy,
-                               x=x, y=y, damage=damage, timer=timer, spawn=spawn))
+                               x=x, y=y, damage=damage, timer=timer, spawn=spawn,
+                               owner=data[pos + 0x2A] if size >= 0x2A else None))
         pos += 1 + size
     return events, ITEM_UPDATE in sizes
 

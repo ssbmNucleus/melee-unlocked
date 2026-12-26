@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "replay_coach.h"
+#include "../abi/mu_wire.gen.h"
 
 #include <algorithm>
 #include <chrono>
@@ -34,24 +35,28 @@ std::string signed_value(int v) {
 }  // namespace
 
 bool parse(const uint8_t* p, uint32_t n, Event& out) {
-  if (n != 22 || p[4] < 1 || p[4] > 5) return false;
+  if (n != MUW_FRAME_EVENT_TX_SIZE) return false;
+  const auto kind = muw_frame_event_tx_kind(p);
+  if (kind < MUW_FRAME_EVENT_OP_HIT || kind > MUW_FRAME_EVENT_OP_GRAB) return false;
+  const auto optional = [](unsigned value) { return value == 0xFF ? -1 : static_cast<int>(value); };
   out = Event{};
-  out.frame = (int32_t)((uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]);
-  out.kind = (Kind)p[4];
-  out.actor = p[5] & 3;
-  out.target = p[6] == 0xFF ? -1 : p[6] & 3;
-  out.advantage = (int8_t)p[7];
-  out.move = p[8] << 8 | p[9];
-  out.lcancel = p[10];
-  out.to_land = p[11] == 0xFF ? -1 : p[11];
-  out.tilt = (int8_t)p[12];
-  out.hitlag = p[13];
-  out.actor_percent = p[14] << 8 | p[15];
-  out.target_percent = p[16] << 8 | p[17];
-  out.actor_character = p[18] == 0xFF ? -1 : p[18];
-  out.target_character = p[19] == 0xFF ? -1 : p[19];
-  out.late = p[20] == 0xFF ? -1 : p[20];
-  out.free_at = p[21] == 0xFF ? -1 : p[21];
+  out.frame = muw_frame_event_tx_frame(p);
+  out.kind = static_cast<Kind>(kind);
+  out.actor = muw_frame_event_tx_actor(p) & 3;
+  const auto target = muw_frame_event_tx_target(p);
+  out.target = target == 0xFF ? -1 : static_cast<int>(target & 3);
+  out.advantage = muw_frame_event_tx_advantage(p);
+  out.move = muw_frame_event_tx_move(p);
+  out.lcancel = muw_frame_event_tx_lcancel(p);
+  out.to_land = optional(muw_frame_event_tx_to_land(p));
+  out.tilt = muw_frame_event_tx_tilt(p);
+  out.hitlag = muw_frame_event_tx_hitlag(p);
+  out.actor_percent = muw_frame_event_tx_actor_percent(p);
+  out.target_percent = muw_frame_event_tx_target_percent(p);
+  out.actor_character = optional(muw_frame_event_tx_actor_character(p));
+  out.target_character = optional(muw_frame_event_tx_target_character(p));
+  out.late = optional(muw_frame_event_tx_late(p));
+  out.free_at = optional(muw_frame_event_tx_free_at(p));
   return true;
 }
 

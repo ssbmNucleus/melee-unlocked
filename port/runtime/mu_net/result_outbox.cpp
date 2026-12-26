@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "result_outbox.h"
 #include "monocypher.h"
+#include "../abi/mu_wire.gen.h"   // the channel's layouts, generated from mu_wire.toml
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -16,12 +17,7 @@ const char kBodyKey[] = "{\"body\":";
 const char kIdentityKey[] = ",\"identity\":\"";
 const char kSignatureKey[] = "\",\"signature\":\"";
 
-// Game end payload offsets (the game writes them big-endian).
-enum {
-  kEndMode = 0, kEndFrameLength = 1, kEndGameIndex = 5, kEndTiebreak = 9, kEndWinner = 13, kEndMethod = 14,
-  kEndLras = 15, kEndSyncedTimer = 16, kEndPlayers = 20, kEndPlayerSize = 9, kEndGameInfo = kEndPlayers + 4 * kEndPlayerSize,
-  kEndGameInfoSize = 0x138,
-};
+static_assert(kGameEndPayloadSize == MUW_REPORT_GAME_TX_SIZE);
 
 void append_escaped(std::string& out, const std::string& text) {
   out += '"';
@@ -49,27 +45,26 @@ void sign_message(const std::string& body, std::vector<uint8_t>& message) {
 bool parse_game_end(const uint8_t* p, size_t size, GameResult& result) {
   if (!p || size < kGameEndPayloadSize) return false;
   result.has_outcome = true;
-  result.mode = p[kEndMode];
-  result.frame_length = get_be32(p + kEndFrameLength);
-  result.game_index = get_be32(p + kEndGameIndex);
-  result.tiebreak_index = get_be32(p + kEndTiebreak);
-  result.winner = (int8_t)p[kEndWinner];
-  result.end_method = p[kEndMethod];
-  result.lras_initiator = (int8_t)p[kEndLras];
-  result.synced_timer = get_be32(p + kEndSyncedTimer);
+  result.mode = muw_report_game_tx_online_mode(p);
+  result.frame_length = muw_report_game_tx_frame_length(p);
+  result.game_index = muw_report_game_tx_game_index(p);
+  result.tiebreak_index = muw_report_game_tx_tiebreak_index(p);
+  result.winner = muw_report_game_tx_winner(p);
+  result.end_method = muw_report_game_tx_end_method(p);
+  result.lras_initiator = muw_report_game_tx_lras_initiator(p);
+  result.synced_timer = muw_report_game_tx_synced_timer(p);
   for (int i = 0; i < 4; ++i) {
-    const uint8_t* q = p + kEndPlayers + i * kEndPlayerSize;
     auto& player = result.players[i];
-    player.slot_type = q[0];
-    player.stocks = q[1];
-    const uint32_t bits = get_be32(q + 2);
+    player.slot_type = muw_report_game_tx_players_slot_type(p, i);
+    player.stocks = muw_report_game_tx_players_stocks(p, i);
+    const uint32_t bits = muw_report_game_tx_players_damage_done(p, i);
     float damage;
     std::memcpy(&damage, &bits, sizeof damage);
     player.damage_done = std::isfinite(damage) ? damage : 0.0f;   // a NaN would not be valid JSON
-    player.synced_stocks = q[6];
-    player.synced_damage = (uint16_t)((q[7] << 8) | q[8]);
+    player.synced_stocks = muw_report_game_tx_players_synced_stocks(p, i);
+    player.synced_damage = muw_report_game_tx_players_synced_percent(p, i);
   }
-  crypto_blake2b(result.game_info_hash.data(), result.game_info_hash.size(), p + kEndGameInfo, kEndGameInfoSize);
+  crypto_blake2b(result.game_info_hash.data(), result.game_info_hash.size(), muw_report_game_tx_game_info(p), MUW_REPORT_GAME_TX_GAME_INFO_BYTES);
   return true;
 }
 

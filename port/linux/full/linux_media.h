@@ -1,5 +1,5 @@
 // Linux: the media decoding Windows does with Media Foundation and WIC, through FFmpeg. Used by the
-// music packs (jukebox.cpp) and the menu video backgrounds and border art (video_background.cpp).
+// music packs (jukebox.cpp) and border art (border_art.cpp).
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include <cstddef>

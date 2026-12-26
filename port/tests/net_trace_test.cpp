@@ -135,6 +135,14 @@ int main() {
   expect(net_trace::trace_path("a.b\\Game_1.SLP") == "a.b\\Game_1.trace");
   expect(net_trace::trace_path("Game_2") == "Game_2.trace");
 
+  const std::string pending_name = "Game_unsaved_" + std::to_string(_getpid()) + "_1.trace.part";
+#ifdef _WIN32
+  expect(net_trace::pending_trace_path("C:", 1) == "C:\\" + pending_name);
+  expect(net_trace::pending_trace_path("replays", 1) == "replays\\" + pending_name);
+#else
+  expect(net_trace::pending_trace_path("replays", 1) == "replays/" + pending_name);
+#endif
+
   // Reading a trace back: the rows the writer makes, then a row cut off by a closing game.
   {
     std::string text = net_trace::csv_header();
@@ -218,12 +226,12 @@ int main() {
     m.flags |= net_trace::kMarkVisual;
 
     // Replay named at the match's start: rows land under the final name, header first.
-    writer.begin(d, d + "\\Game_A.slp");
+    writer.begin(1, d, (dir / "Game_A.slp").string());
     for (int i = 0; i < 3; ++i) { Record row = i == 2 ? m : r; row.frame = 10 + i; writer.add(row); }
     writer.wait_idle();
     expect(lines(dir / "Game_A.trace").size() == 4);   // on disk before the match ends
     expect(g_log.empty());
-    writer.end();
+    writer.end(1);
     writer.wait_idle();
     const std::vector<std::string> a = lines(dir / "Game_A.trace");
     expect(a.size() == 4);
@@ -236,62 +244,63 @@ int main() {
     expect(lines(dir / "Game_A.trace").size() == 4);
 
     // Replay named after the match ended: nothing called .trace until then.
-    writer.begin(d, "");
+    writer.begin(2, d, "");
     writer.add(r); writer.add(m);
-    writer.end();
+    writer.end(2);
     writer.wait_idle();
     expect(count_ext(dir, ".trace") == 1 && count_ext(dir, ".part") == 1);
-    writer.replay_saved(d + "\\Game_B.slp");
+    writer.replay_saved(2, (dir / "Game_B.slp").string());
     writer.wait_idle();
     expect(lines(dir / "Game_B.trace").size() == 3);
     expect(count_ext(dir, ".part") == 0);
     expect(g_log.size() == 2 && g_log[1] == "slippi: session trace saved to Game_B.trace (2 rows)");
 
     // Replay named before the match's last rows: renamed when the match ends.
-    writer.begin(d, "");
+    writer.begin(3, d, "");
     writer.add(r);
-    writer.replay_saved(d + "\\Game_C.slp");
+    writer.replay_saved(3, (dir / "Game_C.slp").string());
     writer.add(r); writer.add(m);
     writer.wait_idle();
     expect(!fs::exists(dir / "Game_C.trace"));
-    writer.end();
+    writer.end(3);
     writer.wait_idle();
     expect(lines(dir / "Game_C.trace").size() == 4);
     expect(g_log.size() == 3 && g_log[2] == "slippi: session trace saved to Game_C.trace (3 rows)");
 
     // Nobody marked anything: the match leaves no trace, named early or late.
-    writer.begin(d, d + "\\Game_U1.slp");
+    writer.begin(4, d, (dir / "Game_U1.slp").string());
     writer.add(r); writer.add(r);
-    writer.end();
-    writer.begin(d, "");
+    writer.end(4);
+    writer.begin(5, d, "");
     writer.add(r);
-    writer.end();
-    writer.replay_saved(d + "\\Game_U2.slp");
+    writer.end(5);
+    writer.replay_saved(5, (dir / "Game_U2.slp").string());
     writer.wait_idle();
     expect(!fs::exists(dir / "Game_U1.trace") && !fs::exists(dir / "Game_U2.trace") && count_ext(dir, ".part") == 0);
     expect(g_log.size() == 3);
 
     // A replay written with no trace waiting changes nothing.
-    writer.replay_saved(d + "\\Game_D.slp");
+    writer.replay_saved(6, (dir / "Game_D.slp").string());
     writer.wait_idle();
     expect(!fs::exists(dir / "Game_D.trace"));
 
-    // No replay for the match: the next match drops its rows, and so does shutdown.
-    writer.begin(d, "");
-    writer.add(r);
-    writer.end();
-    writer.begin(d, "");
-    writer.add(r);
+    // A failed save discards only its own trace, even if the next match is already recording.
+    writer.begin(7, d, "");
+    writer.add(m);
+    writer.end(7);
+    writer.begin(8, d, "");
+    writer.add(m);
+    writer.replay_saved(7, "");
     writer.wait_idle();
     expect(count_ext(dir, ".part") == 1);
 
     // A match with no rows leaves no file.
-    writer.begin(d, d + "\\Game_E.slp");
-    writer.end();
+    writer.begin(9, d, (dir / "Game_E.slp").string());
+    writer.end(9);
     writer.wait_idle();
     expect(!fs::exists(dir / "Game_E.trace"));
-    writer.begin(d, "");
-    writer.add(r);
+    writer.begin(10, d, "");
+    writer.add(m);   // shutdown removes the traces still waiting for a replay
   }
   expect(count_ext(dir, ".part") == 0);
   expect(count_ext(dir, ".trace") == 3);
@@ -303,16 +312,45 @@ int main() {
     Record mismatch = r;
     mismatch.flags = net_trace::kDesync;
     for (const bool named_early : {true, false}) {
-      const std::string replay = d + (named_early ? "\\Game_SyncEarly.slp" : "\\Game_SyncLate.slp");
-      writer.begin(d, named_early ? replay : "");
+      const std::string replay = (dir / (named_early ? "Game_SyncEarly.slp" : "Game_SyncLate.slp")).string();
+      const net_trace::FileId id = named_early ? 1 : 2;
+      writer.begin(id, d, named_early ? replay : "");
       writer.add(r); writer.add(mismatch);
-      writer.end();
-      if (!named_early) writer.replay_saved(replay);
+      writer.end(id);
+      if (!named_early) writer.replay_saved(id, replay);
       writer.wait_idle();
       expect(lines(fs::path(net_trace::trace_path(replay))).size() == 3);
     }
   }
   expect(count_ext(dir, ".part") == 0 && count_ext(dir, ".trace") == 5);
+  {
+    net_trace::Writer writer(keep_log);
+    Record marked = r;
+    marked.flags = net_trace::kMark;
+    marked.frame = 101;
+    writer.begin(1, d, "");
+    writer.add(marked);
+    writer.end(1);
+    writer.begin(2, d, "");
+    marked.frame = 201;
+    writer.add(marked);
+    writer.wait_idle();
+    expect(count_ext(dir, ".part") == 2);
+
+    // Game one's disk write returns while game two is already collecting rows.
+    writer.replay_saved(1, (dir / "Game_First.slp").string());
+    writer.end(1);
+    marked.frame = 202;
+    writer.add(marked);
+    writer.end(2);
+    writer.replay_saved(2, (dir / "Game_Second.slp").string());
+    writer.wait_idle();
+    const auto first = lines(dir / "Game_First.trace");
+    const auto second = lines(dir / "Game_Second.trace");
+    expect(first.size() == 2 && first[1].rfind("101,", 0) == 0);
+    expect(second.size() == 3 && second[1].rfind("201,", 0) == 0 && second[2].rfind("202,", 0) == 0);
+    expect(count_ext(dir, ".part") == 0);
+  }
   fs::remove_all(dir, ec);
   return 0;
 }

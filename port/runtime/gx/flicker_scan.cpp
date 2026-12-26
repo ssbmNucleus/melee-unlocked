@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "flicker_scan.h"
-#include "host.h"
+#include "host_log.h"
 
 #include <windows.h>
 #include <algorithm>

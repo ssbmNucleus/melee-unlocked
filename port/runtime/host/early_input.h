@@ -42,7 +42,7 @@ void note_sent_pad(int32_t frame, const uint8_t pad[kPadBytes]);
 // A change seen while the poll was being handled is released here, now that its frame is known.
 void note_frame_done(bool skipped, bool advancing, const uint8_t pad[kPadBytes]);
 
-// The pad in wire form (buttons big-endian, sticks, triggers), as hle_pad writes it for the game.
+// The pad in wire form (buttons big-endian, sticks, triggers), as the game reads it.
 void pad_to_wire(const PadState& pad, uint8_t out[kPadBytes]);
 
 struct Stats {

@@ -29,7 +29,7 @@ def memory_gate():
 version = (root/'VERSION').read_text().splitlines()[0].strip()
 flags = ['-arch','x86_64','-mmacosx-version-min=15.0','-std=c++17','-O2','-g',
          '-Wall','-Wextra','-fno-strict-aliasing','-ffp-contract=on',
-         '-DMELEE_NO_SLIPPI','-DMELEE_LINUX_SDL','-DMELEE_LINUX_GRAPHICS',
+         '-DMELEE_LINUX_SDL','-DMELEE_LINUX_GRAPHICS',
          '-DMELEE_LINUX_UNLOCKED',f'-DMELEE_PORT_VERSION="{version}"']
 for path in ['port/linux','port/runtime/abi','port/runtime/hle','port/runtime/host',
              'port/runtime/ppc','port/runtime/gx','native',str(sdl/'include'),str(sdl/'include/SDL2')]:
@@ -42,11 +42,11 @@ if not generated.exists() or generated.read_bytes() != pending.read_bytes():
 else:
     pending.unlink()
 sources = ['port/mac/main.cpp','port/mac/mac_gl.mm','port/mac/elf_loader.cpp','port/linux/host_services.cpp',
-           'port/linux/input_script.cpp','port/runtime/hle/ax_ucode.cpp',
+           'port/linux/input_script.cpp','port/runtime/hle/ax_ucode.cpp','port/runtime/host/user_data.cpp',
            'port/linux/renderer_gl.cpp','port/linux/gx_host_compat.cpp','port/linux/renderer_presenter.cpp',
            'build-mac/generated/FObjHost.cpp']
 sources += [f'port/runtime/gx/{name}.cpp' for name in
-            ['gx_core','gx_shader','gx_texture','native_draw_audit','native_pose_bridge','authored_pose','subframe']]
+            ['gx_core','gx_shader','gx_texture','rtx_semantics','native_draw_audit','native_pose_bridge','authored_pose','subframe']]
 fingerprint = hashlib.sha256(repr(flags).encode()).hexdigest()
 object_paths = []
 for source in sources:
@@ -66,7 +66,7 @@ for source in sources:
 exe = build/'MeleeUnlocked'
 memory_gate()
 subprocess.run(['/usr/bin/clang++','-arch','x86_64','-mmacosx-version-min=15.0',*object_paths,
-                '-L'+str(sdl/'lib'),'-lSDL2-2.0.0','-framework','OpenGL','-framework','AppKit',
+                '-L'+str(sdl/'lib'),'-lSDL2-2.0.0','-framework','OpenGL','-framework','AppKit','-framework','CoreFoundation',
                 '-Wl,-rpath,@executable_path/../Frameworks','-Wl,-rpath,'+str(sdl/'lib'),
                 '-Wl,-pagezero_size,0x10000','-o',str(exe)],check=True)
 app = build/'MeleeUnlocked.app'
@@ -85,8 +85,8 @@ for tool in ['glslangValidator','spirv-cross']:
 if (root/'spike/shader-seed').is_dir():
     shutil.copytree(root/'spike/shader-seed',resources/'shader-seed',symlinks=False)
 (resources/'EXPERIMENTAL.txt').write_text('Experimental, not tested yet\n')
-info = dict(CFBundleIdentifier='co.yougame.meleeunlocked',CFBundleName='Melee Unlocked',
-            CFBundleDisplayName='Melee Unlocked - Experimental, not tested yet',
+info = dict(CFBundleIdentifier='io.github.0xburn.melee-unlocked',CFBundleName='Nucleus',
+            CFBundleDisplayName='Nucleus Unlocked - Experimental, not tested yet',
             CFBundleShortVersionString='0.9.52',CFBundleVersion='0.9.52',
             CFBundleExecutable='MeleeUnlocked',CFBundlePackageType='APPL',
             LSMinimumSystemVersion='15.0',LSArchitecturePriority=['x86_64'],

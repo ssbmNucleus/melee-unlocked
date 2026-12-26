@@ -1,5 +1,5 @@
 // D3D11 backend for captured GX frames: the same renderer as gx_d3d12.cpp on Direct3D 11,
-// for machines whose driver or GPU cannot start D3D12. No DLSS (Streamline is D3D12 only).
+// for machines whose driver or GPU cannot start D3D12.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include <string>

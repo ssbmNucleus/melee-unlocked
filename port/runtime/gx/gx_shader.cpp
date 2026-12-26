@@ -2,7 +2,6 @@
 // VertexShaderGen.cpp, LightingShaderGen.h, PixelShaderGen.cpp (D3D11 integer-math path).
 #include <cstdlib>
 #include "gx_shader.h"
-#include "gx_retro.h"
 #include "gx_texture.h"
 #include <array>
 #include <atomic>
@@ -161,7 +160,6 @@ bool VSUid::operator==(const VSUid& o) const { return std::memcmp(this, &o, size
 uint64_t PSUid::hash() const { return hash_bytes(this, sizeof *this); }
 bool PSUid::operator==(const PSUid& o) const { return std::memcmp(this, &o, sizeof *this) == 0; }
 
-static bool css_band_stretch(const DrawCall& dc, float* a, float* k);   // below, with True widescreen
 VSUid make_vs_uid(const DrawCall& dc) {
   VSUid u{};
   u.components = dc.components & (VB_HAS_COL0 | VB_HAS_COL1 | VB_HAS_NRM0 | VB_HAS_NRM1 | VB_HAS_NRM2 | 0x7FFFFF);
@@ -173,12 +171,6 @@ VSUid make_vs_uid(const DrawCall& dc) {
   u.xf_regs[0x12] = dc.xf_regs[0x12] & 1;
   for (uint32_t i = 0; i < u.numTexGens; ++i) { u.xf_regs[0x40 + i] = dc.xf_regs[0x40 + i]; u.xf_regs[0x50 + i] = dc.xf_regs[0x50 + i]; }   // unused texgens: leftover state, not codegen
   u.xf_regs[0x3F] = u.numTexGens;
-  float a = 0.0f, k = 0.0f;
-  if (css_band_stretch(dc, &a, &k)) {
-    u.xf_regs[0x00] = 1;
-    std::memcpy(&u.xf_regs[0x01], &a, 4);
-    std::memcpy(&u.xf_regs[0x02], &k, 4);
-  }
   return u;
 }
 
@@ -221,18 +213,10 @@ std::string generate_vertex_shader(const VSUid& uid) {
   bool lightingEnabled = numColorChans > 0;
   o.w("cbuffer VSBlock : register(b0) {\n"
       "float4 projection[4];\nfloat4 depthparams;\nfloat4 viewparams;\nfloat4 materials[4];\nfloat4 lights[40];\n"
-      "float4 texmatrices[24];\nfloat4 transformmatrices[64];\nfloat4 normalmatrices[32];\nfloat4 posttransformmatrices[64];\n"
-      "float4 unjittered_projection[4];\nfloat4 prev_projection[4];\nfloat4 prev_transformmatrices[64];\n};\n");
+      "float4 texmatrices[24];\nfloat4 transformmatrices[64];\nfloat4 normalmatrices[32];\nfloat4 posttransformmatrices[64];\n};\n");
   o.w("struct VS_OUTPUT {\nfloat4 pos : SV_Position;\nfloat4 colors_0 : COLOR0;\nfloat4 colors_1 : COLOR1;\n");
   for (uint32_t i = 0; i < numTexGens; ++i) o.w("float3 tex%d : TEXCOORD%d;\n", i, i);
   o.w("float4 clipPos : TEXCOORD%d;\n", numTexGens);
-  if (uid.motion_vectors) o.w("float4 curPos : TEXCOORD%d;\nfloat4 prevPos : TEXCOORD%d;\n", numTexGens + 1, numTexGens + 2);
-  // The path tracer's G-buffer variant (motion_vectors bit 2, only while path tracing): view-space
-  // position and normal, and the colours GX lighting multiplies (rtx_* below).
-  const bool gbuffer = (uid.motion_vectors & 2) != 0;
-  if (gbuffer)
-    o.w("float3 rtxViewPos : TEXCOORD%d;\nfloat3 rtxViewNrm : TEXCOORD%d;\nfloat4 rtxUnlit0 : TEXCOORD%d;\nfloat4 rtxUnlit1 : TEXCOORD%d;\n",
-        numTexGens + 3, numTexGens + 4, numTexGens + 5, numTexGens + 6);
   o.w("};\n");
   o.w("VS_OUTPUT main(float3 rawpos : POSITION, float3 rawnorm0 : NORMAL0, float4 color0 : COLOR0, float4 color1 : COLOR1,\n");
   for (int i = 0; i < 8; ++i) o.w("  float2 rawtex%d : TEXCOORD%d,\n", i, i);
@@ -251,22 +235,6 @@ std::string generate_vertex_shader(const VSUid& uid) {
     o.w("float3 _norm0 = float3(0.0, 0.0, 0.0);\n");
   }
   o.w("o.pos = float4(dot(projection[0], pos), dot(projection[1], pos), dot(projection[2], pos), dot(projection[3], pos));\n");
-  if (uid.xf_regs[0x00] == 1) {   // a character select band at a True widescreen wider than 16:9
-    float a, k;
-    std::memcpy(&a, &uid.xf_regs[0x01], 4);
-    std::memcpy(&k, &uid.xf_regs[0x02], 4);
-    char line[256];
-    std::snprintf(line, sizeof line,
-                  "{ float nx = o.pos.x / o.pos.w; float ax = abs(nx);\n"
-                  "  if (ax > %.6f) o.pos.x = sign(nx) * (%.6f + (ax - %.6f) * %.6f) * o.pos.w; }\n",
-                  a, a, a, k);
-    o.w(line);
-  }
-  if (uid.motion_vectors) {
-    o.w("o.curPos = float4(dot(unjittered_projection[0], pos), dot(unjittered_projection[1], pos), dot(unjittered_projection[2], pos), dot(unjittered_projection[3], pos));\n");
-    o.w("float4 ppos = float4(dot(prev_transformmatrices[posmtx], rawpos4), dot(prev_transformmatrices[posmtx+1], rawpos4), dot(prev_transformmatrices[posmtx+2], rawpos4), 1);\n");
-    o.w("o.prevPos = float4(dot(prev_projection[0], ppos), dot(prev_projection[1], ppos), dot(prev_projection[2], ppos), dot(prev_projection[3], ppos));\n");
-  }
   if (lightingEnabled) o.w("float4 mat, lacc;\nfloat3 ldir, h;\nfloat dist, dist2, attn;\nint4 ilacc;\n");
   if (!lightingEnabled) {
     if (components & VB_HAS_COL0) o.w("o.colors_0 = color0;\n"); else o.w("o.colors_0 = float4(1.0, 1.0, 1.0, 1.0);\n");
@@ -276,31 +244,6 @@ std::string generate_vertex_shader(const VSUid& uid) {
     gen_lighting(o, numColorChans, lu, components);
     if (numColorChans < 2) {
       if (components & VB_HAS_COL1) o.w("o.colors_1 = color1;\n"); else o.w("o.colors_1 = o.colors_0;\n");
-    }
-  }
-  if (gbuffer) {
-    o.w("o.rtxViewPos = pos.xyz;\no.rtxViewNrm = _norm0;\n");
-    if (!lightingEnabled) {
-      o.w("o.rtxUnlit0 = o.colors_0;\no.rtxUnlit1 = o.colors_1;\n");
-    } else {
-      // A lit channel's material source (the vertex colour or the material register) is what the
-      // light multiplies: the path tracer lights it itself. A specular channel adds light, not
-      // surface colour (XF attenuation function 1: GX_AF_SPEC), so its unlit value is nothing.
-      for (uint32_t j = 0; j < 2; ++j) {
-        if (j >= numColorChans) { o.w("o.rtxUnlit1 = o.colors_1;\n"); continue; }
-        const uint32_t cc = uid.xf_regs[0x0E + j], ac = uid.xf_regs[0x10 + j];
-        auto source = [&](uint32_t ctrl) -> std::string {
-          if (lit_matsource(ctrl)) {
-            if (components & (VB_HAS_COL0 << j)) return j ? "color1" : "color0";
-            if (components & VB_HAS_COL0) return "color0";
-            return "float4(1.0, 1.0, 1.0, 1.0)";
-          }
-          return j ? "(materials[3] / 255.0)" : "(materials[2] / 255.0)";
-        };
-        const std::string rgb = lit_enable(cc) && lit_attnfunc(cc) == 1 ? std::string("float3(0.0, 0.0, 0.0)") : source(cc) + ".rgb";
-        const std::string a = lit_enable(ac) && lit_attnfunc(ac) == 1 ? std::string("0.0") : source(ac) + ".a";
-        o.w("o.rtxUnlit%u = float4(%s, %s);\n", j, rgb.c_str(), a.c_str());
-      }
     }
   }
   o.w("float4 coord = float4(0.0, 0.0, 1.0, 1.0);\n");
@@ -479,26 +422,12 @@ std::string generate_pixel_shader(const PSUid& uid) {
       "wu3 wuround(float3 x) { return wu3(round(x)); }\nwu4 wuround(float4 x) { return wu4(round(x)); }\n");
   o.w("SamplerState samp[8] : register(s0);\nTexture2D Tex[8] : register(t0);\n");
   o.w("cbuffer PSBlock : register(b1) {\nint4 colors[4];\nint4 kcolors[4];\nint4 alpharef;\nfloat4 texdims[8];\nint4 zbias[2];\n"
-      "int4 indtexscale[2];\nint4 indtexmtx[6];\nint4 fogcolor;\nint4 fogi;\nfloat4 fogf[2];\nfloat4 zslope;\nint4 flags;\nfloat4 efbscale;\nfloat4 mvscale;\nfloat4 tint;\n};\n");
+      "int4 indtexscale[2];\nint4 indtexmtx[6];\nint4 fogcolor;\nint4 fogi;\nfloat4 fogf[2];\nfloat4 zslope;\nint4 flags;\nfloat4 efbscale;\nfloat4 tint;\n};\n");
   if (forced_early_z) o.w("[earlydepthstencil]\n");
-  // The path tracer's G-buffer variant (motion_vectors bit 2): albedo, view normal + linear depth and
-  // the draw's id as three more targets. Off, the shader is exactly what it was.
-  const bool gbuffer = (uid.motion_vectors & 2) != 0;
-  if (uid.motion_vectors) o.w("void main(out float4 ocol0 : SV_Target0, out float2 omv : SV_Target1, out float ohud : SV_Target2, in float4 rawpos : SV_Position, in float4 colors_0 : COLOR0, in float4 colors_1 : COLOR1");
-  else o.w("void main(out float4 ocol0 : SV_Target0, in float4 rawpos : SV_Position, in float4 colors_0 : COLOR0, in float4 colors_1 : COLOR1");
-  if (gbuffer) o.w(", out float4 oalbedo : SV_Target3, out float4 onormal : SV_Target4, out uint oid : SV_Target5"
-                   ", out float4 oover : SV_Target6, out float4 otrans : SV_Target7");
-  // The RTX Remix bridge's effects layer (motion_vectors bit 4, never with the G-buffer): the same
-  // overlay and transmittance as the G-buffer's, as targets 3 and 4.
-  const bool remix_layer = (uid.motion_vectors & 4) != 0 && !gbuffer;
-  if (remix_layer) o.w(", out float4 oover : SV_Target3, out float4 otrans : SV_Target4");
+  o.w("void main(out float4 ocol0 : SV_Target0, in float4 rawpos : SV_Position, in float4 colors_0 : COLOR0, in float4 colors_1 : COLOR1");
   if (texture_depth) o.w(", out float odepth : SV_Depth");
   for (uint32_t i = 0; i < numTexgen; ++i) o.w(", in float3 uv%d : TEXCOORD%d", i, i);
-  if (uid.motion_vectors) o.w(", in float4 clipPos : TEXCOORD%d, in float4 curPos : TEXCOORD%d, in float4 prevPos : TEXCOORD%d", numTexgen, numTexgen + 1, numTexgen + 2);
-  else o.w(", in float4 clipPos : TEXCOORD%d", numTexgen);
-  if (gbuffer)
-    o.w(", in float3 rtxViewPos : TEXCOORD%d, in float3 rtxViewNrm : TEXCOORD%d, in float4 rtxUnlit0 : TEXCOORD%d, in float4 rtxUnlit1 : TEXCOORD%d",
-        numTexgen + 3, numTexgen + 4, numTexgen + 5, numTexgen + 6);
+  o.w(", in float4 clipPos : TEXCOORD%d", numTexgen);
   o.w(") {\n");
   o.w("int2 ditherindex = int2(rawpos.xy) & 3;\n");
   o.w("wu4 c0 = colors[1], c1 = colors[2], c2 = colors[3], prev = colors[0];\n"
@@ -602,9 +531,7 @@ std::string generate_pixel_shader(const PSUid& uid) {
   o.w("float4 col0 = colors_0;\nfloat4 col1 = colors_1;\n");
   o.w("clipPos = float4(rawpos.x, rawpos.y, clipPos.z, clipPos.w);\n");
 
-  // The TEV stages over the rasterized colours col0/col1: emitted once for the picture and, in the
-  // path tracer's G-buffer variant, once more over GX lighting's material colours (the albedo).
-  auto emit_tev_stages = [&](RegState& rs) {
+  RegState rs;
   for (uint32_t n = 0; n < numStages; ++n) {
     uint32_t cc = bp.tev_color(n), ac = bp.tev_alpha(n);
     uint32_t cd = bits(cc, 0, 4), ccc = bits(cc, 4, 4), cb = bits(cc, 8, 4), ca = bits(cc, 12, 4);
@@ -655,9 +582,6 @@ std::string generate_pixel_shader(const PSUid& uid) {
   if (lastC != 0) o.w("prev.rgb = %s;\n", cOut[lastC]);
   if (lastA != 0) o.w("prev.a = %s;\n", aOut[lastA]);
   if (rs.overflow[cOutSource[lastC]] || rs.overflow[aOutSource[lastA]]) o.w("prev = CHK_O_U8(prev);\n");
-  };
-  RegState rs;
-  emit_tev_stages(rs);
 
   if (pretest != 2) {
     static const char* funcs[] = {"(false)", "(prev.a <  %s)", "(prev.a == %s)", "(prev.a <= %s)", "(prev.a >  %s)", "(prev.a != %s)", "(prev.a >= %s)", "(true)"};
@@ -694,68 +618,12 @@ std::string generate_pixel_shader(const PSUid& uid) {
   // Display-only fighter tint. tint.w is 0 for every draw unless the host asked for one, and
   // lerping by 0 returns ocol0.rgb unchanged, so this costs a multiply and changes nothing
   // otherwise. It is deliberately not part of PSUid: there is one pipeline either way.
-  // A negative tint.w is the look's plain stage (fill_ps_constants): the colour replaced by tint.rgb, its
-  // brightness kept so the stage's light and shade still read.
-  o.w("ocol0.rgb = tint.w < 0.0 ? tint.rgb * (0.45 + 0.55 * dot(ocol0.rgb, float3(0.299, 0.587, 0.114)))"
-      " : lerp(ocol0.rgb, ocol0.rgb * tint.rgb + tint.rgb * 0.35, tint.w);\n");
-  if (uid.motion_vectors) o.w("omv = (prevPos.xy / prevPos.w - curPos.xy / curPos.w) * mvscale.xy;\nohud = mvscale.z > 1.5 ? 1.0 : mvscale.z * saturate(ocol0.a);\n");
-  if (gbuffer) {
-    // The path tracer's G-buffer. Albedo: the same TEV over GX lighting's material colours (the
-    // textures were sampled once, above), before fog. Normal: the vertex normal in view space, or
-    // the triangle's own where the draw has none, facing the camera; w the linear view depth. The id
-    // is the draw's (flags.x = draw index + 1, set by the renderer only in this variant), and the
-    // albedo's alpha its material's roughness (flags.y, float bits), so last present's surfaces carry
-    // their material too.
-    o.w("col0 = rtxUnlit0;\ncol1 = rtxUnlit1;\nc0 = colors[1]; c1 = colors[2]; c2 = colors[3]; prev = colors[0];\n");
-    // The game's painted shadows (flags.w: texmaps whose texture is a shadow) read white here, so
-    // only the ray-traced shadow darkens the surface.
-    for (uint32_t n = 0; n < numStages; ++n) {
-      if (!bp.order_enable(n)) continue;
-      o.w("if (((uint)flags.w >> %d) & 1u) tex_ta[%u] = wu4(255,255,255,255);\n", bp.order_texmap(n), n);
-    }
-    RegState albedo_rs;
-    emit_tev_stages(albedo_rs);
-    o.w("oalbedo = float4(saturate(float3(prev.rgb) / 255.0), saturate(asfloat(flags.y)));\n");
-    // The normal GX lit the surface with, as the model has it (a few face away from the camera on
-    // purpose: Mario's shoes are dark that way); only one made from the triangle faces the camera.
-    o.w("float3 rtx_n = rtxViewNrm;\n"
-        "const bool rtx_derived = dot(rtx_n, rtx_n) < 1e-8;\n"
-        "if (rtx_derived) rtx_n = cross(ddx(rtxViewPos), ddy(rtxViewPos));\n"
-        "rtx_n = dot(rtx_n, rtx_n) > 1e-20 ? normalize(rtx_n) : float3(0.0, 0.0, 1.0);\n"
-        "if (rtx_derived && dot(rtx_n, rtxViewPos) > 0.0) rtx_n = -rtx_n;\n"
-        "onormal = float4(rtx_n, -rtxViewPos.z);\noid = uint(flags.x);\n"
-        // A blended piece that also writes depth (flags.z 3) is the surface where it is opaque; where
-        // the game lets what is behind show through, the pixel is marked and stays as the game drew it.
-        "if (flags.z == 3 && ocol0.a < 0.98) oid |= 0x80000000u;\n");
-    // The overlay over the G-buffer's surface (flags.z, the renderer's RtxLayer): the surface itself
-    // clears it (overlay 0, transmittance 1); a blended draw gives its colour to both targets, whose
-    // blend states compose it (gx_d3d12.cpp); any other draw replaces the pixel (overlay its colour,
-    // transmittance 0).
-    o.w("if (flags.z == 0 || flags.z == 3) { oover = float4(0.0, 0.0, 0.0, 0.0); otrans = float4(1.0, 1.0, 1.0, 1.0); }\n"
-        "else if (flags.z == 1) { oover = ocol0; otrans = ocol0; }\n"
-        "else { oover = ocol0; otrans = float4(0.0, 0.0, 0.0, 0.0); }\n");
-  }
-  // Remix's layer (flags.z from the renderer): an effect blends into it (1) or replaces it (2); any
-  // other draw that reaches these targets is a surface in front, which empties it.
-  if (remix_layer)
-    o.w("if (flags.z == 1) { oover = ocol0; otrans = ocol0; }\n"
-        "else if (flags.z == 2) { oover = ocol0; otrans = float4(0.0, 0.0, 0.0, 0.0); }\n"
-        "else { oover = float4(0.0, 0.0, 0.0, 0.0); otrans = float4(1.0, 1.0, 1.0, 1.0); }\n");
+  o.w("ocol0.rgb = lerp(ocol0.rgb, ocol0.rgb * tint.rgb + tint.rgb * 0.35, tint.w);\n");
   o.w("}\n");
   return o.s;
 }
 
 // ---------------------------------------------------------------- constants
-std::atomic<bool> g_true_widescreen{false};
-// How much the x row of a widened projection is scaled: 219/320 for 16:9 (the classic mode, kept
-// as that exact constant), (73/60) / aspect for any other target.
-std::atomic<float> g_true_widen{219.0f / 320.0f};
-void set_true_widescreen(bool on, float aspect) {
-  g_true_widen.store(aspect == 16.0f / 9.0f ? 219.0f / 320.0f : (73.0f / 60.0f) / aspect, std::memory_order_relaxed);
-  g_true_widescreen.store(on, std::memory_order_relaxed);
-}
-bool true_widescreen_active() { return g_true_widescreen.load(std::memory_order_relaxed); }
-
 // Arcade look "2D camera": the orthographic projection that puts every point of the plane `d` units
 // in front of the camera where the perspective one `p` (GX layout: p[0] x scale, p[1] x shift, p[2]
 // y scale, p[3] y shift, p[4] = -n/(f-n), p[5] = -fn/(f-n)) puts it. At view z = -d perspective gives
@@ -775,102 +643,6 @@ void arcade_orthographic(const float* p, float d, float m[16]) {
   m[10] = -slope; m[11] = plane - slope * d; m[15] = 1.0f;
 }
 
-// The character select's grey bands (top and bottom, one 104x72 texture) and its top-right BACK
-// corner (88x56, colour index) are modelled to reach the screen edges at 16:9. Wider than that they
-// end short and the dark backdrop shows past them. Only those draws are stretched, and only while
-// a True widescreen shape wider than 16:9 is on the character select: the bands about the screen
-// centre by the 16:9 widening over the current one (exactly the edges they reach at 16:9), the
-// corner about its left end (the chevron), so its line and dark band run to the right edge while
-// the chevron stays put. The game's cursor and button areas are not drawn here and do not move.
-std::atomic<bool> g_css_scene{false};
-void set_css_scene(bool on) { g_css_scene.store(on, std::memory_order_relaxed); }
-// The grey bands: only their outer ends move. A vertex past `a` (NDC x) is pushed out by `k`, so
-// the band's end reaches the screen edge while everything inside `a` (the MELEE notch, the panels
-// over it) stays where it is drawn. Measured at 21:9 (widen 0.5133): the bands end at NDC 0.831,
-// 1.619 times the widening; `a` is 90% of that.
-static bool css_band_stretch(const DrawCall& dc, float* a, float* k) {
-  if (!g_css_scene.load(std::memory_order_relaxed) || !g_true_widescreen.load(std::memory_order_relaxed)) return false;
-  const float widen = g_true_widen.load(std::memory_order_relaxed);
-  if (widen >= 219.0f / 320.0f - 1e-6f || dc.xf_regs[0x26] != 0) return false;
-  const TextureRef& t = dc.textures[0];
-  if (!t.used || t.width != 104 || t.height != 72 || t.format != 0 || (dc.vertex_count != 45 && dc.vertex_count != 57)) return false;
-  const float end = 1.619f * widen;
-  if (end >= 1.02f) return false;
-  *a = 0.9f * end;
-  *k = (1.02f - *a) / (end - *a);
-  return true;
-}
-static void stretch_css_band(const DrawCall& dc, float m[16], float widen) {
-  const TextureRef& t = dc.textures[0];
-  if (!t.used) return;
-  const bool band = t.width == 104 && t.height == 72 && t.format == 0 && (dc.vertex_count == 45 || dc.vertex_count == 57);
-  const bool corner = t.width == 88 && t.height == 56 && t.format == 8 && dc.vertex_count == 26;
-  if (!band && !corner) return;
-  if (band) return;   // stretched per vertex in its own vertex shader (css_band_stretch)
-  // Measured at 21:9 (2560x1080): the corner spans NDC x 0.321 .. 0.835 with widen 0.5133, so its
-  // ends sit at 0.6254 and 1.6267 times the widening. Stretch about the left end until the right
-  // end is past the screen edge (1.02, a margin for the cut corner).
-  const float left = 0.6254f * widen, right = 1.6267f * widen;
-  if (right >= 1.02f) return;
-  const float s = (1.02f - left) / (right - left);
-  for (int i = 0; i < 4; ++i) m[i] *= s;
-  m[2] -= (1.0f - s) * left;   // clip w is -z: x' = s*x + (1 - s)*left*w
-}
-float true_widescreen_factor() { return g_true_widen.load(std::memory_order_relaxed); }
-
-static uint32_t g_main_proj[7];
-static bool g_main_proj_valid = false;
-bool g_hud_solid_coverage = false;
-void set_main_projection(const DrawCall* scene) {
-  g_main_proj_valid = scene != nullptr;
-  if (scene) std::memcpy(g_main_proj, &scene->xf_regs[0x20], sizeof g_main_proj);
-}
-bool is_scene_draw(const DrawCall& dc) {
-  return g_main_proj_valid && std::memcmp(&dc.xf_regs[0x20], g_main_proj, sizeof g_main_proj) == 0;
-}
-
-// A perspective camera whose frustum is exactly the 4:3 box its content was authored to fill: the
-// screen flash and its wipes (lb/lbbgflash.c, a 640x480 quad at fov 60, aspect 4:3). proj[] holds
-// the GX projection as x scale, x shift, y scale, y shift, and the shifts are zero for a camera
-// that is not looking off to one side.
-// The field of view is part of the test. Centred and 4:3 alone also describes the main menu's
-// camera (fov 41.5, every draw on that screen): that test left the menus un-widened, so they were
-// stretched at 16:9, and they were then letterboxed to hide it. The flash is the one camera at fov
-// 60 (y scale cot 30 = 1.7320508), so the menus widen again as they did before the flash fix.
-bool is_authored_fullscreen(const float* proj) {
-  if (proj[1] != 0.0f || proj[3] != 0.0f) return false;          // off-centre: a real camera
-  if (proj[0] <= 0.0f || proj[2] <= 0.0f) return false;
-  if (std::fabs(proj[2] - 1.7320508f) > 0.001f) return false;    // not the flash camera's fov 60
-  const float ratio = proj[2] / proj[0];                          // y scale over x scale
-  return std::fabs(ratio - 4.0f / 3.0f) < 0.001f;
-}
-
-// A perspective frustum pinned to a screen corner (x and y shifts exactly at +-1) at the authored
-// 4:3 ratio: content placed at fixed screen positions rather than in the world, which widening
-// would move. This was written for the P1/P2 tags, but their camera turned out to be orthographic
-// (ifnametag.c), so the tags are handled by is_nametag_layer below; the test is kept for any
-// corner-pinned perspective layer.
-bool is_authored_screen_pinned(const float* proj) {
-  if (proj[0] <= 0.0f || proj[2] <= 0.0f) return false;
-  if (std::fabs(std::fabs(proj[1]) - 1.0f) > 0.001f) return false;   // x shift pinned to an edge
-  if (std::fabs(std::fabs(proj[3]) - 1.0f) > 0.001f) return false;   // y shift pinned to an edge
-  const float ratio = proj[2] / proj[0];
-  return std::fabs(ratio - 4.0f / 3.0f) < 0.001f;
-}
-
-// The P1/P2 tag layer (if/ifnametag.c): an orthographic camera over the 640x480 screen, near 0.1,
-// far 32768, with each tag placed at the pixel its fighter is drawn at. Under True 16:9 the world
-// is widened about the centre, so a tag left at its pixel sat 1.46 times too far from the centre
-// (and was stretched): P1 hovered well to the side of the player it names. The same factor about
-// the centre puts it back over the fighter at its authored width.
-// The test has to stay this narrow. The stage-clear screen copy (near 0, far 2) and the text
-// canvases (far 65535) use the same 640x480 box and must keep covering the screen.
-static bool is_nametag_layer(const float* p) {
-  return std::fabs(p[0] - 2.0f / 640.0f) < 1e-6f && std::fabs(p[1] + 1.0f) < 1e-4f &&
-         std::fabs(p[2] - 2.0f / 480.0f) < 1e-6f && std::fabs(p[3] - 1.0f) < 1e-4f &&
-         std::fabs(p[4] + 1.0f / 32767.9f) < 2e-6f;
-}
-
 void build_projection(const DrawCall& dc, float m[16], const float* override_projection) {
   const float* vp = (const float*)&dc.xf_regs[0x1A];
   const float* authored_proj = (const float*)&dc.xf_regs[0x20];
@@ -880,91 +652,33 @@ void build_projection(const DrawCall& dc, float m[16], const float* override_pro
   if (type == 0) {  // perspective
     m[0] = proj[0]; m[2] = proj[1]; m[5] = proj[2]; m[6] = proj[3]; m[10] = proj[4]; m[11] = proj[5]; m[14] = -1.0f;
     // Arcade look "2D camera": the match's world camera only (the frame's scene projection), so the
-    // HUD, the flash and wipes, backdrop planes and render-to-texture views keep theirs. Widened below
-    // like the perspective matrix: row 0 holds the x scale and shift in both shapes.
+    // HUD, backdrop planes and render-to-texture views keep their original projections.
     if (arcade_camera_2d_active() && std::fabs(vp[0]) >= 320.0f && std::fabs(vp[1]) >= 240.0f &&
         !dc.frustum_backdrop && proj[4] != 0.0f) {
-      const LightweightFilter& e = look_filter();
+      const MatchSceneFilter& e = match_scene_filter_current();
       if (e.in_match && e.plane_z < 0.0f && std::memcmp(e.projection, authored_proj, sizeof e.projection) == 0)
         arcade_orthographic(proj, -e.plane_z, m);
     }
-    // True 16:9 (see set_true_widescreen). Scaling the whole first row rather than the x term alone
-    // keeps an off-centre frustum centred: Melee shifts the projection horizontally in places, and
-    // scaling only m[0] would move the picture as well as widen it. Perspective draws only: the
-    // orthographic branch below is the HUD and the 2D layer, which must keep its authored size.
-    // Widen the world, not the overlays that are authored to cover the screen. The screen flash
-    // (lbbgflash) and the wipes built on it use their own perspective camera placed so that a
-    // 640x480 quad exactly fills a 4:3 frustum. Widening that camera makes it see 935 units while
-    // the quad is still 640, so the flash stops 16% short on each side and appears as a 4:3 square
-    // over a 16:9 picture. Such a camera is recognisable without guessing: it is axis-aligned (no
-    // off-centre shift) and its x and y scales are in exactly the 4:3 ratio the quad was drawn for,
-    // which the game's own cameras never are once the player's aspect is applied.
-    // A corner-pinned perspective layer is excluded the same way (see is_authored_screen_pinned).
-    // Small viewports render into textures, rather than into the presented camera.
-    // FoD's 80x60 mirrored view is projected onto the water with the game's own
-    // (unwidened) texture matrix. Widening that view independently makes the image
-    // disagree with those coordinates and clamps its outer pixels across the water.
-    const bool full_viewport = std::fabs(vp[0]) >= 320.0f && std::fabs(vp[1]) >= 240.0f;
-    // A backdrop plane that exactly fills the authored frustum (DrawCall::frustum_backdrop) keeps that
-    // projection too: widened, Poke Floats' sky gradient covered only the middle 4:3 of the picture.
-    if (g_true_widescreen.load(std::memory_order_relaxed) && full_viewport && !dc.frustum_backdrop &&
-        !is_authored_fullscreen(authored_proj) && !is_authored_screen_pinned(authored_proj)) {
-      const float widen = g_true_widen.load(std::memory_order_relaxed);   // 16:9: (73/60) * (320/219) == 16/9
-      for (int i = 0; i < 4; ++i) m[i] *= widen;
-      if (widen < 219.0f / 320.0f - 1e-6f && g_css_scene.load(std::memory_order_relaxed)) stretch_css_band(dc, m, widen);
-    }
   } else {
     m[0] = proj[0]; m[3] = proj[1]; m[5] = proj[2]; m[7] = proj[3]; m[10] = proj[4]; m[11] = proj[5]; m[15] = 1.0f;
-    // Deliberately NOT widened. The obvious argument says it should be: the 2D layer covers the
-    // whole framebuffer, so presenting at 16:9 ought to stretch it. Measured against a capture, that
-    // is wrong. Melee's HUD (timer, percentages, stock icons, the P1/P2 markers) goes through the
-    // perspective path above and comes out correct on its own, and what is actually orthographic is
-    // the shadow and silhouette layer, which has to stay aligned with the 3D it sits under.
-    // Compensating it here compressed those shadows away from the platforms they belong to.
-    // The one orthographic layer that is tied to the widened world is the P1/P2 tags.
-    if (g_true_widescreen.load(std::memory_order_relaxed) && is_nametag_layer(authored_proj)) {
-      const float widen = g_true_widen.load(std::memory_order_relaxed);
-      for (int i = 0; i < 4; ++i) m[i] *= widen;
-    }
   }
   if (vp[0] < 0.0f) for (int i = 0; i < 4; ++i) m[i] *= -1.0f;
   if (vp[1] > 0.0f) for (int i = 4; i < 8; ++i) m[i] *= -1.0f;
 }
 
-size_t vs_constants_bytes(const DrawCall& dc, bool motion_vectors) {
-  if (motion_vectors) return sizeof(VSConstants);
-  if (dc.xf_regs[0x12] & 1) return offsetof(VSConstants, unjittered_projection);
+size_t vs_constants_bytes(const DrawCall& dc) {
+  if (dc.xf_regs[0x12] & 1) return sizeof(VSConstants);
   return offsetof(VSConstants, posttransformmatrices);
 }
 
-void fill_vs_constants(const DrawCall& dc, VSConstants& c, int efb_scale, const DrawMatrices* override_matrices, const MotionInfo* motion) {
-  // No blanket zeroing of the 4.9 KB block: every field is written below, and the sections a draw
-  // does not use (lights, post-transform, previous pose) are zeroed individually.
+void fill_vs_constants(const DrawCall& dc, VSConstants& c, int efb_scale, const DrawMatrices* override_matrices) {
   const float* pos_matrices = override_matrices ? override_matrices->pos : dc.posMatrices;
   const float* nrm_matrices = override_matrices ? override_matrices->nrm : dc.normalMatrices;
   const float* vp = (const float*)&dc.xf_regs[0x1A];
   float m[16];
   build_projection(dc, m, override_matrices && override_matrices->has_projection ? override_matrices->projection : nullptr);
-  std::memcpy(c.unjittered_projection, m, sizeof m);
   const float pixel_center_correction = 0.5f - 7.0f / 12.0f;
   float viewport_width = 2.0f * vp[0] * efb_scale, viewport_height = 2.0f * vp[1] * efb_scale;
-  if (motion) {
-    // Sub-pixel jitter: shift clip space by the jitter in NDC (row 3 is the w row), so the
-    // rasterized samples move while the reported matrices stay unjittered.
-    // Only the 3D scene is jittered. The HUD, text and menus are orthographic 2D; jittered, DLSS
-    // had to rebuild them from shaking samples with no motion to follow, and text came out soft.
-    // MELEE_DLSS_JITTER_HUD=1 jitters them again (for comparison).
-    static const bool jitter_hud = [] { const char* e = std::getenv("MELEE_DLSS_JITTER_HUD"); return e && *e == '1'; }();
-    const bool jitter = is_scene_draw(dc) || jitter_hud;
-    float jx = jitter && viewport_width != 0.0f ? 2.0f * motion->jitter_x / viewport_width : 0.0f;
-    float jy = jitter && viewport_height != 0.0f ? 2.0f * motion->jitter_y / viewport_height : 0.0f;
-    for (int i = 0; i < 4; ++i) { m[i] += jx * m[12 + i]; m[4 + i] += jy * m[12 + i]; }
-    std::memcpy(c.prev_projection, motion->prev_proj ? motion->prev_proj : &c.unjittered_projection[0][0], sizeof c.prev_projection);
-    std::memcpy(c.prev_transformmatrices, motion->prev_pos ? motion->prev_pos : pos_matrices, sizeof c.prev_transformmatrices);
-  } else {
-    std::memset(c.prev_projection, 0, sizeof c.prev_projection);
-    // Left untouched rather than zeroed: without motion vectors the upload stops before it.
-  }
   std::memcpy(c.projection, m, sizeof m);
   float psx = 2.0f / viewport_width, psy = 2.0f / viewport_height;
   c.depthparams[0] = 0.0f; c.depthparams[1] = 1.0f;
@@ -1059,23 +773,18 @@ void fill_ps_constants(const DrawCall& dc, PSConstants& c, int efb_scale) {
     c.fogf[0][0] = 0.0f; c.fogf[0][1] = 1.0f; c.fogf[0][2] = 1.0f;
   }
   c.efbscale[0] = 1.0f / efb_scale; c.efbscale[1] = 1.0f / efb_scale;
-  { const float* vp = (const float*)&dc.xf_regs[0x1A]; c.mvscale[0] = vp[0] * efb_scale; c.mvscale[1] = vp[1] * efb_scale;
-    c.mvscale[2] = is_scene_draw(dc) ? 0.0f : 1.0f;   // not the 3D scene (HUD, tags): shown as rendered, not from DLSS
-    // Solid HUD coverage (the Remix bridge's HUD layer): a HUD draw that is not alpha-blended covers
-    // its pixels whatever alpha it writes (the P1/P2 letters are drawn with alpha 0).
-    if (g_hud_solid_coverage && c.mvscale[2] > 0.0f && dc.xf_regs[0x26] != 0) {   // 2D (orthographic) HUD only, not backdrops
-      const uint32_t bm = dc.bp.blendmode(), src = (bm >> 8) & 7;
-      if (!((bm >> 3) & 1)) c.mvscale[2] = 0.0f;   // writes no colour (an invisible box): covers nothing
-      else if (!(bm & 1) || (src != 4 && src != 5)) c.mvscale[2] = 2.0f;
-    }
-  }
   c.tint[0] = c.tint[1] = c.tint[2] = 1.0f; c.tint[3] = 0.0f;
   // The model only, as the Gecko code does. Tinting every draw the player owns also caught the
   // shadow and the effects around the fighter, which is the tint appearing where it should not.
   // The fighter's shadow is that same skinned model drawn again into a texture through an
   // orthographic camera (HSD_ShadowStartRender), so the scene's perspective camera is required too:
   // tinting the shadow pass turned the shadow red.
-  if (dc.skinned && dc.owner_player < kPlayerTintSlots && dc.xf_regs[0x26] == 0) {
+  if (const uint32_t color = dc.fighter_tint) {
+    c.tint[0] = ((color >> 16) & 255) / 255.f;
+    c.tint[1] = ((color >> 8) & 255) / 255.f;
+    c.tint[2] = (color & 255) / 255.f;
+    c.tint[3] = (color >> 24) / 255.f;
+  } else if (dc.skinned && dc.owner_player < kPlayerTintSlots && dc.xf_regs[0x26] == 0) {
     const PlayerTint& t = g_player_tints[dc.owner_player];
     const float amount = t.amount.load(std::memory_order_relaxed);
     if (amount > 0.0f) {
@@ -1083,29 +792,6 @@ void fill_ps_constants(const DrawCall& dc, PSConstants& c, int efb_scale) {
       c.tint[1] = t.g.load(std::memory_order_relaxed);
       c.tint[2] = t.b.load(std::memory_order_relaxed);
       c.tint[3] = amount;
-    }
-  }
-  // The look's port colours (Crystal Ports, Potato): every fighter's model in its port's colour, P1 red, P2 blue,
-  // P3 yellow, P4 green, strong enough to read at a glance. The same model-only rule as the player tint above.
-  if (look_live().colours.load(std::memory_order_relaxed) == 1 && dc.skinned && dc.owner_player < 4 && dc.xf_regs[0x26] == 0) {
-    static const float port[4][3] = {{1.0f, 0.22f, 0.22f}, {0.28f, 0.45f, 1.0f}, {1.0f, 0.85f, 0.15f}, {0.25f, 0.9f, 0.3f}};
-    c.tint[0] = port[dc.owner_player][0]; c.tint[1] = port[dc.owner_player][1]; c.tint[2] = port[dc.owner_player][2];
-    // The fighter takes its port colour solidly, light and shade kept: over an exact look (Crystal Ports on
-    // the real Crystal files), and over a treated surface (Silhouettes, Potato), where a tint over each
-    // texture's flat colour left every part of the costume its own patch: blocky, and not one colour.
-    const bool treated_fighter = treated((Surface)look_live().fighter.load(std::memory_order_relaxed)) != Surface::Textured;
-    c.tint[3] = look_live().exact.load(std::memory_order_relaxed) || treated_fighter ? -1.0f : 0.85f;
-  }
-  // The look's White stage (Potato, Silhouettes): every opaque piece of the stage in one plain colour, light and
-  // shade kept. A white texture alone leaves a stage's own material colours (Final Destination's magenta edges
-  // and dark floor are material colours, not textures), so the colour is replaced here. Blended draws (sparks,
-  // flashes) keep theirs. Display only.
-  {
-    const LightweightFilter& e = look_filter();
-    if (!dc.skinned && dc.xf_regs[0x26] == 0 && !(dc.bp.blendmode() & 1) && e.in_match &&
-        std::memcmp(e.projection, &dc.xf_regs[0x20], sizeof e.projection) == 0 &&
-        treated((Surface)look_live().stage.load(std::memory_order_relaxed)) == Surface::White) {
-      c.tint[0] = 0.93f; c.tint[1] = 0.94f; c.tint[2] = 0.96f; c.tint[3] = -1.0f;
     }
   }
 }

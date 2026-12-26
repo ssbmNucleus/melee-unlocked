@@ -3,8 +3,7 @@
 //
 // The WebSocket is RFC 6455 over an IPv4-only connection, so the address the service observes is
 // the IPv4 one netplay uses. Windows: Winsock and Schannel (TLS with the system's certificate
-// checks). Linux and macOS: libcurl's connect-only mode (TCP and TLS, CURL_IPRESOLVE_V4), the
-// transport port/linux/compat/winhttp_ws.cpp already uses there.
+// checks). Linux and macOS: libcurl's connect-only mode (TCP and TLS, CURL_IPRESOLVE_V4).
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "slippi_mm_service.h"
 #include "test_env.h"
@@ -937,6 +936,7 @@ struct SessionShared {
   std::atomic<uint8_t> state{(uint8_t)State::Connecting};
   std::atomic<bool> cancel{false};
   mutable std::mutex mutex;
+  bool room = false;
   bool has_result = false;
   std::string result_json, error, latest_version;
 
@@ -944,10 +944,10 @@ struct SessionShared {
   bool cancelled() const { return cancel.load(); }
   // The text is stored before the state that announces it.
   void fail(const std::string& message) {
-    host::log("slippi: mm service: %s", message.c_str());
+    host::log("slippi: mm service: %s", room ? "room search failed" : message.c_str());
     {
       std::lock_guard<std::mutex> lock(mutex);
-      error = message;
+      error = room ? "Room search failed" : message;
     }
     set_state(State::Failed);
   }
@@ -978,7 +978,7 @@ class Worker {
 
   void give_up_on_exception(const char* what) noexcept {
     try {
-      host::log("slippi: mm service: stopped on an error (%s)", what);
+      host::log("slippi: mm service: stopped on an error (%s)", shared_->room ? "room search failed" : what);
       const State s = (State)shared_->state.load();
       if (s == State::Connecting || s == State::Queued) {
         if (shared_->cancelled()) shared_->set_state(State::Idle);
@@ -1001,19 +1001,23 @@ class Worker {
       if (opened == Io::Cancelled) { shared_->set_state(State::Idle); return; }
       if (opened != Io::Ok) {
         host::log("slippi: mm service: connect failed: %s", error.c_str());
+        if (shared_->room && !ticket_) { shared_->fail(kFailedConnect); return; }
         if (give_up(++connect_failures) || sleep_unless_cancelled(kRetryDelay)) return;
         continue;
       }
       connect_failures = 0;
 
-      const std::string first = ticket_ ? resume_json(ticket_->first, ticket_->second) : join_;
+      std::string first = ticket_ ? resume_json(ticket_->first, ticket_->second) :
+                                shared_->room ? std::move(join_) : join_;
       if (!socket.send_text(first)) {
         host::log("slippi: mm service: failed to send the first message");
         socket.send_close();
+        if (shared_->room && !ticket_) { shared_->fail(kFailedJoin); return; }
         if (give_up(++connect_failures) || sleep_unless_cancelled(kRetryDelay)) return;
         continue;
       }
 
+      first.clear();
       switch (serve(socket)) {
         case Ended::Done:
           return;
@@ -1113,6 +1117,10 @@ class Worker {
       const json* ticket_id = member(message, "ticketId");
       const json* token = member(message, "token");
       if (ticket_id && ticket_id->is_string() && token && token->is_string()) {
+        if (shared_->room && ticket_ && ticket_->first != *ticket_id) {
+          shared_->fail(kLostConnection);
+          return Ended::Done;
+        }
         ticket_ = std::make_pair(ticket_id->get<std::string>(), token->get<std::string>());
         host::log("slippi: mm service: ticket %s accepted", ticket_->first.c_str());
         acknowledged_ = true;
@@ -1172,7 +1180,7 @@ class Worker {
 
   std::shared_ptr<detail::SessionShared> shared_;
   const std::string url_;
-  const std::string join_;
+  std::string join_;
   std::optional<std::pair<std::string, std::string>> ticket_;   // ticket id and token once accepted
   std::optional<Clock::time_point> resume_deadline_;            // set when a queued ticket's connection drops
   bool acknowledged_ = false;                                   // this connection's join or resume was answered
@@ -1281,14 +1289,31 @@ std::string resume_json(const std::string& ticket_id, const std::string& token) 
 
 std::string simple_json(const char* type) { return "{\"type\":" + json_string(type ? type : "") + "}"; }
 
+// SLIPPI_MM_URL: a stand-in for the service on this computer, read only in a run started by
+// automation (host/test_env.h). Empty when unset, or when it names another host.
+static std::string stand_in_url() {
+  const char* text = host::test_env::automated_getenv(kUrlEnvVar);
+  if (!text || !*text) return {};
+  Url url;
+  std::string error;
+  if (!parse_url(text, &url, &error) || !host::test_env::loopback_host(url.host.c_str(), url.host.size())) {
+    host::log("slippi: mm service: %s is not a stand-in on this computer; ignored", kUrlEnvVar);
+    return {};
+  }
+  return text;
+}
+
 std::string default_url(const std::string& app_version) {
-  const char* override_url = host::test_env::getenv(kUrlEnvVar);
-  if (override_url && *override_url) return override_url;
+  const std::string stand_in = stand_in_url();
+  if (!stand_in.empty()) return stand_in;
   return app_version.find("dev") != std::string::npos ? kDevUrl : kProdUrl;
 }
 
 Session::Session(Request request, std::string url) : shared_(std::make_shared<detail::SessionShared>()) {
+  // The play key goes only to Slippi's own service: a stand-in gets none.
+  if (url.empty() && !stand_in_url().empty()) request.play_key.clear();
   if (url.empty()) url = default_url(request.app_version);
+  shared_->room = request.room;
   const Join join = build_join(request);
   // What two servers saw decides the NAT type; the addresses themselves stay out of the log.
   host::log("slippi: mm service: NAT type: %s", join.nat_type.c_str());

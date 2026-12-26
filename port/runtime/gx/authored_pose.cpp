@@ -2,6 +2,7 @@
 #include "authored_pose.h"
 #include "Geometry.h"
 #include "subframe.h"
+#include "../host/test_env.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -22,7 +23,7 @@ void diagnose_first_s8(size_t index, size_t chain_size, int matrix_index, double
                        const Matrix& reconstructed, const AuthoredJoint& previous,
                        const AuthoredJoint& current) {
   static std::atomic<bool> emitted{false};
-  const char* enabled = std::getenv("MELEE_AUTHORED_S8_DIAGNOSTIC");
+  const char* enabled = host::test_env::getenv("MELEE_AUTHORED_S8_DIAGNOSTIC");
   if (!enabled || std::strcmp(enabled, "1") != 0) return;
   bool expected = false;
   if (!emitted.compare_exchange_strong(expected, true, std::memory_order_relaxed)) return;

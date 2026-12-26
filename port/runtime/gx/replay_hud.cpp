@@ -1,12 +1,13 @@
 #include "test_env.h"
 // SPDX-License-Identifier: GPL-2.0-or-later
-#include "host.h"
+#include "host_log.h"
 #include "replay_hud.h"
 
 #include "practice_menu.h"
 #include "replay_bar.h"
 #include "replay_coach.h"
 #include "replay_control.h"
+#include "replay_tips.h"
 #include "imgui.h"
 
 #include <algorithm>
@@ -44,6 +45,9 @@ struct State {
   int moments_port = -1;
   size_t events_seen = (size_t)-1;
   double moments_at = -1.0;
+  // A tip jump on its way: where it lands, and when it was asked for (replay_tips.h).
+  int32_t jump_to = replay_control::kNoFrame;
+  double jump_at = 0.0;
 };
 State g;
 
@@ -178,9 +182,9 @@ void capture_result(int port, int32_t from, int32_t to) {
 // Tests: MELEE_TEST_REPLAY_PRESS="<replay frame>:<button>,..." presses A, X, Y, Z, S (Start) or U D L R
 // (the D-pad) once each when playback reaches that frame (hidden runs have no controller here).
 // A frame written "h<n>" counts the viewer's own drawn frames instead (it runs while the replay is
-// paused, so the panel can be driven too).
-uint16_t test_presses(int32_t frame, uint32_t drawn) {
-  struct Press { int32_t frame; uint16_t button; bool fired; bool drawn; };
+// paused, so the panel can be driven too). "p<n>" waits for a pause at exactly that replay frame.
+uint16_t test_presses(const replay_control::Status& st, uint32_t drawn) {
+  struct Press { int32_t frame; uint16_t button; bool fired; char clock; };
   static std::vector<Press> list;
   static bool parsed = false;
   if (!parsed) {
@@ -200,14 +204,18 @@ uint16_t test_presses(int32_t frame, uint32_t drawn) {
           case 'S': b = kStart; break; case 'U': b = kDUp; break; case 'D': b = kDDown; break;
           case 'L': b = kDLeft; break; case 'R': b = kDRight; break; default: break;
         }
-        const bool by_drawn = item[0] == 'h';
-        if (b) list.push_back({(int32_t)std::strtol(item.c_str() + (by_drawn ? 1 : 0), nullptr, 10), b, false, by_drawn});
+        const char clock = item[0] == 'h' || item[0] == 'p' ? item[0] : 0;
+        if (b) list.push_back({(int32_t)std::strtol(item.c_str() + (clock ? 1 : 0), nullptr, 10), b, false, clock});
       }
     }
   }
   uint16_t out = 0;
-  for (Press& p : list)
-    if (!p.fired && (p.drawn ? (int64_t)drawn >= p.frame : frame >= p.frame)) { p.fired = true; out |= p.button; }
+  for (Press& p : list) {
+    if (p.fired) continue;
+    const bool ready = p.clock == 'h' ? (int64_t)drawn >= p.frame :
+                       p.clock == 'p' ? st.paused && !st.seeking && st.frame == p.frame : st.frame >= p.frame;
+    if (ready) { p.fired = true; out |= p.button; }
+  }
   return out;
 }
 
@@ -238,7 +246,7 @@ void frame(int style, const practice_menu::Frame& f) {
   const practice_menu::ReplaySettings& rs = practice_menu::replay_settings();
   replay_control::set_defense(rs.defense);
   static uint32_t drawn = 0;
-  const uint16_t test = test_presses(st.frame, ++drawn);
+  const uint16_t test = test_presses(st, ++drawn);
   const uint16_t held = f.buttons;
   const uint16_t pressed = (uint16_t)((held & ~g.prev) | test);
   g.prev = held;
@@ -282,14 +290,24 @@ void frame(int style, const practice_menu::Frame& f) {
       g.tries = 1;
       replay_control::take_over(g.port);
     }
+    // A tip jump has landed once playback stands on its target out of a seek (or it has had 3 s).
+    if (g.jump_to != replay_control::kNoFrame &&
+        ((!st.seeking && st.frame >= g.jump_to - 2 && st.frame <= g.jump_to + replay_tips::kSlack) || now - g.jump_at > 3.0))
+      g.jump_to = replay_control::kNoFrame;
     if (pressed & (kX | kY)) {
-      // Previous / next tip from where playback is (a tip's jump lands a second before it).
-      const replay_coach::Moment* pick = nullptr;
-      for (const replay_coach::Moment& m : g.moments) {
-        if ((pressed & kY) && m.frame - kLead > st.frame + 5) { pick = &m; break; }
-        if ((pressed & kX) && m.frame - kLead < st.frame - 5) pick = &m;
+      // Last / next tip (a tip's jump lands a second before it), counted from where a jump still on
+      // its way lands, never from the frame it restored from (replay_tips.h).
+      std::vector<int32_t> starts;
+      starts.reserve(g.moments.size());
+      for (const replay_coach::Moment& m : g.moments) starts.push_back(m.frame - kLead);
+      std::sort(starts.begin(), starts.end());
+      const int32_t ref = g.jump_to != replay_control::kNoFrame ? g.jump_to : st.frame;
+      const int i = replay_tips::pick(starts, ref, (pressed & kX) != 0);
+      if (i >= 0 && starts[(size_t)i] != g.jump_to) {
+        g.jump_to = starts[(size_t)i];
+        g.jump_at = now;
+        replay_control::seek_to(g.jump_to);
       }
-      if (pick) replay_control::seek_to(pick->frame - kLead);
     }
     if (pressed & kDLeft) replay_control::seek_to(st.frame - kJump);
     if (pressed & kDRight) {

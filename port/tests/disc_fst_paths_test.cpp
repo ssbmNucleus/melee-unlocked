@@ -27,15 +27,22 @@ std::vector<uint8_t> sample_fst() {
 
 int main() {
   const auto fst = sample_fst();
-  std::string path;
-  if (!host::disc_fst::path_by_offset(fst, 0x1000, &path) || path != "/audio/menu01.hps") return 1;
-  std::vector<std::string> paths;
-  if (!host::disc_fst::music_paths(fst, &paths) || paths.size() != 2) return 2;
-  if (paths[0] != "/audio/menu01.hps" || paths[1] != "/audio/stage.hps") return 3;
-  if (host::disc_fst::path_by_offset(fst, 0xDEAD, &path)) return 4;
+  std::vector<std::string> visited;
+  const auto visitor = [](void* out, const char* name, uint32_t start) -> int32_t {
+    static_cast<std::vector<std::string>*>(out)->push_back(std::string(name) + ":" + std::to_string(start));
+    return 1;
+  };
+  if (!host::disc_fst::visit_paths(fst, visitor, &visited) ||
+      visited != std::vector<std::string>{"/audio/menu01.hps:4096", "/audio/stage.hps:8192"}) return 1;
+  const auto stop = [](void* count, const char*, uint32_t) -> int32_t {
+    ++*static_cast<size_t*>(count);
+    return 0;
+  };
+  size_t count = 0;
+  if (!host::disc_fst::visit_paths(fst, stop, &count) || count != 1) return 2;
   auto bad = fst;
   put32(bad, 24, 0xFFFFFFu);
-  if (host::disc_fst::music_paths(bad, &paths)) return 5;
+  if (host::disc_fst::visit_paths(bad, visitor, &visited)) return 3;
   std::puts("disc FST path tests passed");
   return 0;
 }

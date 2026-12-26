@@ -1,0 +1,90 @@
+{
+  "agreed": {
+    "agreed_before_preload": true,
+    "base": 32,
+    "mismatched": 0,
+    "peers": [
+      {
+        "match_preload": {
+          "length": 611125,
+          "path": "/grnla.dat",
+          "reads": [
+            [
+              0,
+              524288,
+              "1f7a61960a1e011772b48334afa29fddf4630c87cd757186fb9de577a22fd619"
+            ],
+            [
+              524288,
+              86837,
+              "968b70fc00eb38439d07cdab8902a83c81a0289970ec6c7e092a03d3c9ae4c6a"
+            ]
+          ],
+          "sha256": "685fe530c8256f5ef0097434a0a488bd8a4a3c06174e1ba77ef8826b2b74bff0",
+          "source": "custom"
+        },
+        "splash_preload": {
+          "length": 611125,
+          "path": "/grnla.dat",
+          "reads": [
+            [
+              0,
+              524288,
+              "e759e74362d76eff72913f543bb2e2af1e246fd8f977017755fda2a03c51a49c"
+            ],
+            [
+              524288,
+              86837,
+              "968b70fc00eb38439d07cdab8902a83c81a0289970ec6c7e092a03d3c9ae4c6a"
+            ]
+          ],
+          "sha256": "2a295a733414fb65a7061a5c092144fb197570682562b87ba5567ff3f08abb02",
+          "source": "disc"
+        }
+      },
+      {
+        "match_preload": {
+          "length": 611125,
+          "path": "/grnla.dat",
+          "reads": [
+            [
+              0,
+              524288,
+              "1f7a61960a1e011772b48334afa29fddf4630c87cd757186fb9de577a22fd619"
+            ],
+            [
+              524288,
+              86837,
+              "968b70fc00eb38439d07cdab8902a83c81a0289970ec6c7e092a03d3c9ae4c6a"
+            ]
+          ],
+          "sha256": "685fe530c8256f5ef0097434a0a488bd8a4a3c06174e1ba77ef8826b2b74bff0",
+          "source": "custom"
+        },
+        "splash_preload": {
+          "length": 611125,
+          "path": "/grnla.dat",
+          "reads": [
+            [
+              0,
+              524288,
+              "e759e74362d76eff72913f543bb2e2af1e246fd8f977017755fda2a03c51a49c"
+            ],
+            [
+              524288,
+              86837,
+              "968b70fc00eb38439d07cdab8902a83c81a0289970ec6c7e092a03d3c9ae4c6a"
+            ]
+          ],
+          "sha256": "2a295a733414fb65a7061a5c092144fb197570682562b87ba5567ff3f08abb02",
+          "source": "disc"
+        }
+      }
+    ]
+  },
+  "withdrawn": {
+    "base": 32,
+    "reason": "Everyone needs the same new stage file. Match not started.",
+    "sha256": "685fe530c8256f5ef0097434a0a488bd8a4a3c06174e1ba77ef8826b2b74bff0"
+  }
+}

@@ -1,4 +1,5 @@
-// Window-free time sync decisions shared by the online flow (slippi_online.cpp) and its test.
+// Window-free decisions shared by the Slippi layer (slippi_online.cpp), the direct session
+// (mu_net/rollback_session.cpp) and their tests: time sync, and the wait for a player's inputs.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include <algorithm>
@@ -37,5 +38,19 @@ inline int HaltFrames(int32_t offset_us, int32_t frame) {
   }
   return offset_us > kSlackUs + (kMaxAdvanceFrames + 1) * kFrameUs ? 1 : 0;
 }
+
+// Start in step: frame 2 waits until the other side has sent a first frame. The Source Port loads a
+// match with no emulated disc time, so it reached frame 1 well before a Slippi Dolphin opponent, ran
+// into the countdown and froze at frame 8 (the rollback limit) until they caught up, then time sync
+// halted it again at frame 30: in one player's log 47 of 49 matches froze there, up to 1.25 s
+// (GitHub #44). Holding frame 2 puts that wait before anything moves. Frame 2, not 1: both games have
+// sent frame 1's inputs by then (frame 1 re-run would also redo the match setup), so neither waits
+// on the other forever.
+inline bool HoldsForFirstFrame(int32_t frame, int32_t their_latest) { return frame == 2 && their_latest < 1; }
+
+// Seconds without a player's inputs after which they are gone: 7, except before their first frame.
+// They may still be loading the stage, which took 13.3 s on a slow GPU in one match, and the player
+// waiting dropped them as "opponent left" before the match began. Until then they get 30 s.
+inline int InputWaitSeconds(int32_t their_latest) { return their_latest < 1 ? 30 : 7; }
 
 }  // namespace slippi::time_sync

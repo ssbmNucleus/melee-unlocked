@@ -2,10 +2,13 @@
 // device feeds each of the 4 in-game controller ports.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include <string>
+#include "pad_state.h"
 #include <windows.h>
 #include <xinput.h>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <array>
 #include "box_melee.h"
 #include "input_binding_types.h"
@@ -264,6 +267,13 @@ inline HidBindings haybox_dinput_bindings() {
   b.mask[(size_t)BindAction::DLeft] = HID_HAT_LEFT; b.mask[(size_t)BindAction::DRight] = HID_HAT_RIGHT;
   return b;
 }
+// A B0XX on its own firmware 4.x (hidpad_b0xx_firmware4): HayBox's order with A and B the other way
+// round (a v2 box on 4.01 had A and B swapped with HayBox's layout). Hero88go/melee-unlocked 60e19328.
+inline HidBindings b0xx_firmware4_bindings() {
+  HidBindings b = haybox_dinput_bindings();
+  b.mask[(size_t)BindAction::A] = 1u << 0;  b.mask[(size_t)BindAction::B] = 1u << 1;
+  return b;
+}
 // A Frame1 on its own firmware in DInput mode ("Frame1 Dinput", hid_pad.h): the button order of its
 // maker's pico-rectangle HID report, A B X Y Start, three unused, D-pad left right down up, Z R L.
 // The analog sliders carry the trigger travel; these bits are the full presses.
@@ -289,6 +299,30 @@ inline HidBindings vjoy_b0xx_bindings() {
   b.mask[(size_t)BindAction::DUp] = 1u << 8;    b.mask[(size_t)BindAction::DLeft] = 1u << 9;
   b.mask[(size_t)BindAction::DDown] = 1u << 10; b.mask[(size_t)BindAction::DRight] = 1u << 11;
   return b;
+}
+
+// The boxes whose layout is known (apply_known_box_layout in window.cpp tells them apart).
+enum class KnownBox : uint8_t { None, B0xxFirmware4, VJoyB0xx, Frame1Dinput, HayBoxDinput };
+// The layout a slot gets when a box first appears in it: the known box's own, and only while the slot
+// has no saved layout (the generic defaults, or those of a version whose defaults left the D-pad
+// unbound, which a slot with no known box moves on from). Any other layout is the player's and stays,
+// including HayBox's layout that an earlier version gave a B0XX on firmware 4.x: the 4.x layout never
+// overwrites a saved one (owner, client ticket 41). False when the slot keeps what it has.
+inline bool known_box_layout(const HidBindings& current, KnownBox box, HidBindings* out) {
+  const HidBindings generic = default_hid_bindings()[0], before_hat = hid_bindings_before_hat();
+  const bool is_generic = std::memcmp(&current, &generic, sizeof generic) == 0;
+  const bool is_before_hat = std::memcmp(&current, &before_hat, sizeof before_hat) == 0;
+  if (!is_generic && !is_before_hat) return false;
+  switch (box) {
+    case KnownBox::B0xxFirmware4: *out = b0xx_firmware4_bindings(); return true;
+    case KnownBox::VJoyB0xx:      *out = vjoy_b0xx_bindings(); return true;
+    case KnownBox::Frame1Dinput:  *out = frame1_dinput_bindings(); return true;
+    case KnownBox::HayBoxDinput:  *out = haybox_dinput_bindings(); return true;
+    case KnownBox::None:          break;
+  }
+  if (!is_before_hat) return false;
+  *out = generic;
+  return true;
 }
 
 // Stick deadzones per controller family, in the game's units (a full push is 127). Zero, the
@@ -618,7 +652,7 @@ void ds4_bindings_defaults();   // fills g_ds4_bindings with the defaults, once 
 
 // ---- port assignment: which physical device feeds each in-game port ----
 // Appended to, never reordered: the settings file stores a port's source as the index of the
-// combo-box entry built from this in pc_settings.cpp.
+// combo-box entry built from this in settings_controls.cpp (kPortSourceNames).
 enum class DeviceKind : uint8_t { None, Keyboard, XInputPad, DS4Pad, GCAdapter, SwitchPro, HidPad };
 
 struct PortSource {

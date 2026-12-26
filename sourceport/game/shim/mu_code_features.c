@@ -1,9 +1,10 @@
-/* Community codes (HUD tab): native versions of the Gecko codes players asked for, each behind one
- * bit of the display options (MU_DISPLAY_OPTION_* in mu_host.h). Picture and sound only: none of
- * them changes what the match does, so they are each player's own, online and in replays too. The
+/* Community codes: native versions of the Gecko codes players asked for, each behind one bit
+ * of the display options (MU_DISPLAY_OPTION_* in mu_host.h). The local picture codes are each
+ * player's own. The two that use match resources are offline only. The
  * draw-side pieces live where the codes hooked the game (if_2F6E.c, ftCo_Damage.c, ftdrawcommon.c,
  * grizumi.c, ifstatus.c), behind mu_code_feature(). */
 #include <mu_native.h>
+#include <mu_display_menu.h>
 
 #include <math.h>
 
@@ -18,17 +19,14 @@
 
 int mu_online_active(void);
 int mu_online_pending(void);
-int mu_console_rollback_active(void);
 
 /* Off in an online match: HQ FoD reflections allocates a bigger image in the game heap and the
  * V-cancel sound takes a voice inside the simulation, so either could differ between two peers. */
-#define MU_CODES_OFFLINE_ONLY (MU_DISPLAY_HQ_FOD_REFLECTIONS | MU_DISPLAY_VCANCEL_SOUND)
-
 int mu_code_feature(unsigned int bit)
 {
     static unsigned int logged = ~0u;
     unsigned int on = mu_display_options() & MU_DISPLAY_CODES_ALL;
-    if (mu_online_active() || mu_online_pending() || mu_console_rollback_active()) {
+    if (mu_online_active() || mu_online_pending()) {
         on &= ~MU_CODES_OFFLINE_ONLY;
     }
     if (on != logged) {
@@ -57,14 +55,23 @@ int mu_boot_to_css(void) { return mu_offline_code(MU_DISPLAY_BOOT_TO_CSS); }
  * along the hit's knockback angle, mirrored for a fighter facing left. The Sakurai angle (361) is
  * drawn at 45 degrees, its angle in the air; angles past 361 (set by the hit itself) draw nothing.
  * Called right after the bubble was drawn, in the same pass. */
-void mu_hitbox_angle(HitCapsule* hit, float fighter_scale, float facing)
+void mu_hitbox_angle(HitCapsule* capsule, float fighter_scale, float facing)
 {
+    const HitCapsule* hit = capsule;
     static GXColor inner = { 0xFF, 0xFF, 0xFF, 0xDD };
     static GXColor outer = { 0x30, 0x30, 0x30, 0xDD };
     Vec3 tip;
     float radius;
     float rad;
 
+#ifndef NUCLEUS_PUBLIC_BUILD
+    /* Only reached after a live fighter capsule actually drew, not merely when enabled. */
+    static int reported;
+    if (!reported && mu_online_active()) {
+        OSReport("[codes] drew online attack hitbox\n");
+        reported = 1;
+    }
+#endif
     if (!mu_code_feature(MU_DISPLAY_HITBOX_ANGLES) || hit->kb_angle > 361) {
         return;
     }

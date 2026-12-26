@@ -14,7 +14,10 @@ static void state(Part* p, unsigned value, unsigned animation)
     GXColor gray={128,128,128,255}, yellow={254,202,52,255};
     if (!p->root || p->state == (int)value) return;
     HSD_JObjRemoveAnimAll(p->root);
-    tint(p->root,value == 2 ? .3f : 1,value == 3 ? yellow : gray);
+    /* Components/Button.c:19-38 only poses the OK/Redo button's own animation (frame 10, blinking,
+     * when hovered; frame 0, still, otherwise) and never recolors it. A gray diffuse with full alpha
+     * on all of its materials is not Slippi's look (client ticket 70). */
+    if (p->kind != BUTTON) tint(p->root,value == 2 ? .3f : 1,value == 3 ? yellow : gray);
     if (value == 1 || value == 3 || value == 4 || p->kind == BUTTON || p->kind == TURN) {
         gm_8016895C(p->root,p->set,animation);
         HSD_JObjReqAnimAll(p->root,p->kind == BUTTON && value == 1 ? 10 : 0);

@@ -1,30 +1,40 @@
-# Same as online_teams.txt, but first cycles the team to blue: the hand starts on the P1 HMN button,
-# moves right onto the team button (9 frames), A toggles red -> blue, then it moves back to where it
-# started so the character pick below lands exactly as in the red script.
-280 sy=-80
-288
-296 sy=-80
-304
-320 A
-330
-800 sx=80 sy=-8
-809
-812 A
-814
-816 sx=-80 sy=8
-825
-840 sx=61 sy=127
-857
-880 A
-890
-940 START
-950
-1040 Z
-1046
-1080 START
-1086
-1120 A
-1126
+# Same as online_teams.txt, but on the Teams select it first cycles the team to blue: the hand starts on
+# the P1 HMN button, moves right onto the team button (9 frames), A toggles red -> blue, then it moves
+# back to where it started so the character pick below lands exactly as in the red script.
+280 DD
+286
+300 DD
+306
+320 DD
+326
+350 A
+356
+480 DD
+486
+520 DD
+526
+560 A
+566
+@scene 8:0
+0
+400 sx=80 sy=-8
+409
+412 A
+414
+416 sx=-80 sy=8
+425
+440 sx=61 sy=127
+457
+480 A
+490
+540 START
+550
+640 Z
+646
+680 START
+686
+720 A
+726
 @match
 @loop 360
 0

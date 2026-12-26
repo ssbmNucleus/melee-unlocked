@@ -1,4 +1,4 @@
-// Picks the render backend (D3D12 by default, D3D11 with --backend d3d11) and forwards the
+// Picks the render backend (Vulkan by default, Direct3D 12 when it cannot start) and forwards the
 // handful of calls the rest of the port makes into whichever one is running.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once

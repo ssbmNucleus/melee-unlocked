@@ -19,6 +19,8 @@ typedef struct MuGeckoFunction {
 #define MU_GECKO_FN(addr, name, kind) extern void name(void);
 #ifdef _WIN32
 #include "mu_gecko_functions.inc"
+#elif defined(MU_NATIVE_MAC_ARM64)
+#include "mu_gecko_functions_mac.inc"
 #else
 #include "mu_gecko_functions_linux.inc"
 #endif
@@ -28,6 +30,8 @@ static const MuGeckoFunction gecko_functions[] = {
 #define MU_GECKO_FN(addr, name, kind) {addr, kind, (void*) name},
 #ifdef _WIN32
 #include "mu_gecko_functions.inc"
+#elif defined(MU_NATIVE_MAC_ARM64)
+#include "mu_gecko_functions_mac.inc"
 #else
 #include "mu_gecko_functions_linux.inc"
 #endif

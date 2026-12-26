@@ -2,8 +2,7 @@
 # Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026)
 """Linux-only, isolated two-copy Squad Strike proof over loopback. No servers/accounts.
 
-Build the full melee_source host with tools/build_linux.py --squad-strike --agent-test-hook
---port-gen /path/to/generated-headers (hle_decls.h AND guest_symbols.h required).
+Build the full melee_source host with tools/build_linux.py --squad-strike --agent-test-hook.
 The full proof plan is --all: no delay, 60:20 delay, then cancel with 60:20 delay.
 --delay uses additive jitter and delays outgoing inputs on BOTH peers.
 Example: python3 port/linux/squad_pair.py --host /build/melee_source --iso /disc.iso --out /proof
@@ -41,7 +40,7 @@ DESYNC = 'slippi: DESYNC: checksum mismatch at frame '
 GAME_DESYNC = 'online: DESYNC at frame '
 # Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026)
 LIMITS = '''LIMITS
-1. Loopback --local-peer never touches YouGame matchmaking: ticket, the "sq" compat-key queue isolation and room roster are not proven here (unit-tested; the real queue waits for a staging run).
+1. Loopback exercises local peer transport. It does not exercise a live matchmaking queue.
 2. Delay legs simulate latency in-process; real loss and reordering on the internet are not covered.
 3. One VM: identical CPU and build on both sides; cross-OS comes later.
 4. The harness enters debug VS and imports the exchanged setup itself (mu_replay_prepare_scene, mu_online_start_melee hooks gated on the harness); the production CSS/splash preload path is exercised by the Windows offline smoke and the later staging run, not here.

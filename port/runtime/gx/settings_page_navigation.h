@@ -3,8 +3,10 @@
 #pragma once
 #include "imgui.h"
 #include "imgui_internal.h"
+#include <algorithm>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -15,7 +17,6 @@ inline const char* public_label(const char* text) {
   static constexpr const char* names[][2] = {
       {"##gecko_name", "Name"}, {"##gecko_body", "Code lines"},
       {"##profile", "Profile"}, {"##new_name", "Name"},
-      {"##dlss5_profile", "Profile"}, {"##dlss5_name", "Name"},
       {"##shaderfilter", "Search presets"}, {"##current_menu_style", "Menu style"},
       {"##palette_swatch", "Palette"}, {"##menu_accent_wheel", "Custom menu accent"},
       {"##variant", "Variant"}, {"##pick", "Variant"},
@@ -65,6 +66,21 @@ struct Navigation {
 // Only the content being submitted in this ImGui frame is observed. Helpers used elsewhere
 // (practice, category homes, popups outside settings) cannot produce settings-focus messages.
 inline thread_local Navigation* observer = nullptr;
+inline thread_local std::string_view focus_label;
+inline void focus_next() {
+  ImGui::SetKeyboardFocusHere();
+  // Focus the widget without also activating its editor.
+  GImGui->NavMoveFlags &= ~ImGuiNavMoveFlags_Activate;
+  ImGui::SetNavCursorVisible(true);
+}
+inline void focus_named(const char* label) {
+  if (!label || focus_label.empty()) return;
+  label = public_label(label);
+  if (std::string_view(label, ImGui::FindRenderedTextEnd(label) - label) == focus_label) {
+    focus_next();
+    focus_label = {};
+  }
+}
 inline void label_item(const char* label) {
   if (observer) observer->label(ImGui::GetItemID(), label);
 }
@@ -85,6 +101,7 @@ namespace gx::settings_widgets {
 // before a combo/popup submits its own items; never inspect the value being edited.
 #define SETTINGS_OBSERVED_WIDGET(name) \
   template<class... Args> bool name(const char* label, Args&&... args) { \
+    settings_page::focus_named(label); \
     if (settings_page::observer) settings_page::observer->label(ImGui::GetID(label), label); \
     const bool result = ImGui::name(label, std::forward<Args>(args)...); \
     settings_page::label_focused_parts(label); \
@@ -92,7 +109,6 @@ namespace gx::settings_widgets {
   }
 SETTINGS_OBSERVED_WIDGET(Button)
 SETTINGS_OBSERVED_WIDGET(SmallButton)
-SETTINGS_OBSERVED_WIDGET(Checkbox)
 SETTINGS_OBSERVED_WIDGET(Combo)
 SETTINGS_OBSERVED_WIDGET(BeginCombo)
 SETTINGS_OBSERVED_WIDGET(SliderInt)
@@ -116,4 +132,6 @@ SETTINGS_OBSERVED_WIDGET(BeginTabItem)
 SETTINGS_OBSERVED_WIDGET(ArrowButton)
 SETTINGS_OBSERVED_WIDGET(ImageButton)
 #undef SETTINGS_OBSERVED_WIDGET
+// The settings window draws a desktop-sized box (13 px, as Dolphin's); elsewhere ImGui's own.
+bool Checkbox(const char* label, bool* value);
 }  // namespace gx::settings_widgets

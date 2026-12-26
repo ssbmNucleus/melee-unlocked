@@ -16,8 +16,11 @@ field access in TM-CE fails to compile and is rewritten with the disc accessors.
 Fixed console addresses of the MexTK globals (`static T *stc_x = (void *)0x80...;`) are rewritten to
 the decomp symbol at that address.
 
-usage: python tools/tmce/gen_mextk.py <decomp_info.json> <out MexTK dir> <report>
-       python tools/tmce/gen_mextk.py --request <request.json>
+usage: python tools/tmce/gen_mextk.py [--upstream <checkout>] <decomp_info.json> <out MexTK dir> <report>
+       python tools/tmce/gen_mextk.py [--upstream <checkout>] --request <request.json>
+
+The MexTK headers are read from the upstream checkout at the pin (tools/tmce/tmce_upstream.py:
+--upstream, else TMCE_UPSTREAM, else run-source/tmce-src).
 """
 import json
 import os
@@ -27,11 +30,14 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import tmce_upstream as U  # noqa: E402
+
+UPSTREAM = U.checkout(sys.argv)   # before mextk_symbols, which reads the same checkout
 import mextk_layout as M  # noqa: E402
 import mextk_symbols as MS  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(HERE))
-MEXTK = os.path.join(ROOT, 'run-source', 'tmce-src', 'MexTK')
+MEXTK = os.path.join(UPSTREAM, 'MexTK')
 PAIRS = json.load(open(os.path.join(HERE, 'type_pairs.json')))
 EXTRAS = json.load(open(os.path.join(HERE, 'twin_extras.json')))
 COMMENTS = M.comment_offsets(os.path.join(MEXTK, 'include'))

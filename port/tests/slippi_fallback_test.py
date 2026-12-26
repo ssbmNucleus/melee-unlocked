@@ -1,5 +1,7 @@
 """Execute the production ENet connection loop against a deterministic socket-free fake."""
 from pathlib import Path
+import subprocess
+import sys
 import unittest
 import online_menu_test as menu
 ROOT = Path(__file__).resolve().parents[2]
@@ -7,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[2]
 class SlippiFallbackTest(unittest.TestCase):
     def test_ticket_parser_preserves_one_entry_per_remote(self):
         source = (ROOT / 'port/runtime/hle/slippi_net.cpp').read_text()
-        from yougame_console_wiring_test import body
+        from source_test_helpers import body
         helpers = source[source.index('static const json* json_member('):source.index('uint64_t time_us()')]
         parser = source[source.index('static Matchmaking::ParsedTicket parse_ticket('):source.index('bool Matchmaking::ingest_ticket(')]
         fixture = ('#include "slippi_net.h"\n#include "slippi_address.h"\n'
@@ -19,6 +21,39 @@ class SlippiFallbackTest(unittest.TestCase):
                    parser + '}\n' + (ROOT / 'port/tests/slippi_ticket_test.cpp').read_text())
         menu.OnlineMenuTest().compile_fixture('39-slippi-ticket', fixture, '-I', str(ROOT / 'port/runtime/host'))
 
+    def test_pad_seat_ownership(self):
+        self.run_receive_fixture()
+
+    @staticmethod
+    def run_receive_fixture(*defines):
+        source = (ROOT / 'port/runtime/hle/slippi_net.cpp').read_text()
+        packet = source[source.index('static std::string peer_key('):source.index('// Tests only (MELEE_TEST_MM_HOST')]
+        seat_check = menu.fixture.extract(source, 'NetplayClient::CheckPadSeat')
+        from source_test_helpers import body
+        sender = 'int NetplayClient::SenderPort(ENetPeer* peer) const {' + body(source, 'SenderPort') + '}\n'
+        start = source.index('    case NP_MSG_SLIPPI_PAD: {', source.index('void NetplayClient::OnData('))
+        dispatch = source[source.index('void NetplayClient::OnData('):start]
+        transport = source[source.index('void NetplayClient::OnTransportData('):source.index('void NetplayClient::OnData(')]
+        selections = source[source.index('void NetplayClient::WriteSelections('):source.index('std::unique_ptr<PlayerSelections> NetplayClient::ReadChatMessage(')]
+        handlers = source[start:source.index('    case NP_MSG_SLIPPI_CHAT_MESSAGE:', start)]
+        hash_start = source.index('    case NP_MSG_MU_SETUP_HASH: {', start)
+        handlers += source[hash_start:source.index('    case NP_MSG_MU_PICK_PREVIEW:', hash_start)]
+        fixture = (ROOT / 'port/tests/slippi_pad_seat_test.cpp').read_text()
+        fixture = fixture.replace('// PRODUCTION_RECEIVE', packet + seat_check + sender + selections + transport + dispatch + handlers + '''
+    case NP_MSG_MU_ARENA:
+    case NP_MSG_MU_PICK_PREVIEW:
+    case NP_MSG_MU_GECKO:
+    case NP_MSG_MU_WARMUP:
+      last_routed_message = mid;
+      break;
+    default:
+      break;
+  }
+}
+''')
+        menu.OnlineMenuTest().compile_fixture('slippi-pad-seat', fixture, '-I', str(ROOT / 'port/runtime/host'),
+                                              '-D_GLIBCXX_ASSERTIONS', *defines)
+
     def test_production_connect_loop(self):
         source = (ROOT / 'port/runtime/hle/slippi_net.cpp').read_text()
         start = source.index('void NetplayClient::ThreadFunc() {')
@@ -26,6 +61,7 @@ class SlippiFallbackTest(unittest.TestCase):
         loop = source[start:end] + '}\n'
         menu.OnlineMenuTest().compile_fixture('39-slippi-fallback', r'''
 #include "slippi_address.h"
+#include <string>
 #include <atomic>
 #include <vector>
 #include <map>
@@ -82,7 +118,12 @@ class NetplayClient {
  std::atomic<bool> player_active_[4]{};
  struct {struct {int player_idx=1;}remote[3];}match_info_;
  void* own_udp_ingress_=nullptr;
- void OnData(Packet&,ENetPeer*) {std::abort();}
+ void OnTransportData(const uint8_t*,size_t,ENetPeer*) {std::abort();}
+ bool in_room_=false;
+ struct {std::string proof;} room_;
+ Packet* RoomPacket() {std::abort();}
+ void Send(Packet&) {std::abort();}
+ int RoomVerified() {std::abort();}
  void SendBuild() {++builds;}
  void ThreadFunc();
 };
@@ -112,4 +153,13 @@ int main() {
 }
 ''')
 
-if __name__ == '__main__': unittest.main()
+if __name__ == '__main__':
+    if len(sys.argv) == 2 and sys.argv[1] in ('--duplicate-timing', '--retired-peer'):
+        macro = 'CHECK_DUPLICATE_TIMING' if sys.argv[1] == '--duplicate-timing' else 'CHECK_RETIRED_PEER'
+        try:
+            SlippiFallbackTest.run_receive_fixture('-D' + macro)
+        except subprocess.CalledProcessError as error:
+            # Distinguish the fixture's negative assertion from compilation and launch problems.
+            sys.exit(1 if len(error.cmd) == 1 and error.returncode == 1 else 2)
+    else:
+        unittest.main()

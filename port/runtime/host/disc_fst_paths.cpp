@@ -44,28 +44,10 @@ bool visit_files(const std::vector<uint8_t>& fst, File visit) {
 }
 }  // namespace
 
-bool path_by_offset(const std::vector<uint8_t>& fst, uint32_t offset, std::string* path) {
-  bool found = false;
-  const bool valid = visit_files(fst, [&](const std::string& name, uint32_t start) {
-    if (start != offset) return true;
-    if (path) *path = name;
-    found = true;
-    return false;
+bool visit_paths(const std::vector<uint8_t>& fst, PathVisitor visit, void* user) {
+  return visit && visit_files(fst, [visit, user](const std::string& path, uint32_t start) {
+    return visit(user, path.c_str(), start) != 0;
   });
-  return valid && found;
 }
 
-bool music_paths(const std::vector<uint8_t>& fst, std::vector<std::string>* paths) {
-  if (!paths) return false;
-  paths->clear();
-  const bool valid = visit_files(fst, [&](const std::string& name, uint32_t) {
-    if (name.rfind("/audio/", 0) == 0 && name.size() >= 4 &&
-        name.compare(name.size() - 4, 4, ".hps") == 0)
-      paths->push_back(name);
-    return true;
-  });
-  if (!valid) { paths->clear(); return false; }
-  std::sort(paths->begin(), paths->end());
-  return true;
-}
 }  // namespace host::disc_fst

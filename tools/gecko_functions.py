@@ -22,23 +22,23 @@ which native functions may be overwritten that way:
 Output (generated, do not edit): sourceport/game/shim/mu_gecko_functions.inc, one line per function:
 MU_GECKO_FN(console address, native name, return kind) with return kind 0 void, 1 integer of
 1/2/4 bytes (bytes in bits 4-7), 2 pointer. A Linux library is checked the same way (--linux
-writes the Linux table: GCC there decides its own inlining).
+writes the Linux table and --mac writes the arm64 Mac table: GCC decides its own inlining).
 
-Usage: python tools/gecko_functions.py [--check] [--linux] DEBUGFILE [DEBUGFILE...]
+Usage: python tools/gecko_functions.py [--check] [--linux | --mac] DEBUGFILE [DEBUGFILE...]
 Takes minutes per file (the debug information is large); run it after a decomp update.
 """
 
 import argparse
+import hashlib
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 SYMBOLS = REPO / "sourceport" / "extern" / "melee" / "config" / "GALE01" / "symbols.txt"
-OUT = {False: REPO / "sourceport" / "game" / "shim" / "mu_gecko_functions.inc",
-       True: REPO / "sourceport" / "game" / "shim" / "mu_gecko_functions_linux.inc"}
-OBJDUMP_WIN = Path("C:/Users/Chandler/toolchains/winlibs-gcc-15.3/mingw64/bin/objdump.exe")
+OUT = REPO / "sourceport" / "game" / "shim"
 
 DIE = re.compile(r"^\s*<(\d+)><([0-9a-f]+)>: Abbrev Number: (\d+)(?: \((DW_TAG_\w+)\))?")
 ATTR = re.compile(r"^\s*<[0-9a-f]+>\s+(DW_AT_\w+)\s*:\s*(.*)$")
@@ -161,7 +161,7 @@ def type_class(types, ref, depth=0):
     return ("agg", 0)
 
 
-def eligible(path, objdump):
+def eligible(path, objdump, min_size):
     types, subs, inlined = read_dwarf(path, objdump)
     # Names that have an inlined instance anywhere, through the abstract DIE or its declaration.
     def root(off, seen=0):
@@ -209,7 +209,7 @@ def eligible(path, objdump):
             why = "param type"
         elif ret[0] not in ("void", "int", "bool", "ptr") or (ret[0] == "int" and ret[1] == 8):
             why = "return type"
-        elif not isinstance(a.get("DW_AT_high_pc"), int) or a["DW_AT_high_pc"] < 6:
+        elif not isinstance(a.get("DW_AT_high_pc"), int) or a["DW_AT_high_pc"] < min_size:
             why = "too short"
         if why:
             refused[name] = why
@@ -225,13 +225,11 @@ def eligible(path, objdump):
     return out, refused
 
 
-def clone_bases(path):
+def clone_bases(path, objdump):
     """Functions GCC specialised (name.constprop.N, name.isra.N, name.part.N): from the symbol table."""
-    nm = OBJDUMP_WIN.with_name("nm.exe") if OBJDUMP_WIN.exists() else "nm"
-    try:
-        text = subprocess.run([str(nm), str(path)], capture_output=True, text=True, errors="replace").stdout
-    except OSError:
-        return set()
+    dumper = Path(objdump)
+    nm = dumper.with_name(dumper.name.replace("objdump", "nm"))
+    text = subprocess.check_output([str(nm), str(path)], text=True, errors="replace")
     bases = set()
     for line in text.splitlines():
         sym = line.split()[-1] if line.split() else ""
@@ -249,18 +247,26 @@ def console_functions():
     return out
 
 
-def eligible_cached(f, objdump):
+def eligible_cached(f, objdump, min_size):
     """eligible() and the clones, kept beside the debug file until it changes (the read takes minutes)."""
     import json
     cache = Path(str(f) + ".gecko-functions.json")
-    mtime = Path(f).stat().st_mtime
+    def digest(path):
+        with open(path, "rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+    tool = Path(shutil.which(objdump) or objdump)
+    inputs = [digest(p) for p in (f, tool, tool.with_name(tool.name.replace("objdump", "nm")), __file__)]
     if cache.exists():
-        d = json.loads(cache.read_text())
-        if d.get("mtime") == mtime and d.get("format") == 2:
-            return d["ok"], d["refused"], set(d["clones"])
-    ok, refused = eligible(f, objdump)
-    clones = clone_bases(f)
-    cache.write_text(json.dumps({"format": 2, "mtime": mtime, "ok": ok, "refused": refused, "clones": sorted(clones)}))
+        try:
+            d = json.loads(cache.read_text())
+            if d.get("inputs") == inputs and d.get("min_size") == min_size:
+                return d["ok"], d["refused"], set(d["clones"])
+        except (ValueError, KeyError):
+            pass
+    ok, refused = eligible(f, objdump, min_size)
+    clones = clone_bases(f, objdump)
+    cache.write_text(json.dumps({"inputs": inputs, "min_size": min_size,
+                                 "ok": ok, "refused": refused, "clones": sorted(clones)}))
     return ok, refused, clones
 
 
@@ -268,8 +274,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("debug_files", nargs="+")
     ap.add_argument("--check", action="store_true")
-    ap.add_argument("--linux", action="store_true")
-    ap.add_argument("--objdump", default=str(OBJDUMP_WIN) if OBJDUMP_WIN.exists() else "objdump")
+    ap.add_argument("--output", type=Path, help="stage a candidate list outside the tracked sources")
+    platform = ap.add_mutually_exclusive_group()
+    platform.add_argument("--linux", dest="suffix", action="store_const", const="_linux")
+    platform.add_argument("--mac", dest="suffix", action="store_const", const="_mac")
+    ap.set_defaults(suffix="")
+    ap.add_argument("--objdump", default="objdump")
     args = ap.parse_args()
     console = console_functions()
     keep = None
@@ -278,7 +288,9 @@ def main():
     # are given for a release: AVX2 and SSE2), then combined in the order given.
     from concurrent.futures import ProcessPoolExecutor
     with ProcessPoolExecutor(max_workers=max(1, len(args.debug_files))) as pool:
-        results = list(pool.map(eligible_cached, args.debug_files, [args.objdump] * len(args.debug_files)))
+        min_size = 12 if args.suffix == "_mac" else 6
+        results = list(pool.map(eligible_cached, args.debug_files,
+                                [args.objdump] * len(args.debug_files), [min_size] * len(args.debug_files)))
     for f, (ok, refused, clones) in zip(args.debug_files, results):
         ok = {n: k for n, k in ok.items() if n not in clones}
         for n in clones:
@@ -294,11 +306,16 @@ def main():
             " * Return kind: 0x00 void, 0x02 pointer, 0x11/0x21/0x41 an integer of 1, 2 or 4 bytes, 0x19 bool. */"]
     text += [f"MU_GECKO_FN(0x{addr:08X}u, {name}, 0x{kind:02X})" for addr, name, kind in rows]
     body = "\n".join(text) + "\n"
-    out = OUT[args.linux]
+    out = args.output or OUT / f"mu_gecko_functions{args.suffix}.inc"
+    if not rows:
+        raise SystemExit("no eligible Gecko functions, check the debug files and toolchain")
     if args.check:
         current = out.read_text(encoding="utf-8") if out.exists() else ""
         # A function listed now must still be eligible: the reverse (a new eligible one) is fine.
         listed = set(re.findall(r"MU_GECKO_FN\(0x[0-9A-F]+u, (\w+),", current))
+        if not listed:
+            print(f"no functions listed in {out}")
+            return 1
         lost = sorted(listed - set(keep))
         if lost:
             print("no longer safe to overwrite: " + ", ".join(f"{n} ({reasons.get(n, '?')})" for n in lost[:40]))

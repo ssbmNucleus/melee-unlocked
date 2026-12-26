@@ -2,6 +2,7 @@
 // the orthographic matrix puts every point where the game's perspective camera puts it, and depth
 // keeps its order and its near and far ends.
 #include "gx_shader.h"
+#include "border_art.h"
 
 #include <cmath>
 #include <cstdio>
@@ -33,10 +34,31 @@ void perspective_matrix(const float p[6], float m[16]) {
 }  // namespace
 
 int main() {
+  gx::Frame css;
+  css.scene_major = 2;
+  css.draws.resize(9);
+  for (unsigned i = 0; i < 9; ++i) css.commands.push_back({gx::FrameCommand::Draw, i});
+  css.draws[8].textures[1].used = true;
+  using namespace gx::border_art;
+  check(css_scene(css) && css_foreground(css) == &css.draws[8], "video behind player cards");
+  css.draws[7].textures[0].used = true;
+  check(!css_foreground(css), "no video over early UI");
+  css.scene_major = 8;
+  check(css_scene(css), "online character select");
+  for (int minor : {1, 2, 4}) {
+    css.scene_minor = minor;
+    check(!css_scene(css), "no video on stage select, in matches or on the VS splash");
+  }
+  css.scene_major = 5; css.scene_minor = 0;
+  check(!css_scene(css), "All-Star fight");
+  css.scene_minor = 0x70;
+  check(css_scene(css), "All-Star character select");
+  css.scene_major = 1; css.scene_minor = 0;
+  check(!css_scene(css), "no video on main menu");
   struct Case { float fov, aspect, n, f, sx, sy, d; } cases[] = {
       {30.0f, 73.0f / 60.0f, 10.0f, 20000.0f, 0.0f, 0.0f, 150.0f},
       {45.0f, 73.0f / 60.0f, 1.0f, 65535.0f, 0.1f, -0.05f, 420.0f},
-      {18.0f, 4.0f / 3.0f, 50.0f, 5000.0f, -0.2f, 0.0f, 900.0f},
+      {18.0f, 16.0f / 9.0f, 50.0f, 5000.0f, -0.2f, 0.0f, 900.0f},
   };
   for (const auto& c : cases) {
     float p[6], persp[16], ortho[16];

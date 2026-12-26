@@ -20,8 +20,8 @@ int mu_match_request(int* stage, int* kind, int* cpu, int* level, int* costume,
     const MuMatchOverride* over;
     int i;
 
-    if (mu_host->version < 2 || mu_host->match_override == NULL) {
-        return 0;   /* an older host: nothing to force */
+    if (mu_host->match_override == NULL) {
+        return 0;   /* the host left the slot empty: nothing to force */
     }
     over = mu_host->match_override();
     if (over == NULL) {
@@ -42,11 +42,22 @@ int mu_match_request(int* stage, int* kind, int* cpu, int* level, int* costume,
     return 1;
 }
 
+int mu_boot_match_requested(void)
+{
+    const MuMatchOverride* over = mu_host->match_override ? mu_host->match_override() : NULL;
+    return over != NULL && over->boot;
+}
+
+void mu_boot_match_refused(void)
+{
+    mu_host->stop(MU_STOP_EXIT, MU_STOP_BOOT_MATCH_REFUSED);
+}
+
 /* --rng-seed (M7 lockstep parity): the seed is set at the first in-match setup RNG boundary,
  * immediately before it_8026D018 draws the ambient item-spawn delay. The previous first-frame
  * hook ran after this gameplay-affecting draw, leaving it uncontrolled. Mark the scripted input
  * origin separately at the first GS_VS frame so match-relative inputs keep their established
- * meaning. A pre-version-3 host leaves both callbacks NULL.
+ * meaning. An empty slot leaves that callback unused.
  *
  * The actual write through HSD_RandSeedPtr happens in mu_apply_seed (mu_snapshot.c): that file
  * already includes the game's random.h, and random.h drags in Runtime/platform.h, whose ssize_t
@@ -54,10 +65,11 @@ int mu_match_request(int* stage, int* kind, int* cpu, int* level, int* costume,
  * translation unit (the same reason mu_entry.c keeps game headers out of itself). This function
  * stays the ABI side, with no game headers, exactly like mu_match_request above it. */
 void mu_apply_seed(uint32_t seed);
+static int boot_input_started;
 
 void mu_rng_seed_request(void)
 {
-    if (mu_host->version >= 3 && mu_host->rng_seed_override != NULL) {
+    if (mu_host->rng_seed_override != NULL) {
         uint32_t seed = 0;
         int32_t has_value = 0;
         mu_host->rng_seed_override(&seed, &has_value);
@@ -70,7 +82,13 @@ void mu_rng_seed_request(void)
 
 void mu_seed_request(void)
 {
-    if (mu_host->version >= 3 && mu_host->mark_match_start != NULL) {
+    if (!boot_input_started && mu_host->mark_match_start != NULL) {
         mu_host->mark_match_start();
     }
+}
+
+void mu_boot_match_mark_input_start(void)
+{
+    mu_seed_request();
+    boot_input_started = 1;
 }

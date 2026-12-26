@@ -5,11 +5,12 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "port/recomp"))
-from gecko import load_ini, generate_gct
+sys.path.insert(0, str(ROOT / "tools"))
+from gecko import codes_from_lines, load_ini, generate_gct
+from general_ini import general_ini_bytes
 
 
-# Where the recompiled build's game places Slippi's code table (recomp.py --gct-base).
+# Where the game places Slippi's code table (the address the old Static Recomp was translated for).
 GCT_BASE = 0x8065CC80
 
 
@@ -52,6 +53,19 @@ def online_codes():
     return bytes(body)
 
 
+def offline_codes():
+    """The Gecko list the host records in an offline match: the bundled Required: General Codes and
+    Recommended: Lagless FoD as the ini writes them, and the terminator. It has no Slippi Recording
+    code, which Slippi includes in its recordings."""
+    names = {"Required: General Codes", "Recommended: Lagless FoD"}
+    selected = [c for c in codes_from_lines(general_ini_bytes().decode("utf-8").splitlines(True))
+                if c.name in names]
+    if {c.name for c in selected} != names:
+        raise SystemExit("native recording code set is incomplete")
+    data = b"".join(struct.pack(">II", a, b) for code in selected for a, b in code.codes)
+    return data + struct.pack(">II", 0xFF000000, 0)
+
+
 def c_array(name, data):
     lines = ["static const unsigned char %s[] = {" % name]
     lines += ["  " + ",".join(f"0x{b:02X}" for b in data[i:i+16]) + ","
@@ -65,13 +79,7 @@ def main():
     ap.add_argument("output", type=Path)
     ap.add_argument("--dump-online", type=Path, help="also write the online list as raw bytes")
     args = ap.parse_args()
-    names = {"Required: General Codes", "Recommended: Lagless FoD"}
-    selected = [c for c in load_ini(ROOT / "port/slippi_sys_general/GameSettings/GALE01r2.ini")
-                if c.name in names]
-    if {c.name for c in selected} != names:
-        raise SystemExit("native recording code set is incomplete")
-    data = b"".join(struct.pack(">II", a, b) for code in selected for a, b in code.codes)
-    data += struct.pack(">II", 0xFF000000, 0)
+    data = offline_codes()
     lines = ["// Replay metadata only. Source never installs or executes these bytes.",
              "// native_recording_codes: the bundled Slippi General Codes and Lagless FoD (offline).",
              "// native_online_recording_codes: the code table of an online match, as recorded.",

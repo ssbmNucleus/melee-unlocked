@@ -7,6 +7,7 @@ All instances are muted, hidden, isolated, and run sequentially.
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -56,7 +57,7 @@ def merge(paths, output):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--iso', type=Path)
-    ap.add_argument('--exe', type=Path, default=ROOT / 'build-review/port/Release/melee_port.exe')
+    ap.add_argument('--exe', type=Path, default=ROOT / 'build-host/port/Release/melee_source.exe')
     ap.add_argument('--manifest', type=Path)
     ap.add_argument('--out', type=Path, default=ROOT / 'reports/recipe-collection')
     ap.add_argument('--merge', type=Path, nargs='+', help='merge existing caches without launching the game')
@@ -86,13 +87,15 @@ def main():
         run_dir.mkdir(exist_ok=True)
         isolated = Path(tempfile.mkdtemp(prefix='state-', dir=run_dir))
         command = [str(args.exe.resolve()), '--iso', str(args.iso.resolve()),
-                   '--volume', '0', '--hidden', '--fast', '--frame-mode', 'off', '--dlss', 'off',
+                   '--volume', '0', '--hidden', '--fast', '--frame-mode', 'off',
                    '--time-base', '1', '--frames', str(frames), '--script', str(script),
                    '--shader-cache', str(run_dir / 'cache'), '--log-file', str(run_dir / 'port.log'),
+                   '--settings-path', str(isolated / 'settings.ini'),
                    '--card-dir', str(isolated / 'cards'),
                    '--user-dir', str(isolated / 'User'), '--replay-dir', str(run_dir / 'replays')]
         with (run_dir / 'process.log').open('w') as log:
-            subprocess.run(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, check=True,
+            subprocess.run(command, cwd=ROOT, env=dict(os.environ, MELEE_AGENT_COPY="1"),
+                           stdout=log, stderr=subprocess.STDOUT, check=True,
                            timeout=args.timeout, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         cache = run_dir / 'cache/recipes.bin'
         caches.append(cache)

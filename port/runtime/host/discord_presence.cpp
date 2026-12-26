@@ -11,7 +11,11 @@
 // speaks the published protocol itself. See scratchpad/discord_invite_design.md.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "discord_presence.h"
-#include "host.h"
+#include "host_events.h"
+#include "host_log.h"
+#include <atomic>
+#include <string>
+#include "product_identity.h"   // kDiscordAppId, the only application id used
 #include <windows.h>
 #include <nlohmann/json.hpp>
 #include <chrono>
@@ -39,7 +43,7 @@ constexpr uint32_t FRAME_MAX = 64 * 1024;  // larger than Discord ever sends; an
 
 std::mutex g_mutex;                        // guards everything below except the atomics
 std::condition_variable g_wake;
-std::string g_app_id, g_status = "Off", g_join_code;
+std::string g_status = "Off", g_join_code;
 // The most recent invite, kept for the on-screen notice. Separate from g_join_code because that
 // one is consumed by the Direct code list the moment the game asks for it, which would leave
 // nothing to show.
@@ -134,12 +138,12 @@ json activity_json(const Presence& p) {
   // The picture beside the presence. Discord looks the name up in the application's Rich Presence
   // art assets, so it stays blank until an asset called this is uploaded there; sending it costs
   // nothing meanwhile.
-  activity["assets"] = {{"large_image", "melee_unlocked"}, {"large_text", "Melee Unlocked"}};
+  activity["assets"] = {{"large_image", product::kWireName}, {"large_text", product::kName}};
   const bool has_party = p.party_size > 0 && p.party_max >= p.party_size;
   if (has_party) {
     // The party id only has to be stable and unique to this player; their own connect code is both,
     // and shows nothing the presence does not already show.
-    activity["party"] = {{"id", "melee-unlocked-" + (p.join_code.empty() ? std::string("solo") : p.join_code)},
+    activity["party"] = {{"id", std::string(product::kWireName) + "-" + (p.join_code.empty() ? std::string("solo") : p.join_code)},
                          {"size", json::array({p.party_size, p.party_max})}};
   }
   // A Join button is only useful while there is room, and the secret is only ever a connect code:
@@ -248,7 +252,6 @@ Pump handle_frames(HANDLE pipe, Reader& reader) {
       set_status("Discord refused the request: " + (text.empty() ? std::string("check the application ID") : text));
       return Pump::Refused;
     }
-#ifndef MELEE_NO_SLIPPI   // that build publishes no join secret and has no Direct menu for one to go to
     if (evt == "ACTIVITY_JOIN" && has_data) {
       const std::string secret = str_field(*data, "secret");
       if (!valid_connect_code(secret)) {
@@ -269,7 +272,6 @@ Pump handle_frames(HANDLE pipe, Reader& reader) {
       set_status(mine.empty() ? "Join received from " + secret + ". Open Online > Direct to use it."
                               : "Joining " + secret + ". Open Online > Direct; your code " + mine + " is on the clipboard for them.");
     }
-#endif
   }
   return reader.bad || reader.closed ? Pump::Drop : Pump::Ok;
 }
@@ -279,8 +281,7 @@ void worker() {
   HANDLE pipe = INVALID_HANDLE_VALUE;
   uint64_t next_connect_ms = 0, last_update_ms = 0, nonce = 1;
   std::string last_activity;
-  std::string app_id;
-  { std::lock_guard<std::mutex> lk(g_mutex); app_id = g_app_id; }
+  const std::string app_id = product::kDiscordAppId;
 
   while (!should_quit()) {
     if (pipe == INVALID_HANDLE_VALUE) {
@@ -292,16 +293,12 @@ void worker() {
           last_activity.clear();
           last_update_ms = 0;
           host::log("discord: connected to the Discord client");
-#ifdef MELEE_NO_SLIPPI
-          set_status("Connected. Friends can see Melee Unlocked.");
-#else
-          set_status("Connected. Friends can see Melee Unlocked and press Join.");
-#endif
+          set_status(std::string("Connected. Friends can see ") + product::kName + " and press Join.");
         } else if (should_quit()) {
           // stopping; leave the status alone
         } else if (!result.refusal.empty()) {
           host::log("discord: the Discord client rejected application ID %s: %s", app_id.c_str(), result.refusal.c_str());
-          set_status("Discord rejected the Application ID (" + result.refusal + "). Check it at discord.com/developers/applications.");
+          set_status("Discord rejected this build's application (" + result.refusal + ").");
         } else if (result.saw_pipe) {
           set_status("Discord is running but did not answer. Trying again every 15 seconds.");
         } else {
@@ -349,7 +346,7 @@ void worker() {
 }
 
 // What Discord's own discord-rpc calls Discord_Register: a discord-<application id> URL protocol
-// under the current user pointing at this game's launcher. Discord's "Ask to Join" is only offered
+// under the current user pointing at this program. Discord's "Ask to Join" is only offered
 // on a machine where the application is registered this way; without it the friend's client says
 // the game is not detected, whether or not the game is running. Current user only, no elevation.
 void register_launch(const std::string& application_id) {
@@ -359,12 +356,7 @@ void register_launch(const std::string& application_id) {
   // freedesktop way of doing what the registry keys below do on Windows.
   if (!GetModuleFileNameW(nullptr, self, MAX_PATH)) return;
   {
-    std::string exe_path(self, self + std::wcslen(self));
-    const size_t cut = exe_path.find_last_of('/');
-    if (cut != std::string::npos) {
-      const std::string launcher = exe_path.substr(0, cut + 1) + "MeleeUnlocked";
-      if (std::filesystem::exists(launcher)) exe_path = launcher;
-    }
+    const std::string exe_path(self, self + std::wcslen(self));
     const char* data = std::getenv("XDG_DATA_HOME");
     const char* home = std::getenv("HOME");
     if (!data && !home) return;
@@ -375,8 +367,8 @@ void register_launch(const std::string& application_id) {
     const std::string scheme = "discord-" + application_id;
     const std::filesystem::path entry = dir / (scheme + ".desktop");
     if (FILE* f = std::fopen(entry.c_str(), "w")) {
-      std::fprintf(f, "[Desktop Entry]\nType=Application\nName=Melee Unlocked\nNoDisplay=true\nExec=\"%s\" %%u\n"
-                      "MimeType=x-scheme-handler/%s;\n", exe_path.c_str(), scheme.c_str());
+      std::fprintf(f, "[Desktop Entry]\nType=Application\nName=%s\nNoDisplay=true\nExec=\"%s\" %%u\n"
+                      "MimeType=x-scheme-handler/%s;\n", product::kName, exe_path.c_str(), scheme.c_str());
       std::fclose(f);
       const std::string cmd = "xdg-mime default '" + scheme + ".desktop' 'x-scheme-handler/" + scheme + "' >/dev/null 2>&1";
       if (std::system(cmd.c_str()) != 0) host::log("discord: could not register the %s:// handler with xdg-mime", scheme.c_str());
@@ -385,12 +377,7 @@ void register_launch(const std::string& application_id) {
   }
 #else
   if (!GetModuleFileNameW(nullptr, self, MAX_PATH)) return;
-  std::wstring exe = self;
-  const size_t slash = exe.find_last_of(L"\\/");
-  if (slash != std::wstring::npos) {
-    const std::wstring launcher = exe.substr(0, slash + 1) + L"melee_unlocked.exe";
-    if (GetFileAttributesW(launcher.c_str()) != INVALID_FILE_ATTRIBUTES) exe = launcher;
-  }
+  const std::wstring exe = self;
   std::wstring id(application_id.begin(), application_id.end());
   const std::wstring key = L"Software\\Classes\\discord-" + id;
   const std::wstring command = L"\"" + exe + L"\" \"%1\"";
@@ -415,10 +402,7 @@ void register_launch(const std::string& application_id) {
 
 }  // namespace
 
-void configure(const std::string& application_id) {
-  std::lock_guard<std::mutex> lk(g_mutex);
-  g_app_id = application_id;
-}
+bool available() { return product::kDiscordAppId[0] != 0; }
 
 void enable(bool on) {
   if (!on) {
@@ -429,14 +413,13 @@ void enable(bool on) {
     return;
   }
   if (g_enabled.load(std::memory_order_acquire)) return;
-  std::string id;
-  { std::lock_guard<std::mutex> lk(g_mutex); id = g_app_id; }
-  if (!id.empty()) register_launch(id);
-  if (id.empty()) {
-    host::log("discord: presence is on but no application ID is set; staying off");
-    set_status("No application ID. Create one at discord.com/developers/applications and paste it here.");
+  if (!available()) {
+    // No application of this program's own yet (product_identity.h): nothing is registered, no pipe opened.
+    host::log("discord: this build has no Discord application; presence stays off");
+    set_status("Not available in this build.");
     return;
   }
+  register_launch(product::kDiscordAppId);
   if (g_thread.joinable()) g_thread.join();     // a previous run that has already stopped
   {
     std::lock_guard<std::mutex> lk(g_mutex);

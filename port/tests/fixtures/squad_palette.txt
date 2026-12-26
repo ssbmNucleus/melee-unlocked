@@ -1,0 +1,34 @@
+# P1 takes all four Fox colors. P2 tries Fox, then tries again without moving after P1 frees color 3.
+150 B
+200
+260 B
+266
+340 DD
+346
+410 A
+416
+490 A
+496
+@scene 2:0
+90 Z
+92
+110 A
+110 p=2 A
+112
+112 p=2
+170 A
+172
+220 A
+222
+270 A
+272
+295 p=2 Z
+297 p=2
+310 p=2 A
+312 p=2
+320 X
+322
+340 p=2 A
+342 p=2
+370 p=2 A
+372 p=2

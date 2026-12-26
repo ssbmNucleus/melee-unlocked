@@ -17,6 +17,30 @@
 typedef __UINT32_TYPE__ mu_u32;
 typedef __UINTPTR_TYPE__ mu_uptr;
 
+#ifdef MU_NATIVE_MAC_ARM64
+#define MU_NATIVE_ADDRESS_BIAS 0x7000000000ull
+#else
+#define MU_NATIVE_ADDRESS_BIAS 0ull
+#endif
+
+/* The arm64 Mac maps the game above Darwin's reserved ranges. Packed game
+ * addresses still carry the same 32 bits on every platform. Temporary disc
+ * descriptors on the game thread's stack use words outside the game window. */
+static inline mu_uptr mu_address_from_word(mu_u32 word)
+{
+#ifdef MU_NATIVE_MAC_ARM64
+    if ((word >= 0x80000000u && word < 0x86000000u) ||
+        (word >= 0xE0000000u && word < 0xE0004000u))
+        return MU_NATIVE_ADDRESS_BIAS + word;
+    if (word) {
+        mu_uptr stack;
+        __asm__ ("mov %0, sp" : "=r"(stack));
+        return (stack & ~((mu_uptr) 0xFFFFFFFFu)) + word;
+    }
+#endif
+    return word;
+}
+
 #define DISC_STRUCT __attribute__((scalar_storage_order("big-endian")))
 
 /* A pointer slot inside disc data. The archive loader relocates it to a real address, and MEM1 and
@@ -25,8 +49,8 @@ typedef __UINTPTR_TYPE__ mu_uptr;
  * the pointed-to type so DP() can hand back a typed pointer (it adds no size, and packed/aligned(4)
  * keep it from raising the slot's alignment to 8). */
 #define DISC_PTR(T) union __attribute__((packed, aligned(4), scalar_storage_order("big-endian"))) { mu_u32 raw; T* type_[0]; }
-#define DP(slot) ((__typeof__((slot).type_[0])) (mu_uptr) (slot).raw)
-#define DISC_GET(T, slot) ((T*) (mu_uptr) (slot).raw)
+#define DP(slot) ((__typeof__((slot).type_[0])) mu_address_from_word((slot).raw))
+#define DISC_GET(T, slot) ((T*) mu_address_from_word((slot).raw))
 #define DISC_SET(slot, ptr) ((slot).raw = mu_addr32(ptr))
 #define DISC_NULL(slot) ((slot).raw == 0)
 /* A slot the decompilation types as a pointer (UNK_T) but the game uses as a 32-bit number. */
@@ -44,7 +68,7 @@ static inline mu_u32 mu_addr32_checked(const void* ptr, const char* file, int li
 {
     mu_uptr value = (mu_uptr) ptr;
 #ifndef NDEBUG
-    if (value >> 32) {
+    if (mu_address_from_word((mu_u32) value) != value) {
         mu_addr32_failed(ptr, file, line);
     }
 #endif
@@ -55,7 +79,13 @@ static inline mu_u32 mu_addr32_checked(const void* ptr, const char* file, int li
 /* A 32-bit word that holds an address, widened for a cast to a pointer. The game keeps addresses in
  * s32 and int words all over; they all have bit 31 set here, and a signed word would come back
  * sign-extended. tools/cast_census.py --fix puts this on every narrow int-to-pointer cast. */
-#define MU_Z(x) ((mu_uptr) (mu_u32) (x))
+#define MU_Z(x) mu_address_from_word((mu_u32) (x))
+
+/* The data blocks of the archives the game parsed lately (shim/mu_data_guard.c). A loader bounds a
+ * count or an offset it reads from a file by the bytes of the block holding the data that follow
+ * it: mu_archive_room(p), or 0 when p is in no block noted lately (then only count checks apply). */
+void mu_archive_note_block(const void* data, mu_u32 size);
+mu_u32 mu_archive_room(const void* p);
 #define MU_ADDR32(ptr) mu_addr32(ptr)
 
 /* Elements of a scalar array reached through a pointer: f32* weights becomes be_f32* weights. */

@@ -1,5 +1,26 @@
 /* Shared native predictor, included by mu_online.c and the window-free rollback harness.
  * Slippi policy stays on its original branches; console compares every controller field. */
+static const u8* confirmed_pad(int count, int offset)
+{
+    const u8* rxb = mu_online.rxb;
+    if (offset < RXB_INPUTS_COUNT) {
+        return muw_online_inputs_rx_pads(rxb, count, offset);
+    }
+    if (offset == RXB_INPUTS_COUNT) {
+        unsigned int p = RXB_EARLY;
+        for (int r = 0; r < REMOTES; ++r) {
+            if (p >= mu_online.rxb_size || rxb[p] > EARLY_MAX) {
+                return NULL;
+            }
+            p += 1 + rxb[p] * EARLY_ENTRY;
+        }
+        if (p + RXB_OLDEST_BYTES <= mu_online.rxb_size && (rxb[p] & (1u << count))) {
+            return rxb + p + 1 + count * PAD_SIZE;
+        }
+    }
+    return NULL;
+}
+
 /* Section 10. *predicted_players gets a bit per remote index whose pad for this frame was kept as a
  * prediction (REG_PREDICTED_PLAYERS, for section 11). */
 static int load_opponent_inputs(PADStatus* stat, int frame, int predicting_allowed, unsigned int* predicted_players)
@@ -9,15 +30,24 @@ static int load_opponent_inputs(PADStatus* stat, int frame, int predicting_allow
     *predicted_players = 0;
     for (count = 0; count < REMOTES; count++, remote_port++) {
         int latest;
-        const u8* slots = rxb + RXB_OPNT_INPUTS + count * RXB_INPUTS_COUNT * PAD_SIZE;
+        const u8* slots = muw_online_inputs_rx_pads(rxb, count, 0);
         const u8* src = slots;   /* entry k is the pad of frame (latest - k) */
         if (remote_port == mu_online.local_index) {
             remote_port++;
         }
-        latest = (int) be32(rxb + RXB_OPNT_FRAME_NUMS + 4 * count);
+        if (count >= muw_online_inputs_rx_remote_count(rxb)) {
+            memset(&stat[remote_port], 0, sizeof stat[remote_port]);
+            continue;
+        }
+        latest = muw_online_inputs_rx_latest_frame(rxb, count);
         if (latest - frame >= 0) {
-            src = slots + (latest - frame) * PAD_SIZE;
-        } else if (predicting_allowed && (mu_online.console_active || frame >= START_SYNC_FRAME - mu_online.delay) &&
+            src = confirmed_pad(count, latest - frame);
+            if (src == NULL) {
+                memset(&stat[remote_port], 0, sizeof stat[remote_port]);
+                have_all = 0;
+                continue;
+            }
+        } else if (predicting_allowed && frame >= START_SYNC_FRAME - mu_online.delay &&
                    !mu_online.game_over)
         {
             /* Predicting (Slippi 3.7.0): the host's pad for this frame among the frames after the
@@ -30,9 +60,8 @@ static int load_opponent_inputs(PADStatus* stat, int frame, int predicting_allow
             u8 w = mu_online.predicted_write[count];
             const u8* early = early_pad(count, frame, latest);
             have_all = 0;
-            /* Console rollback fills no host predictions: it keeps predicting the latest pad. */
-            if (!mu_online.console_active && ahead < RXB_INPUTS_COUNT) {
-                src = rxb + RXB_OPNT_PREDICTED_INPUTS + count * RXB_INPUTS_COUNT * PAD_SIZE + ahead * PAD_SIZE;
+            if (ahead < RXB_INPUTS_COUNT) {
+                src = muw_online_inputs_rx_predicted_pads(rxb, count, ahead);
             }
             if (early != NULL) {
                 src = early;
@@ -54,12 +83,6 @@ static int load_opponent_inputs(PADStatus* stat, int frame, int predicting_allow
         }
         if (remote_port < 4) {
             wire_to_pad(&stat[remote_port], src);
-            /* A slot with no player has no pad to load, and on the oldest frame of the longest
-             * rollback the index above runs past its inputs. Section 11 reads every slot's RNG
-             * bits, so these stay zero. Console rollback has no RNG bits: its analog A is real. */
-            if (!mu_online.console_active && count >= rxb[RXB_OPNT_COUNT]) {
-                stat[remote_port].analogA = 0;
-            }
         }
     }
     if (have_all) {
@@ -173,7 +196,6 @@ static void record_used_pads(const PADStatus* stat, int frame, int confirmed)
 static int pads_differ(const u8* a, const u8* b)
 {
     int t;
-    if (mu_online.console_active) return memcmp(a, b, 11) != 0;
     if ((a[0] & 0x1F) != (b[0] & 0x1F) || (a[1] & 0x7F) != (b[1] & 0x7F) || memcmp(a + 2, b + 2, 4) != 0) {
         return 1;
     }
@@ -197,18 +219,19 @@ static int early_trace_on(void)
 {
     static int value = -1;
     if (value < 0) {
-        const char* v = getenv("MELEE_EARLY_TRACE");
+        const char* v = mu_test_getenv("MELEE_EARLY_TRACE");
         value = v != NULL && v[0] == '1';
     }
     return value;
 }
 
-/* MELEE_EARLY_ROLLBACK=1 turns it on; off by default (it adds rollbacks of its own). */
+/* MELEE_EARLY_ROLLBACK=1 turns it on; off by default (it adds rollbacks of its own). A test switch
+ * (mu_test_getenv): a public build never reads it. */
 static int early_rollback_on(void)
 {
     static int value = -1;
     if (value < 0) {
-        const char* v = getenv("MELEE_EARLY_ROLLBACK");
+        const char* v = mu_test_getenv("MELEE_EARLY_ROLLBACK");
         value = v != NULL && v[0] == '1';
     }
     return value;
@@ -258,7 +281,7 @@ static int early_rb_any(void)
 {
     static int value = -1;
     if (value < 0) {
-        const char* v = getenv("MELEE_EARLY_RB_ANY");
+        const char* v = mu_test_getenv("MELEE_EARLY_RB_ANY");
         value = v != NULL && v[0] == '1';
     }
     return value;
@@ -266,7 +289,7 @@ static int early_rb_any(void)
 
 static int early_contradicts(int count)
 {
-    int latest = (int) be32(mu_online.rxb + RXB_OPNT_FRAME_NUMS + 4 * count);
+    int latest = muw_online_inputs_rx_latest_frame(mu_online.rxb, count);
     int f = mu_online.player_savestate_frame[count];
     u8 r = mu_online.predicted_read[count];
     while (r != mu_online.predicted_write[count]) {
@@ -296,7 +319,7 @@ static int check_predictions(int frame)
     }
     for (count = 0; count < REMOTES; count++) {
         while (mu_online.player_predicting[count]) {
-            int latest = (int) be32(rxb + RXB_OPNT_FRAME_NUMS + 4 * count);
+            int latest = muw_online_inputs_rx_latest_frame(rxb, count);
             int ss = mu_online.player_savestate_frame[count];
             int offset = latest - ss;
             const u8* actual;
@@ -305,17 +328,20 @@ static int check_predictions(int frame)
             if (offset < 0) {
                 break;   /* the inputs for the savestate frame have not arrived yet */
             }
-            if (!mu_online.console_active && ss <= mu_online.stable_finalized) {
+            if (ss <= mu_online.stable_finalized) {
                 if (latest > ss) {
                     goto inputs_match;   /* already finalized: advance without comparing */
                 }
                 break;
             }
-            actual = rxb + RXB_OPNT_INPUTS + count * RXB_INPUTS_COUNT * PAD_SIZE + offset * PAD_SIZE;
+            actual = confirmed_pad(count, offset);
+            if (actual == NULL) {
+                break;   /* No confirmed pad for this frame in the reply. */
+            }
             predicted = mu_online.predicted[count][mu_online.predicted_read[count]];
             /* Slippi 3.7.0: section 11 marks a prediction when that frame's RNG used this player's
              * bits before they arrived. The frame is redone with them, even if the inputs match. */
-            if (!mu_online.console_active && predicted[PAD_RNG_ROLLBACK_MARKER] != 0) {
+            if (predicted[PAD_RNG_ROLLBACK_MARKER] != 0) {
                 mu_online.rng_rollbacks++;
                 rollback_required = 1;
                 break;
@@ -334,7 +360,6 @@ static int check_predictions(int frame)
                     differ = 1;
                 }
             }
-            if (mu_online.console_active) differ = pads_differ(actual, predicted);
             mu_online.predictions++;
             if (mu_online.predicted_early[count][mu_online.predicted_read[count]]) {
                 mu_online.early_scored[count]++;
@@ -375,7 +400,7 @@ static int check_predictions(int frame)
             }
         }
     }
-    if (!mu_online.console_active && !rollback_required && early_rollback_on() && mu_online.rxb_size > RXB_SIZE) {
+    if (!rollback_required && early_rollback_on() && mu_online.rxb_size > MUW_ONLINE_INPUTS_RX_SIZE) {
         for (count = 0; count < REMOTES; count++) {
             if (mu_online.player_predicting[count] == 1 && early_contradicts(count)) {
                 rollback_required = 1;
@@ -396,16 +421,16 @@ static int check_predictions(int frame)
         values_set = 1;
     }
     mu_online.savestate_frame = savestate;
-    mu_online.finalized = mu_online.console_active ? savestate - 1 : savestate;
-    if (savestate > (int) be32(rxb + RXB_SMALLEST_LATEST)) {
-        mu_online.finalized = (int) be32(rxb + RXB_SMALLEST_LATEST);
+    mu_online.finalized = savestate;
+    if (savestate > muw_online_inputs_rx_smallest_latest(rxb)) {
+        mu_online.finalized = muw_online_inputs_rx_smallest_latest(rxb);
     }
     if (rollback_required) {
         {
             unsigned long long mu_ticks_since_start(void);
-            if (!mu_online.console_active) mu_online.rollback_start_ticks = mu_ticks_since_start();
+            mu_online.rollback_start_ticks = mu_ticks_since_start();
         }
-        if (!mu_online.console_active && trace_renew()) {
+        if (trace_renew()) {
             unsigned long long mu_ticks_since_start(void);
             logf_("rollback trigger frame %d retrace %d tbms %d", frame,
                   (int) mu_online_abi_retrace_count(), (int) (mu_ticks_since_start() / 40500));

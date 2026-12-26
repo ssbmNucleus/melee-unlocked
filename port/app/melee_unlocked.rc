@@ -1,4 +1,4 @@
-// Application icon for melee_port.exe and MeleeUnlockedLauncher.exe.
+// Application icon for melee_source.exe.
 // Resource id 1 is what Windows Explorer shows for the executable, and what LoadIconW picks up for
 // the window, the taskbar and Alt-Tab.
 #define IDI_MELEE_UNLOCKED 1
@@ -9,16 +9,18 @@ IDI_MELEE_UNLOCKED ICON "melee_unlocked.ico"
 // Defender score as suspicious: players have had these files quarantined on download. Signing is
 // the real fix; this is the free part of it, and a signed binary wants this block anyway.
 #include <winver.h>
-// Shared by melee_port and melee_port_playback, which are different executables built from the
-// same sources, so the name fields come from the build rather than being hard coded here.
+// Shared by every build of melee_source (including compatibility builds), so the name fields
+// come from the build rather than being hard coded here. The product
+// name is spelled out: the resource compiler cannot read runtime/host/product_identity.h. The
+// description is its PRODUCT_NAME, the product name its PRODUCT_WINDOW_TITLE; the company stays "Nucleus".
 #ifndef MELEE_RC_DESCRIPTION
-#define MELEE_RC_DESCRIPTION "Melee Unlocked"
+#define MELEE_RC_DESCRIPTION "Nucleus Unlocked"
 #endif
 #ifndef MELEE_RC_INTERNAL_NAME
-#define MELEE_RC_INTERNAL_NAME "melee_port"
+#define MELEE_RC_INTERNAL_NAME "melee_source"
 #endif
 #ifndef MELEE_RC_ORIGINAL_FILENAME
-#define MELEE_RC_ORIGINAL_FILENAME "melee_port.exe"
+#define MELEE_RC_ORIGINAL_FILENAME "melee_source.exe"
 #endif
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION     MELEE_VERSION_COMMAS
@@ -33,12 +35,13 @@ BEGIN
   BEGIN
     BLOCK "040904B0"   // US English, Unicode
     BEGIN
-      VALUE "CompanyName",      "Melee Unlocked"
+      VALUE "CompanyName",      "Nucleus"
       VALUE "FileDescription",  MELEE_RC_DESCRIPTION
       VALUE "FileVersion",      MELEE_PORT_VERSION
       VALUE "InternalName",     MELEE_RC_INTERNAL_NAME
       VALUE "OriginalFilename", MELEE_RC_ORIGINAL_FILENAME
-      VALUE "ProductName",      "Melee Unlocked"
+      VALUE "ProductName",      "SSBM Nucleus Unlocked"
+      VALUE "Comments",         "A fork of Melee Unlocked"
       VALUE "ProductVersion",   MELEE_PORT_VERSION
     END
   END

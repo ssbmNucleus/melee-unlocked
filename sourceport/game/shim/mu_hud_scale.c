@@ -1,13 +1,16 @@
-/* Stock icon and damage number sizes (the HUD sliders in the settings panel). The Static Recomp
- * rescales the same HUD roots in guest memory (port/runtime/gx/gx_core.cpp, scale_hud_root); the
- * native game does it from the HUD's draw callbacks, so a re-simulated rollback frame, which draws
- * nothing, never touches it. Display only. */
+/* The HUD draw callbacks apply stock icon and damage number sizes from the settings panel.
+ * Rollback re-simulation skips drawing and leaves these display settings alone. */
 #include "mu_native.h"
 
 #include <sysdolphin/baselib/gobj.h>
 #include <sysdolphin/baselib/jobj.h>
 
-unsigned int mu_hud_scales_abi(void);   /* mu_online_abi.c: stock | damage << 8, percent */
+unsigned int mu_hud_scales_abi(void);
+
+int mu_hud_percents_hidden(void)
+{
+    return (mu_hud_scales_abi() >> 16) & 1;
+}
 
 typedef struct MuHudRoot {
     HSD_JObj* root;
@@ -78,8 +81,6 @@ void mu_hud_player_abi(int slot, int present, int damage, int stocks, float tag_
                        int tag_visible);                   /* mu_online_abi.c */
 void mu_hud_combo_abi(int slot, int link, float percent, int stunned);   /* mu_online_abi.c */
 void mu_hud_extras_abi(int slot, int nana_damage, int team);             /* mu_online_abi.c */
-void mu_hud_pro_tag_abi(int slot, float dx, float width);                /* mu_online_abi.c */
-int mu_pro_tag_icon(int slot, float* dx, float* width);                  /* if/ifnametag.c */
 
 static int mu_combo_stun_action(unsigned int a)
 {
@@ -138,9 +139,6 @@ void mu_hud_report(void)
             mu_hud_extras_abi(slot, present ? mu_nana_damage(slot) : -1,
                               present && gm_8016B168() ? Player_GetTeam(slot) : -1);
         }
-        /* A pro AI's robot after its name: the game draws it with the tag's letters now
-         * (mu_pro_tag_robot.c), so the host is told there is none to draw over the window. */
-        mu_hud_pro_tag_abi(slot, 0.0f, 0.0f);
     }
 }
 

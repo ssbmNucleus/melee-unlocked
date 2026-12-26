@@ -1,14 +1,14 @@
-"""The hand edits Training Mode CE's C needs to compile natively, applied to the copy in
-sourceport/game/tmce/src. Each one keeps the original line under #else, so the console build of the
-same file is unchanged. Re-running is safe: an edit already applied is skipped.
+"""The hand edits Training Mode CE's C needs to compile natively, applied to a copy of upstream's
+src/ files (tools/tmce/prepare_src.py runs them on the copy it makes in the build tree). Each one
+keeps the original line under #else, so the console build of the same file is unchanged. Re-running
+is safe: an edit already applied is skipped.
 
-usage: python tools/tmce/native_edits.py
+usage: python tools/tmce/native_edits.py <folder>
 """
 import os
 import sys
 
-ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-SRC = os.path.join(ROOT, 'sourceport', 'game', 'tmce', 'src')
+SRC = None   # the folder of src/ files to edit (prepare_src.py sets it)
 
 # (file, original line stripped, native replacement line(s) at the same indentation)
 EDITS = [
@@ -278,4 +278,7 @@ def main():
 
 
 if __name__ == '__main__':
+    if len(sys.argv) != 2:
+        sys.exit(__doc__)
+    SRC = sys.argv[1]
     sys.exit(main())

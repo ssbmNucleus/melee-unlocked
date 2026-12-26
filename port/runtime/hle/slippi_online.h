@@ -2,281 +2,198 @@
 // rollback savestates, chat, match state. Port of the online half of Dolphin's CEXISlippi.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <array>
 #include <string>
 #include <vector>
 #include <memory>
-#include "native_online_policy.h"
-#if MU_SQUAD
-#include "squad_costume_rule.h"
-#endif
+#include "mu_content_wire.h"
+#include "online_chat_settings.h"
 
-namespace yougame::lobby { enum class Profile; }   // yougame_lobby_wire.h: Friends4, Doubles
 
 namespace slippi { class Matchmaking; }
 
 namespace slippi::online {
 
+inline constexpr int kDefaultInputDelay = 2;
+
 struct Config {
-  std::string lobby_code;        // One explicit launcher-approved Direct match; never a Discord invite.
-  int lobby_character = 2;       // external character id (a mod disc has more than 26)
-  std::string lobby_status_file;
+  std::string lobby_code;        // --lobby-direct: one Direct match at boot, then exit; never a Discord invite.
+  int lobby_character = 2;       // external character ID
   std::string user_dir = "runtime/slippi/User/Slippi";   // user.json, direct-codes.json (Slippi Launcher layout)
-  int delay = 2;                 // Slippi Online input delay (frames)
-  bool auto_delay = false;       // pick the delay from the measured ping each match (delay is the fallback)
-  int chat = 0;                  // 0 enabled, 1 direct only, 2 disabled
-  std::string ranked_rules_path; // optional package rules; parsed once after the startup build is set
+  std::atomic<int> delay{kDefaultInputDelay};   // input delay in frames, shared by online and offline play
+  ChatSettings chat_settings;    // Chat and Rank Display
+  // The network thread advertises this preference at connection time.
+  bool rotation_hosted = false;
+  std::string rotation_url;
+  std::atomic<int> rotation_port{0};  // loopback only, 0 hides Rotation
+  std::atomic<bool> direct_pause{true};
+  // Items in Direct and Teams ("onlineitems", off by default): this player's choice. Items are on for a
+  // match only when every player's game reads the rule and every player has it on (items_option).
+  std::atomic<bool> items{false};
+  // Direct character-select choice, independent of the Game settings assist.
+  std::atomic<bool> auto_lcancel{false};
+  // Squad Strike in Direct ("onlinesquad", off by default): this player's choice. A Direct match is a
+  // squad match only when every player's game plays it and every player has it on (squad_option).
+  std::atomic<bool> squad{false};
+  // Online port colour, first and second choice (0 red, 1 blue, 2 yellow, 3 green; -1 none). In a 1v1 each
+  // player shows in their first choice; when both pick the same, the match's random seed gives it to one
+  // and the other gets their second choice. Only between players who both have it (MU_BUILD port colours).
+  int port_colour[2] = {-1, -1};
   // Up to three connect codes never to play in Unranked: a match with one is turned down and the
   // search goes on. Not in Ranked, Direct, Teams or Party.
   std::string blocked_codes[3];
 };
 Config& config();
+// Changes with every match ticket taken in; 0 when there is none.
+uint32_t chat_ticket_revision();
+// This online 1v1's port colours as bits 28-31 of the display options (MU_DISPLAY_OPTION_PORT_COLOURS), 0 none.
+uint32_t port_colour_bits();
 
 void init();
-void load_ranked_rules();
-// The app asked for the Online menu first (--resume online after an update). Without it a game the
-// YouGame app started boots on the main menu; standalone keeps Slippi's boot to Online.
 void request_boot_online();
-std::string ranked_rules_digest(int mode); // only a verified YouGame remix Ranked session
 void shutdown();
-// Simulation tick: scene/mode changes and match starts cancel a linking sheet.
-void slippi_link_tick(uint8_t major, uint8_t minor, uint8_t mode);
-// Each engine sets this before its game starts; Static mod discs use OtherMod.
-void set_native_gameplay_profile(NativeGameplayProfile profile);
-
-// What this client plays online, sent to the opponent after connecting (a netplay message stock
-// Slippi Dolphin ignores). mod_view false = the retail game; Source can also select its retail
-// content view. In Direct a mod build plays only against the same
-// build; allow_unverified lets it play an opponent who sends no build (Slippi Dolphin with the same
-// mod), at the player's word.
-struct LocalBuild {
-  bool mod_view = false;
-  std::string fingerprint;   // the mod content's identity (hex), empty for the retail game
-  std::string name;          // shown in messages, e.g. "Akaneia 1.0.1"
-  bool allow_unverified = false;
-  bool extended_content = false;   // only Static mod boot runs the disc's added fighter/stage code
-  bool static_engine = false;      // engine identity is independent of the selected content view
-};
-void set_local_build(const LocalBuild& build);
-// Called with true when a Direct opponent sent no build while this side shows a mod (the opponent is
-// on Slippi Dolphin, whose game is the retail one unless the player said otherwise), and with false
-// when the next search starts. The host switches that match to the retail game and back.
-void set_plain_opponent_handler(void (*handler)(bool plain, const char* why));
-const LocalBuild& local_build();
 // Handles one online command (cmd byte, payload after it); responses go to `read_queue`.
 // Returns false for commands this module does not own.
 bool handle(uint8_t cmd, const uint8_t* payload, uint32_t payload_len, std::vector<uint8_t>& read_queue);
 // Validates the fixed EXI payload size before native or legacy callers enter a command handler.
 bool valid_command_payload(uint8_t cmd, const uint8_t* payload, uint32_t payload_len);
-// Early inputs (host/early_input.h). enabled: the player's setting. accept: this engine also uses
-// the other player's early inputs for its prediction, which only the Source Port can (the Static
-// Recomp's prediction is Slippi's own game code); it is what the build message announces.
+// Early inputs (host/early_input.h). Accepting enables prediction from peer early inputs.
 bool early_inputs_enabled();
 bool early_inputs_accept();
-// Counts rollback loads so the renderer can treat them as discontinuities.
-uint64_t rollback_count();
 // A native savestate load (the source port serves Slippi's savestate commands itself). `to_frame`
 // is the frame loaded, for the session trace's rollback depth.
 constexpr int32_t kRollbackFrameUnknown = INT32_MIN;
 void note_rollback(int32_t to_frame = kRollbackFrameUnknown);
 bool is_online_match();
-#if MU_SQUAD
-// Squad Strike (squad_costume_rule.h). While an online squad match is set up (op 5 handed the game
-// its setup, until the next op 0 or 5 or the connection ends), a costume or Kirby hat path (lower
-// case, leading '/') has its fixed size and the standard copy checked in that match's final view;
-// false otherwise. The lookup opens squad_costume::pick of them. first_fallback is true once per
-// path per match (its log line). refuse cancels the match: a lookup found nothing within its size.
-// The copy finder gives a path's standard copy in the current view; a copy over its size refuses
-// the search (op 4) and the match (op 5).
-struct SquadCostume { squad_costume::Budget budget; squad_costume::Standard standard; };
-// console: a Friends console session runs; then Friends' synced select's copies apply while its
-// squads are in play (MU_SQUAD_OP_CONSOLE, armed by the game) and no online match is set up.
-bool squad_costume_rule(const std::string& path, SquadCostume* out, bool console);
-bool squad_costume_first_fallback(const std::string& path);
-void squad_costume_refuse(const std::string& path, bool mod);
-void set_squad_standard_copy(squad_costume::Standard (*copy)(const std::string& path));
-// Forgets Friends' armed costume rule and its logs: called when a console session begins or ends
-// (EngineHooks::session_edge) and on an in-process host reset. Any thread; the game thread applies
-// it before it next reads or changes the rule.
-void squad_console_reset();
-#endif
 // Gecko codes agreed for the match (gecko_session.h): call every character select frame.
 void gecko_pump();
+// A raw event emitted by either engine, including its command byte.
+void record_report_event(const uint8_t* data, uint32_t size, const std::string& nucleus_stage = {});
 // The in-game slot the local player occupies in the running online match (0-3).
 int local_player_slot();
 // The shield colour the opponent on in-game `slot` sent after connecting (0x1000000 | RGB), 0 none.
 uint32_t remote_shield_color(int slot);
 // Simulation-thread snapshot for local display; names never enter the synchronized game state.
-std::array<std::string, 4> player_names_for_overlay();
+std::shared_ptr<const std::array<std::string, 4>> player_names_for_overlay();
+// Each player's Slippi display name and connect code ("ABC#123", UTF-8) in the Slippi online match
+// about to be recorded, by port (0-3): the matchmaking result the match state block's names and
+// codes come from, which the game copies into Game Start. The replay's metadata names (Dolphin's
+// players.<port>.names). Empty strings for a port with no player and outside a Slippi online
+// session (a peer-to-peer session included). Recording only: nothing here reaches the match.
+struct RecordingName { std::string display_name, connect_code; };
+std::array<RecordingName, 4> recording_names();
 // Most recent measured round trip to the opponent, in milliseconds; 0 when not connected.
 int ping_ms();
 // Every other player's ping in a Slippi match (Teams: up to three), empty when there is none.
+int remote_ping_count();
 std::vector<int> remote_pings_ms();
 // The online mode of the session that is running or being set up, as a Matchmaking::OnlinePlayMode
-// value (RANKED 0, YouGame mode only; UNRANKED 1, DIRECT 2, TEAMS 3, PARTY 4). -1 when there is no online session at
+// value (RANKED 0, UNRANKED 1, DIRECT 2, TEAMS 3, PARTY 4). -1 when there is no online session at
 // all, which is what "offline" means to the rest of the port. Covers matchmaking, the online
 // character select screen and the match itself, so a feature can be gated on the mode before the
 // match starts rather than only once it is running.
 int session_mode();
+bool stage_content_enabled(int mode);
+std::vector<content_wire::StageChoice> new_stage_choices();
+void refresh_new_stages();
+content_wire::StageChoice::Status new_stage_status(const content_wire::Stage& stage, bool pick);
+// Reserve the checked local content before advertising setup readiness.
+struct StageContentBridge {
+  bool (*enabled)(int mode);
+  uint32_t (*list)(MuStageIdentity* out, uint32_t capacity);
+  bool (*reserve)(int mode, uint16_t base_kind, const MuStageIdentity* stage);
+};
+void set_stage_content_bridge(const StageContentBridge& bridge);
+uint32_t stage_content_catalog(MuStageIdentity* out, uint32_t capacity);
 // In-game player slot of the local player in an online match (0..3).
 int local_player_index();
 // True while the game is polling the online menus (mode select, the online character select screen,
 // waiting for an opponent) and not running a match.
 bool in_online_menus();
-// Online submenu and CSS, including when the Friends row is hidden.
-bool online_status_visible();
 // Direct only: a connected opponent announced automatic L-cancel in its build message. Slippi
 // Dolphin and builds before 0.9.200 never send it, so it is false against them.
 bool opponent_auto_lcancel();
 
-// Warm-up room (slippi_warmup.h). Between matches with someone the player is connected to (Direct,
-// Teams), the connection can be parked while the player goes to Training: the link, its selections
-// and chat stay exactly as they are on the network thread, and the game sees no session at all
-// (session_mode() -1, is_online_match() false), so Training plays as offline Training does. Back on
-// the online character select the pair plays on. Simulation thread.
-struct WarmupPeer {
-  std::string name;
-  bool ready = false;      // locked in on their character select
-  int warmup = -1;         // 1 warming up too, 0 on the select, -1 their build does not say
-  int character = -1;      // their pick once locked in (Slippi's external id), -1 not known
-  int costume = 0;
-  int picked = -1;         // their pick on the select before locking in (our builds tell it), -1 not known
-};
-struct WarmupLink {
-  bool parked = false;
-  bool link_up = false;    // connected, with every opponent still there
-  int mode = -1;           // Matchmaking::OnlinePlayMode
-  int peers = 0;
-  WarmupPeer peer[3];
-};
-// Whether the player can warm up now; `why` says why not (shown under the button).
-bool warmup_possible(std::string* why = nullptr);
-bool warmup_park();        // true when the connection is now parked
-void warmup_unpark();      // the player is on the way back to the select
-bool warmup_parked();
-// The character this player has on the online character select (Slippi's external id), sent to an
-// opponent on our build when it changes, so their warm-up says what was picked before any lock-in.
-void warmup_note_pick(int character, int costume);
-WarmupLink warmup_link();  // also while not parked: the connected pair as it stands
-// session_mode(), or the parked session's mode while warming up: for settings that must not change
-// under the opponent's feet in the middle of a session (automatic L-cancel).
-int session_mode_or_parked();
-
-// Play while searching (native_practice.cpp): a search the player chose to keep while they leave its
-// character select. kept_search() reads what it is doing without polling the menus' match state (the
-// select's own poll takes over when the player is back on it). search_away(true): the game sees no
-// session meanwhile (session_mode() -1); every cleanup clears it. Simulation thread.
-struct KeptSearch {
-  bool away = false;
-  int state = 0;             // Matchmaking::ProcessState: 0 idle, 1 initializing, 2 matchmaking, 3 connecting, 4 connected, 5 error
-  int mode = -1;             // Matchmaking::OnlinePlayMode
-  bool squad = false, friend_room = false, lobby = false;
-  bool locked = false;       // this player is locked in (every search from the select is)
-  uint64_t started_ms = 0, now_ms = 0;   // when the search went out, and now, on one clock
-  std::string error;
-};
-KeptSearch kept_search();
-void search_away(bool away);
-
-// Native practice uses the same Slippi matchmaking implementation as the game's online menus.
-// These calls are simulation-thread only. native_poll_match is deliberately side-effecting and
-// must be advanced no more than once per intended 60 Hz tick, just like CMD_GET_MATCH_STATE.
-struct NativeMatchPoll {
-  int process_state = 0;
-  bool connection_success = false;
-  bool local_ready = false;
-  bool remote_ready = false;
-  std::string error;
-  std::string opponent;
-};
+// A launcher lobby match or the --online-test harness starts its search with the same Slippi
+// matchmaking as the game's online menus (simulation thread).
 bool native_start_match(int mode, const std::string& connect_code, uint8_t character,
-                        uint8_t color, std::string* error, const std::string& friend_room = {});
-NativeMatchPoll native_poll_match();
-void native_cleanup_match();
-// The 4-player Friends lobby (yougame_lobby.h, mode_policy::friends_lobby4): arms the 4-door select's lobby
-// and starts its search. room empty: the Friends row, which holds a new room (this player hosts); else an
-// accepted invite's room (a guest). The select then drives it through MU_LOBBY_COMMAND until B leaves it.
-void arm_friends_lobby(const std::string& room);
-// The same lobby on a profile: Doubles (G2) is the 2-seat home (me and a partner); its Start searches for
-// opponents through Rooms, and the 4-player match runs in its own room while the home stays parked.
-void arm_friends_lobby(const std::string& room, yougame::lobby::Profile profile);
-// The Doubles row asked for a new Doubles home (CMD_YOUGAME_FRIENDS_MENU 16): true once per press.
-bool take_doubles_lobby_request();
-bool friends_lobby_armed();
-// Another match takes over (a 1v1 friend invite accepted on the lobby's select): the lobby is let go
-// without its LEAVE, so the select's unload can't close the new connection (view.arm changed).
-void disarm_friends_lobby();
-// The Squad Strike row's "Play a friend" is waiting on the friend picker (it keeps the 1v1 friend room).
-bool squad_friend_intent();
-// Squad Strike in a friend room ("Play a friend" on the Squad Strike row). The room the friend
-// picker returned (picked) carries it; any other room joined clears it (picked = false).
-void squad_friend_room(const std::string& room, bool picked);
-// The friend picker closed without a room (cancelled, failed, refused, or left): Squad Strike off.
-void squad_friend_picker_closed();
+                        uint8_t color, std::string* error);
+bool training_queue_command(const uint8_t* payload, uint32_t size, std::vector<uint8_t>& reply);
 // The --online-test ranked harness: locks in the same character and colour again (a random legal
 // stage) for the set's next game, when a ranked pair is connected and not locked in. True if it did.
 bool native_ranked_next_game(uint8_t character, uint8_t color);
 
 // The running (or last) online game as negotiated: stage id, the two players' characters, its rng
-// offset and the last online frame. For a YouGame ranked game report's id and detail; -1 unknown.
+// offset and the last online frame. -1 when unknown.
 struct GameFacts {
   int stage = -1, frames = -1;
   int characters[2] = {-1, -1};
   int teams[4] = {-1, -1, -1, -1}; // actual match block teams, -1 outside Teams
   int64_t rng = -1;   // the match's rng offset: the same on both players' games
 };
-GameFacts last_game_facts();
-// Ports (bit per 0-based port) the netcode marked disconnected in the current or last match.
-unsigned disconnected_ports();
-// The character (and costume) the local player has picked on the online character select, false
-// when none is picked yet.
-bool local_css_selection(uint8_t* character, uint8_t* color);
-// The Direct code to keep searching for while practicing: the running Direct search's, else the
-// most recent one used. Empty when there is none.
-std::string direct_code_for_practice();
-
-// Arena rooms (slippi_arena.h). The online session as the room sees it: whether a Direct search or
-// connection is up, the connect code it is for (UTF-8), Matchmaking's ProcessState, and whether a
-// match is running. Simulation thread.
-struct ArenaMatchStatus {
-  bool active = false;     // searching, connected, or in the match
-  bool direct = false;     // and it is a Direct session
-  int mode = -1;           // the last search's Matchmaking::OnlinePlayMode
-  std::string code;
-  int state = 0;
-  bool in_match = false;
-  bool local_ready = false;
-};
-ArenaMatchStatus arena_match_status();
-// Starts a Direct search for `code` from the online character select. locked: lock in this
-// character with a random legal stage (the test harness); otherwise the player picks and presses
-// Start as usual once connected.
-// mode: Matchmaking::DIRECT for a singles pair, TEAMS for a doubles four (everyone searches the
-// same code; team 0 red, 1 blue).
-bool arena_start_search(int mode, const std::string& code, bool locked, uint8_t character, uint8_t color,
-                        uint8_t team, std::string* error);
-// The same search for an arena under YouGame: the arena's room carries the game, between `fighters`
-// (YouGame player ids in ring order, 2 or 4). `code` is the arena's word for the match (the opponent's
-// id, or the host's for doubles), which arena_match_status() reports back.
-bool arena_start_yg_search(int mode, const std::vector<std::string>& fighters, const std::string& code, bool locked,
-                           uint8_t character, uint8_t color, uint8_t team, std::string* error);
 // The Slippi account's connect code and display name; false when not logged in.
 bool local_identity(std::string* code, std::string* name);
-// A matchmaking client of its own for an arena room link (the game's own search is untouched).
-std::unique_ptr<Matchmaking> arena_matchmaking();
-// A room message that reached the game's own Direct connection (its search met a room's link
-// instead of a plain Direct player): the oldest one, false when there is none.
-bool arena_pop_from_match(std::vector<uint8_t>& out);
-// Locks in this character and colour with a random legal stage when a Direct pair is connected and
-// not locked in (the arena test harness only, where nobody presses Start). True if it did.
-// random_stage false: the character only, the stage left to the stage select (a rematch's loser
-// counterpicks there; the warm-up tests play it so).
-bool arena_lock_in(uint8_t character, uint8_t color, bool random_stage = true);
-// Counts arena pairings: the room bumps it each time it starts a search for a new opponent, and the
-// online character select gives the first game's stage pick to player 1, as a peer-to-peer session
-// does (a fresh pair has no previous winner). 0 outside a room.
-void arena_note_new_pairing();
-uint32_t arena_pairing();
+std::string local_nickname();  // never falls back to a code
+
+// The Items option of the online select (Direct and Teams; shim/mu_online_options.c through host
+// command 0xDA). Items on means the game's own VS default: every item, frequency Medium. A match has
+// them only when every player's game reads the rule (MU_BUILD_CAPS4_ITEMS) and every player chose On
+// (NP_MSG_MU_ITEMS); the rule is written into the match block, so the setup hash covers it.
+enum ItemsStatus : uint8_t {
+  ITEMS_NO_PEERS = 0,      // no opponent yet: the choice is all there is
+  ITEMS_ON = 1,            // every player has it on: this match has items
+  ITEMS_OFF_MINE = 2,      // this player has it off
+  ITEMS_OFF_THEIRS = 3,    // `blocker`'s player has it off
+  ITEMS_UNSUPPORTED = 4,   // `blocker`'s game has no such rule (Slippi Dolphin, older builds): off, greyed
+  ITEMS_OTHER_MODE = 5,    // not Direct or Teams: never items
+  ITEMS_WAITING = 6,       // Direct Auto L-cancel: waiting for the opponent's build or choice
+};
+struct ItemsOption {
+  bool choice = false;     // this player's choice (the "onlineitems" setting)
+  ItemsStatus status = ITEMS_NO_PEERS;
+  int blocker = -1;        // the port (0-3) of the player keeping items off, -1 none or this player
+  bool locked = false;     // locked in: the choice waits until this player unlocks
+};
+ItemsOption items_option();
+bool item_switch_command(const uint8_t* payload, uint32_t size, std::vector<uint8_t>& reply);
+// Whether this session offers the Items rule at all (the select's row): not in a Vanilla run
+// (--vanilla-only, --vanilla-game), not peer-to-peer, and only in Direct and Teams. The one source of
+// both "offered" and the choice in effect: where it is not offered, items_choice() is Off whatever the
+// saved "onlineitems" says (kept as saved), and Off is what goes to the peers (NetplayClient
+// SendItemsChoice) and into Items().
+bool items_offered();
+bool items_choice();
+// Sets this player's choice (and tells the peers that read the rule). False, unchanged, while locked
+// in, against a game without the rule, or where the rule is not offered.
+bool set_items_choice(bool on);
+bool auto_lcancel_offered(int mode);
+bool auto_lcancel_choice(int mode);
+ItemsOption auto_lcancel_option(int mode);
+bool set_auto_lcancel_choice(int mode, bool on);
+// The agreed Direct or Teams rule, frozen when the setup hash gate releases the match.
+bool match_auto_lcancel();
+
+// Squad Strike in Direct (mu_squad_wire.h version 4): the setup of the last match both sides were
+// ready for, empty for a normal match (the game asks with MU_SQUAD_OP_MATCH_SETUP).
+std::vector<uint8_t> squad_match_setup();
+// The Squad Strike row of the online select (Direct only; shim/mu_online_options.c through host command
+// 0xDA option 2), with the Items row's statuses (ItemsStatus values): a Direct match is a squad match
+// only when every player's game plays it (MU_BUILD_CAPS4_SQUAD) and every player chose On
+// (NP_MSG_MU_SQUAD). squad_offered/squad_choice as items_offered/items_choice: not in a Vanilla run, not
+// peer-to-peer, Direct only, and never in a build without Squad Strike; where it is not offered the
+// choice in effect (what SendSquad sends and the verdict reads) is Off whatever the saved "onlinesquad"
+// says (kept as saved). set_squad_choice as set_items_choice. set_squad_lineup: this player's
+// lineup from the online select ({kind, color} pairs in fighting order, 0-4 of them), sent with the
+// choice on each change and before each lock-in.
+bool squad_offered();
+bool squad_choice();
+ItemsOption squad_option();
+bool squad_repeats_allowed();
+bool set_squad_choice(bool on);
+void set_squad_lineup(const uint8_t* pairs, uint8_t count);
+// The lineup this player sends (pairs filled, the count returned): the select's, or a test's.
+uint8_t squad_local_lineup(uint8_t pairs[8]);
 
 }  // namespace slippi::online

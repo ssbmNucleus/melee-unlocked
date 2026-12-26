@@ -2,6 +2,7 @@
 #pragma once
 #include "../runtime/gx/prewarm.h"
 #include "../runtime/gx/pipeline_cache_store.h"
+#include "../runtime/host/cli_flags.h"
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -30,33 +31,12 @@ using SaveResult = gx::cache_store::FlushResult;
 struct Arguments {
   std::string settings_path, shader_cache, sys_dir, log_file, backend;
 };
-// Include the normal parser's value flags so a path/string equal to --prewarm-only cannot
-// accidentally select this mode. Acceptance of those flags is separately restricted in parse().
-inline bool takes_value(std::string_view flag) {
-  constexpr std::string_view flags[] = {
-    "--iso", "--mod-base-iso", "--state-trace", "--state-digest", "--frames", "--fps", "--frame-mode",
-    "--scale", "--window", "--aspect", "--settings-path", "--import-cosmetic", "--scan-disc-skins",
-    "--select-cosmetic", "--deselect-cosmetic", "--backend", "--dlss", "--dlss-mode", "--ssao", "--dlss-jitter-sign", "--frame-times", "--pin-phase", "--capture", "--capture-frame",
-    "--capture-every", "--capture-burst", "--capture-sim-frame", "--script", "--online-mode", "--dump",
-    "--shader-cache", "--trace-func", "--sys-dir", "--sysgen-data-dir", "--replay-dir", "--lab-dir",
-    "--card-dir", "--log-file", "--replay", "--trace", "--lobby-status-file", "--online-delay",
-    "--ranked-rules", "--user-dir", "--lobby-direct", "--lobby-character", "--chat", "--netplay-port",
-    "--local-peer", "--test-stage", "--language", "--ssaa", "--msaa", "--dump-frame",
-    "--time-base", "--rng-seed", "--volume", "--music", "--gecko-codes", "--sharpness", "--crt",
-    "--border", "--shader", "--anisotropy", "--effects", "--lightweight", "--look", "--hang-watch",
-    "--audio-dump", "--input-log", "--lcancel-log", "--music-volume", "--match", "--card-self-test",
-    "--mod-dir", "--mod-iso", "--mod-gci", "--te-options", "--te-options2", "--cpu-training",
-    "--mod-profile", "--slippi-menus", "--online-test", "--settings-standby", "--settings-tab"
-  };
-  for (auto value : flags) if (flag == value) return true;
-  return flag.rfind("--p2p-", 0) == 0;
-}
 inline bool requested(int argc, const char* const* argv) {
   for (int i = 1; i < argc; ++i) {
     const std::string_view flag = argv[i];
     if (flag == "--") break;
     if (flag == "--prewarm-only") return true;
-    if (takes_value(flag)) ++i;
+    if (host::cli::takes_value(flag)) ++i;
   }
   return false;
 }
@@ -73,19 +53,15 @@ inline Arguments parse(int argc, const char* const* argv) {
       if (i + 1 >= argc) throw std::invalid_argument("missing value for " + flag);
       return argv[++i];
     };
-    if (flag == "--prewarm-only" || flag == "--hidden" || flag == "--threaded-renderer" || flag == "--load-settings" ||
-        flag == "--vanilla-only" || flag == "--no-mod-autodetect" || flag == "--quiet" ||
-        flag == "--fullscreen" || flag == "--no-music") {}
-    else if (flag == "--settings-path") out.settings_path = next();
+    const auto* spec = host::cli::find(flag);
+    if (!spec || !host::cli::has_trait(*spec, host::cli::kPrewarmAccepts))
+      throw std::invalid_argument("unsupported prewarm-only option: " + flag);
+    if (flag == "--settings-path") out.settings_path = next();
     else if (flag == "--shader-cache") out.shader_cache = next();
     else if (flag == "--sys-dir") out.sys_dir = next();
     else if (flag == "--log-file") out.log_file = next();
     else if (flag == "--backend") out.backend = next();
-    // Desktop launch spec and Mac bundle defaults: no gameplay files are opened here.
-    else if (flag == "--iso" || flag == "--user-dir" || flag == "--card-dir" || flag == "--replay-dir" ||
-             flag == "--volume" || flag == "--sysgen-data-dir" || flag == "--music" || flag == "--fps" ||
-             flag == "--frame-mode" || flag == "--dlss") next();
-    else throw std::invalid_argument("unsupported prewarm-only option: " + flag);
+    else if (host::cli::takes_value(spec->argument)) next();
   }
   return out;
 }

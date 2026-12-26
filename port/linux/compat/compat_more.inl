@@ -4,32 +4,6 @@
 #include <poll.h>
 #include <SDL.h>
 
-BOOL CreatePipe(HANDLE* read_end, HANDLE* write_end, SECURITY_ATTRIBUTES* sa, DWORD) {
-  int fds[2];
-  // Windows inherits both ends when sa says so; the callers then clear inheritance on their own end
-  // with SetHandleInformation. Close-on-exec plays that part here.
-#ifdef __APPLE__
-  if (pipe(fds) != 0) return fail_errno();
-  if (!(sa && sa->bInheritHandle)) {
-    fcntl(fds[0], F_SETFD, FD_CLOEXEC); fcntl(fds[1], F_SETFD, FD_CLOEXEC);
-  }
-#else
-  if (pipe2(fds, (sa && sa->bInheritHandle) ? 0 : O_CLOEXEC) != 0) return fail_errno();
-#endif
-  auto* r = new Handle{Handle::File}; r->fd = fds[0];
-  auto* w = new Handle{Handle::File}; w->fd = fds[1];
-  *read_end = r; *write_end = w;
-  return TRUE;
-}
-BOOL SetHandleInformation(HANDLE handle, DWORD mask, DWORD flags) {
-  const int fd = linux_compat::fd_of_handle(handle);
-  if (fd < 0) return FALSE;
-  if (mask & HANDLE_FLAG_INHERIT) {
-    const int f = fcntl(fd, F_GETFD);
-    fcntl(fd, F_SETFD, (flags & HANDLE_FLAG_INHERIT) ? (f & ~FD_CLOEXEC) : (f | FD_CLOEXEC));
-  }
-  return TRUE;
-}
 HANDLE GetStdHandle(DWORD which) {
   static Handle in{Handle::Pseudo}, out{Handle::Pseudo}, err{Handle::Pseudo};
   in.kind = out.kind = err.kind = Handle::File;
@@ -142,23 +116,6 @@ HANDLE OpenProcess(DWORD, BOOL, DWORD pid) {
   auto* h = new Handle{Handle::Process}; h->pid = (pid_t)pid; h->foreign = true;
   return h;
 }
-BOOL QueryFullProcessImageNameW(HANDLE process, DWORD, LPWSTR name, LPDWORD size) {
-  auto* h = static_cast<Handle*>(process);
-  if (!h || h->kind != Handle::Process || !name || !size) return FALSE;
-  std::error_code ec;
-#ifdef __APPLE__
-  if (h->pid != getpid()) return FALSE;  // do not inspect other apps in this spike
-  const fs::path exe = self_executable(ec);
-#else
-  const fs::path exe = fs::read_symlink("/proc/" + std::to_string(h->pid) + "/exe", ec);
-#endif
-  if (ec) return fail_errno();
-  const std::wstring w = widen(exe.string().c_str());
-  if (w.size() + 1 > *size) { g_last_error = 122; return FALSE; }
-  std::wmemcpy(name, w.c_str(), w.size() + 1);
-  *size = (DWORD)w.size();
-  return TRUE;
-}
 HANDLE CreateWaitableTimerExW(SECURITY_ATTRIBUTES*, LPCWSTR, DWORD, DWORD) { return new Handle{Handle::Timer}; }
 BOOL SetWaitableTimer(HANDLE timer, const LARGE_INTEGER* due, LONG, PTIMERAPCROUTINE, LPVOID, BOOL) {
   auto* h = static_cast<Handle*>(timer);
@@ -181,7 +138,6 @@ BOOL CancelWaitableTimer(HANDLE timer) {
 
 // ---- stack and thread time ----
 #include <execinfo.h>
-#include <x86intrin.h>
 void* NtCurrentTeb() {
   thread_local NT_TIB tib{};
 #ifdef __APPLE__
@@ -231,13 +187,4 @@ DWORD SetThreadExecutionState(DWORD flags) {
     if (flags & ES_DISPLAY_REQUIRED) SDL_DisableScreenSaver(); else SDL_EnableScreenSaver();
   }
   return ES_CONTINUOUS;
-}
-DWORD GetFullPathNameA(LPCSTR path, DWORD size, LPSTR out, LPSTR* file_part) {
-  std::error_code ec;
-  const std::string full = fs::absolute(path ? path : "", ec).lexically_normal().string();
-  if (ec) return 0;
-  if (full.size() + 1 > size) return (DWORD)full.size() + 1;
-  std::memcpy(out, full.c_str(), full.size() + 1);
-  if (file_part) { char* slash = std::strrchr(out, '/'); *file_part = slash ? slash + 1 : out; }
-  return (DWORD)full.size();
 }

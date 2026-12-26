@@ -2,13 +2,20 @@
 // plays, turned into a short readout per hit and a line of advice from fixed rules.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include "../abi/mu_frame_event_kind.gen.h"
 #include <cstdint>
 #include <string>
 #include <vector>
 
 namespace replay_coach {
 
-enum class Kind : uint8_t { Hit = 1, Shield = 2, Landing = 3, Tech = 4, Grab = 5 };
+enum class Kind : uint8_t {
+  Hit = MUW_FRAME_EVENT_OP_HIT,
+  Shield = MUW_FRAME_EVENT_OP_SHIELD,
+  Landing = MUW_FRAME_EVENT_OP_LANDING,
+  Tech = MUW_FRAME_EVENT_OP_TECH,
+  Grab = MUW_FRAME_EVENT_OP_GRAB,
+};
 
 struct Event {
   int32_t frame = 0;          // replay frame (the hit's frame for hits)

@@ -1,9 +1,7 @@
 // Slippi spectator server: port of Dolphin's SlippiSpectateServer (Core/Slippi/SlippiSpectate.cpp).
 // The game's recording events go out over ENet on a local port (51441 by default) exactly as Slippi
 // Dolphin sends them, so the Slippi Launcher's Broadcast tab and stream overlays that read Dolphin
-// (slippi-js DolphinConnection) read this game the same way. Both engines feed it at the points
-// Dolphin's EXI device does: the Static Recomp from the Slippi EXI device, the Source Port from its
-// native recording stream.
+// (slippi-js DolphinConnection) read this game the same way. It receives the native recording stream.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include <cstdint>

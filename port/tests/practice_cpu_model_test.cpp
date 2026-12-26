@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 
 #include "../runtime/abi/mu_practice_cpu_impl.inl"
 
@@ -70,6 +71,46 @@ static void test_load_version_1() {
   v1[0] = 9;
   CHECK(mu_pc_load(v1, sizeof v1, &back) == 0);
   CHECK(mu_pc_load(reinterpret_cast<const unsigned char*>(&c), sizeof c - 1, &back) == 0);
+}
+
+// A setting saved while the retired named-player AI played (preset 0x80 | pro, or 0xFF) loads as the
+// default preset, still on or off as it was, with its Training tools.
+static void test_load_retired_pro_preset() {
+  MuPcConfig balanced;
+  mu_pc_preset(0, &balanced);
+  for (unsigned pro : {0x80u, 0x81u, 0x84u, 0xFFu}) {
+    for (unsigned char enabled = 0; enabled < 2; ++enabled) {
+      MuPcConfig saved;
+      mu_pc_defaults(&saved);
+      saved.enabled = enabled;
+      saved.preset = (mu_pc_u8)pro;
+      saved.aggression = 3;   // what the pro's setting held: replaced too
+      saved.tools = MU_PC_TOOL_DPAD;
+      MuPcConfig c;
+      CHECK(mu_pc_load(reinterpret_cast<const unsigned char*>(&saved), sizeof saved, &c) == 1);
+      CHECK(c.preset == 1);
+      CHECK(c.enabled == enabled);
+      CHECK(c.tools == MU_PC_TOOL_DPAD);
+      MuPcConfig expect = balanced;
+      expect.enabled = enabled;
+      expect.tools = MU_PC_TOOL_DPAD;
+      CHECK(std::memcmp(&c, &expect, sizeof c) == 0);
+    }
+  }
+  // The ready-made presets and the player's own setups load as they were saved.
+  for (int i = 0; i < mu_pc_preset_count(); ++i) {
+    MuPcConfig p, c;
+    mu_pc_preset(i, &p);
+    CHECK(mu_pc_load(reinterpret_cast<const unsigned char*>(&p), sizeof p, &c) == 1);
+    CHECK(std::memcmp(&c, &p, sizeof c) == 0);
+  }
+  MuPcConfig own;
+  mu_pc_defaults(&own);
+  own.preset = 0;
+  own.aggression = 3;
+  MuPcConfig c;
+  CHECK(mu_pc_load(reinterpret_cast<const unsigned char*>(&own), sizeof own, &c) == 1);
+  CHECK(c.preset == 0 && c.aggression == 3);
 }
 
 static void test_throw() {
@@ -269,6 +310,71 @@ static void test_double_jump_and_fast_fall_delay() {
     if (in.ly < -0.9f) ff_at = f;
   }
   CHECK(ff_at == 8);
+}
+
+// Off the stage: no fast fall near the edge; the up special from under the lip waits until the fighter
+// has drifted clear of the stage's side, then aims straight up (Fox and Falco turn away from the stage
+// past 0.125 to the side).
+static void test_recovery_edge() {
+  MuPcConfig c;
+  mu_pc_defaults(&c);
+  c.enabled = 1;
+  c.aggression = 0;
+  std::memset(c.move_odds, 0, sizeof c.move_odds);
+  c.move_odds[MU_PC_MOVE_SHORT_HOP] = 100;
+  c.double_jump = 0;
+  c.fast_fall = 100;
+  c.fast_fall_delay = 0;
+  MuPcState s;
+  mu_pc_reset(&s, 29);
+  MuPcView v = view();
+  v.cpu.x = v.ledge_x - 5.0f;
+  MuPcInput in;
+  mu_pc_frame(&c, &s, &v, &in);
+  v.cpu.airborne = 1;
+  v.cpu.can_act = 0;
+  v.cpu.vy = -0.5f;
+  bool fast_fell = false;
+  for (int f = 0; f < 20; ++f) {
+    mu_pc_frame(&c, &s, &v, &in);
+    if (in.ly < -0.9f) fast_fell = true;
+  }
+  CHECK(!fast_fell);
+
+  mu_pc_defaults(&c);
+  c.enabled = 1;
+  c.recovery = MU_PC_RECOVER_MIX;
+  mu_pc_reset(&s, 31);
+  v = view();
+  v.cpu.airborne = 1;
+  v.cpu.can_act = 0;
+  v.cpu.jumps_left = 0;
+  v.cpu.x = v.ledge_x + 0.5f;
+  v.cpu.y = -20.0f;
+  v.cpu.vy = -1.5f;
+  v.cpu.motion = MU_PC_MS_FALL;
+  mu_pc_frame(&c, &s, &v, &in);
+  CHECK(!(in.buttons & MU_PC_B) && in.lx > 0.9f);   // drifts out from the stage's side first
+  v.cpu.x = v.ledge_x + 3.5f;
+  mu_pc_frame(&c, &s, &v, &in);
+  CHECK(in.buttons & MU_PC_B);
+  v.cpu.motion = MU_PC_MS_SPECIAL_FIRST;
+  mu_pc_frame(&c, &s, &v, &in);
+  CHECK(in.ly > 0.9f && in.lx == 0.0f);
+
+  // "Mix": high or low is drawn again each time it is knocked off (a hit, then off the stage).
+  std::memset(c.after_odds, 0, sizeof c.after_odds);
+  c.after_odds[MU_PC_AFTER_NOTHING] = 100;
+  int high = 0, low = 0;
+  for (int k = 0; k < 20; ++k) {
+    v.cpu.hitlag = 1;
+    mu_pc_frame(&c, &s, &v, &in);
+    v.cpu.hitlag = 0;
+    v.cpu.motion = MU_PC_MS_FALL;
+    mu_pc_frame(&c, &s, &v, &in);
+    (s.plan_arg & 1 ? high : low)++;
+  }
+  CHECK(high > 0 && low > 0);
 }
 
 static void test_aerial_timing() {
@@ -585,6 +691,7 @@ int main() {
   test_run_shine();
   test_moving_target();
   test_load_version_1();
+  test_load_retired_pro_preset();
   test_throw();
   test_floorhug();
   test_waveland();
@@ -592,6 +699,7 @@ int main() {
   test_dash_jump_run_past_turn();
   test_double_jump_and_fast_fall_delay();
   test_aerial_timing();
+  test_recovery_edge();
   test_no_ground_attack_at_platform();
   test_ledgedash();
   test_rng_seed();

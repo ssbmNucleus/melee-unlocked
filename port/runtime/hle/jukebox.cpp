@@ -1,11 +1,13 @@
 ﻿// Port of Slippi's jukebox (Rust, hps_decode 0.3.0) onto the host audio mixer.
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "host_optional_work.h"
 #include "test_env.h"
 #include "jukebox.h"
-#include "host.h"
-#ifdef __APPLE__
-#include "slippi_online.h"
-#endif
+#include "audio.h"
+#include "host_disc.h"
+#include "host_log.h"
+#include "host_sim_cost.h"
+#include "host_timing.h"
 #include "audio_sinc.h"
 #include <algorithm>
 #include <atomic>
@@ -22,7 +24,6 @@
 #include <new>
 #include <string>
 #include <windows.h>
-#include <shellapi.h>
 #ifdef _WIN32
 #include <mfapi.h>
 #include <mfidl.h>
@@ -64,7 +65,6 @@ struct Song {
   size_t position = 0;            // frames played
   double phase = 0.0;            // fractional input sample when the endpoint runs above 32 kHz
   bool looped = false;
-  float gain = 1.0f;             // per-song gain, set when the song is started
   double level = 0.0;            // smoothed fade level, 0 to 1
 };
 
@@ -77,10 +77,9 @@ std::shared_ptr<Song> g_fading;   // the previous song, fading out after a stop 
 double g_gain_now = -1.0;         // smoothed output gain (mixer thread only)
 std::atomic<uint32_t> g_song_generation{0};   // a stop() or a newer start_song() cancels an in-flight decode
 std::atomic<int> g_melee_volume{254}, g_user_volume{100};
-std::atomic<float> g_next_song_gain{1.0f}, g_song_gain{1.0f};
 std::atomic<DiscReader> g_reader{nullptr};
-std::atomic<MusicPackReader> g_music_pack_reader{nullptr};
-std::atomic<bool> g_music_packs_enabled{true};
+std::atomic<const TrackOverrides*> g_track_overrides{nullptr};
+std::atomic<bool> g_track_overrides_enabled{true};
 std::atomic<bool> g_paused{false};   // set_paused: a replay viewer holding the picture
 
 uint32_t be32(const uint8_t* p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
@@ -272,9 +271,8 @@ void publish_song(const std::shared_ptr<Song>& song, uint32_t generation) {
 // where decoding all of it first left a gap of up to a second or more at the start of every song.
 // False when it could not start (the disc track plays instead). Once started, a file that fails or
 // runs past ten minutes partway ends where its decoding stopped.
-bool stream_custom_file(const std::filesystem::path& path, uint32_t generation, float gain) {
+bool stream_custom_file(const std::filesystem::path& path, uint32_t generation) {
   auto song = std::make_shared<Song>();
-  song->gain = gain;
   song->loop_frame = 0;
   song->complete.store(false, std::memory_order_relaxed);
   std::shared_ptr<StreamBuffer> buffer;
@@ -334,140 +332,26 @@ std::shared_ptr<Song> decode_custom_hps(const std::filesystem::path& path) {
   if (!in.read((char*)file.data(), (std::streamsize)file.size())) return nullptr;
   return decode_hps(file);
 }
-// The game's song files by id (lbaudio_ax.c hps_files), for the stage songs the game reports.
-const char* const kSongFiles[] = {
-    "1p_qk", "akaneia", "baloon", "bigblue", "castle", "continue", "corneria", "docmari", "ending", "famidemo",
-    "ff_1p01", "ff_1p02", "ff_bad", "ff_dk", "ff_emb", "ff_flat", "ff_fox", "ff_fzero", "ff_good", "ff_ice",
-    "ff_kirby", "ff_link", "ff_mario", "ff_nes", "ff_poke", "ff_samus", "ff_step1", "ff_step2", "ff_step3", "ff_yoshi",
-    "flatzone", "fourside", "gameover", "garden", "greatbay", "greens", "howto", "howto_s", "hyaku", "hyaku2",
-    "icemt", "inis1_01", "inis1_02", "inis2_01", "inis2_02", "intro_es", "intro_nm", "item_h", "item_s", "izumi",
-    "kongo", "kraid", "menu01", "menu02", "menu3", "mrider", "mutecity", "old_dk", "old_kb", "old_ys",
-    "onetto", "onetto2", "opening", "pokesta", "pstadium", "pura", "rcruise", "s_info1", "s_info2", "s_info3",
-    "s_new1", "s_new2", "s_newcom", "s_select", "saria", "shrine", "siren", "smari3", "sp_end", "sp_giga",
-    "sp_metal", "sp_zako", "swm_15min", "target", "venom", "vl_battle", "vl_castle", "vl_corneria", "vl_cosmos", "vl_figure1",
-    "vl_figure2", "vl_fzero", "vl_last_v2", "vs_hyou1", "vs_hyou2", "yorster", "ystory", "zebes", "testnz",
-};
-// A stage's alternate song -> its main song (lowercase stems), learned as each stage picks its music.
-std::mutex g_alternates_mutex;
-std::vector<std::pair<std::string, std::string>> g_alternates;
-std::string lower(std::string v) {
-  std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return (char)std::tolower(c); });
-  return v;
-}
 }  // namespace
-
-bool resolve_music_pack_path(const std::string& disc_path, std::filesystem::path* out) {
-  if (!out || disc_path.empty()) return false;
-  const std::string relative_text = !disc_path.empty() && (disc_path[0] == '/' || disc_path[0] == '\\')
-      ? disc_path.substr(1) : disc_path;
-  const std::filesystem::path disc = std::filesystem::u8path(relative_text).lexically_normal();
-  for (const auto& part : disc) if (part == ".." || part == ".") return false;
-  const std::string first = disc.begin() == disc.end() ? std::string() : disc.begin()->string();
-  if (_stricmp(first.c_str(), "audio") != 0) return false;
-
-  wchar_t module[32768];
-  const DWORD n = GetModuleFileNameW(nullptr, module, (DWORD)_countof(module));
-  if (!n || n >= _countof(module)) return false;
-#ifdef __APPLE__
-  // The player's user folder (--user-dir), never the read-only .app bundle the game may run from.
-  const std::filesystem::path root = std::filesystem::u8path(slippi::online::config().user_dir) / "MusicPacks";
-#else
-  const std::filesystem::path root = std::filesystem::path(std::wstring(module, n)).parent_path() / L"MusicPacks";
-#endif
-  const std::filesystem::path direct = root / disc;
-  std::error_code ec;
-  if (std::filesystem::is_regular_file(direct, ec) && !ec) { *out = direct; return true; }
-  ec.clear();
-  for (const char* extension : {".mp3", ".wav", ".m4a", ".flac", ".ogg"}) {
-    std::filesystem::path alternate = direct;
-    alternate.replace_extension(extension);
-    if (std::filesystem::is_regular_file(alternate, ec) && !ec) { *out = alternate; return true; }
-    ec.clear();
-  }
-  std::filesystem::path playlist = root / disc.parent_path() / disc.stem();
-  // One playlist for several songs (a stage's main and alternate songs): a folder named after each
-  // of them joined with "+", such as audio/ystory+smari3/. A folder named after the song alone wins.
-  if (!std::filesystem::is_directory(playlist, ec)) {
-    ec.clear();
-    const std::string stem = disc.stem().u8string();
-    std::filesystem::directory_iterator shared(root / disc.parent_path(), std::filesystem::directory_options::skip_permission_denied, ec);
-    std::vector<std::filesystem::path> matches;
-    for (std::filesystem::directory_iterator end; !ec && shared != end; shared.increment(ec)) {
-      std::error_code item_ec;
-      if (!shared->is_directory(item_ec) || item_ec) continue;
-      const std::string name = shared->path().filename().u8string();
-      for (size_t start = 0; start <= name.size();) {
-        const size_t plus = std::min(name.find('+', start), name.size());
-        if (plus - start == stem.size() && _strnicmp(name.c_str() + start, stem.c_str(), stem.size()) == 0) {
-          matches.push_back(shared->path());
-          break;
-        }
-        start = plus + 1;
-      }
-    }
-    ec.clear();
-    if (!matches.empty()) { std::sort(matches.begin(), matches.end()); playlist = matches.front(); }   // the same one every time
-  }
-  ec.clear();
-  std::vector<std::filesystem::path> tracks;
-  std::filesystem::directory_iterator it(playlist, std::filesystem::directory_options::skip_permission_denied, ec);
-  for (std::filesystem::directory_iterator end; !ec && it != end; it.increment(ec)) {
-    std::error_code item_ec;
-    if (!it->is_regular_file(item_ec) || item_ec) continue;
-    const std::string ext = it->path().extension().string();
-    if (_stricmp(ext.c_str(), ".hps") == 0 || _stricmp(ext.c_str(), ".wav") == 0 ||
-        _stricmp(ext.c_str(), ".mp3") == 0 || _stricmp(ext.c_str(), ".m4a") == 0 ||
-        _stricmp(ext.c_str(), ".flac") == 0 || _stricmp(ext.c_str(), ".ogg") == 0)
-      tracks.push_back(it->path());
-  }
-  if (tracks.empty()) {
-    // A stage's alternate song with no music of its own plays from its main song's music, so a
-    // folder made for a stage covers the whole stage.
-    std::string main;
-    { const std::string stem = lower(disc.stem().u8string());
-      std::lock_guard<std::mutex> lock(g_alternates_mutex);
-      for (const auto& a : g_alternates) if (a.first == stem) { main = a.second; break; } }
-    if (main.empty()) return false;
-    return resolve_music_pack_path((disc.parent_path() / std::filesystem::u8path(main + ".hps")).generic_u8string(), out);
-  }
-  std::sort(tracks.begin(), tracks.end());
-  static std::atomic<uint32_t> seed{(uint32_t)GetTickCount() ^ 0x9E3779B9u};
-  uint32_t value = seed.fetch_add(0x9E3779B9u, std::memory_order_relaxed);
-  value ^= value >> 16;
-  value *= 0x7FEB352Du;
-  value ^= value >> 15;
-  value *= 0x846CA68Bu;
-  value ^= value >> 16;
-  *out = tracks[value % tracks.size()];
-  return true;
-}
 
 // The disc read and HPS decode (tens of ms for a full track) run on a worker: music start time
 // is not part of the deterministic simulation, and the game's own audio must not hitch for it.
 void start_song(uint32_t disc_offset, uint32_t size) {
-  const float song_gain = g_next_song_gain.exchange(1.0f);   // belongs to this song, not the one playing
   host::SimCostScope cost(host::SIM_JUKEBOX);
   if (size == 0 || size > 64u * 1024 * 1024) { host::log("jukebox: bad song size %u", size); return; }
   const uint32_t generation = ++g_song_generation;
-  std::thread([disc_offset, size, generation, song_gain] { host::optional_work("jukebox", [&] {
+  std::thread([disc_offset, size, generation] { host::optional_work("jukebox", [&] {
     // MELEE_TEST_JUKEBOX_OOM (tests only, hidden runs): every song load runs out of memory.
     if (std::getenv("MELEE_NO_GC_ADAPTER") && host::test_env::getenv("MELEE_TEST_JUKEBOX_OOM")) throw std::bad_alloc();
     std::filesystem::path custom_path;
-    const MusicPackReader pack_reader = g_music_packs_enabled.load(std::memory_order_relaxed)
-        ? g_music_pack_reader.load() : nullptr;
-    bool custom = pack_reader && pack_reader(disc_offset, &custom_path);
-    if (!custom && g_music_packs_enabled.load(std::memory_order_relaxed)) {
-      std::string disc_path;
-      if (host::disc_find_path_by_offset(disc_offset, &disc_path))
-        custom = resolve_music_pack_path(disc_path, &custom_path);
-    }
-    if (custom) host::log("jukebox: music pack picked %s", custom_path.u8string().c_str());
+    const auto* overrides = track_overrides_enabled() ? g_track_overrides.load() : nullptr;
+    const bool custom = overrides && overrides->resolve && overrides->resolve(disc_offset, &custom_path);
     std::shared_ptr<Song> song;
     if (custom) {
       std::string ext = custom_path.extension().u8string();
       std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return (char)std::tolower(c); });
       if (ext == ".hps") song = decode_custom_hps(custom_path);
-      else if (stream_custom_file(custom_path, generation, song_gain)) return;   // playing (or replaced) already
+      else if (stream_custom_file(custom_path, generation)) return;   // playing (or replaced) already
     }
     const DiscReader reader = g_reader.load();
     // A malformed optional replacement should never mute a song that otherwise worked.
@@ -479,66 +363,21 @@ void start_song(uint32_t disc_offset, uint32_t size) {
       }
       song = decode_hps(file);
     }
-    if (song) song->gain = song_gain;
     publish_song(song, generation);
   }); }).detach();
 }
 
 void note_stage_songs(int main_song, int alternate_song) {
-  constexpr int count = (int)(sizeof kSongFiles / sizeof kSongFiles[0]);
-  if (main_song < 0 || main_song >= count || alternate_song < 0 || alternate_song >= count || main_song == alternate_song) return;
-  const std::string alt = kSongFiles[alternate_song], main = kSongFiles[main_song];
-  std::lock_guard<std::mutex> lock(g_alternates_mutex);
-  for (auto& a : g_alternates) if (a.first == alt) { a.second = main; return; }
-  g_alternates.emplace_back(alt, main);
-  host::log("jukebox: %s plays from %s's music pack when it has none of its own", alt.c_str(), main.c_str());
+  const auto* overrides = g_track_overrides.load();
+  if (overrides && overrides->note_stage_songs) overrides->note_stage_songs(main_song, alternate_song);
 }
 void set_disc_reader(DiscReader reader) { g_reader.store(reader); }
-void set_music_pack_reader(MusicPackReader reader) { g_music_pack_reader.store(reader); }
-void set_music_packs_enabled(bool enabled) { g_music_packs_enabled.store(enabled, std::memory_order_relaxed); }
-bool music_packs_enabled() { return g_music_packs_enabled.load(std::memory_order_relaxed); }
-void open_music_packs_folder() {
-  wchar_t path[32768];
-  const DWORD length = GetModuleFileNameW(nullptr, path, (DWORD)_countof(path));
-#ifdef __APPLE__
-  const std::filesystem::path folder = std::filesystem::u8path(slippi::online::config().user_dir) / "MusicPacks";
-#else
-  const std::filesystem::path folder = length && length < _countof(path)
-      ? std::filesystem::path(std::wstring(path, length)).parent_path() / L"MusicPacks"
-      : std::filesystem::path(L"MusicPacks");
-#endif
-  std::error_code ec;
-  std::filesystem::create_directories(folder, ec);
-  if (ec) { host::log("jukebox: cannot create music folder (%s)", ec.message().c_str()); return; }
-  if (!g_music_pack_reader.load()) {
-    std::vector<std::string> paths;
-    if (host::disc_music_paths(&paths) && !paths.empty()) {
-      std::ofstream list(folder / L"Tracks.txt", std::ios::trunc);
-      if (list) {
-        list << "Menu and stage music files on this game disc:\n";
-        for (const auto& disc_path : paths) list << disc_path << "\n";
-      }
-    }
-  }
-  const auto readme = folder / L"README.txt";
-  if (!std::filesystem::exists(readme, ec)) {
-    std::ofstream note(readme);
-    note << "Custom music / audio packs\n\n"
-            "1. In F1 > Audio, enable Use custom music and use Open music packs to open this build's folder.\n"
-            "2. Open Tracks.txt for the exact original names. Start the game with its ISO loaded, then open this folder again if the list is missing.\n"
-            "3. Extract downloaded ZIP packs first. The audio folder goes directly inside MusicPacks, without an extra pack-name folder.\n"
-            "Tracks.txt lists the original menu and stage music files (refresh it from Audio settings while the game is running). For /audio/name.hps, replace it with\n"
-            "MusicPacks/audio/name.hps (HPS), or MusicPacks/audio/name.mp3 (MP3), MusicPacks/audio/name.wav\n"
-            "(WAV), or another supported audio extension. For a random playlist, put audio files in\n"
-            "MusicPacks/audio/name/. The game picks one each time it starts that song.\n"
-            "Use the actual name from Tracks.txt in place of name. Keep the file's real extension; renaming an MP3 to HPS does not convert it.\n"
-            "One folder can serve several tracks (a stage's main and alternate songs): name it after each joined with +, like MusicPacks/audio/name+othername/.\n"
-            "A direct replacement takes priority over the random playlist. Leave and re-enter the stage/menu to start the new song.\n"
-            "These packs replace music, not character voices or sound effects. Check the Music and Volume sliders if silent.\n"
-            "Windows Media Foundation handles common formats; HPS files must be stereo.\n"
-            "Custom tracks play locally; other players do not need the same pack. Vanilla audio mode keeps the disc music.\n";
-  }
-  ShellExecuteW(nullptr, L"open", folder.wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+void set_track_overrides(const TrackOverrides* overrides) { g_track_overrides.store(overrides); }
+void set_track_overrides_enabled(bool enabled) { g_track_overrides_enabled.store(enabled, std::memory_order_relaxed); }
+bool track_overrides_enabled() { return g_track_overrides_enabled.load(std::memory_order_relaxed); }
+void open_track_overrides() {
+  const auto* overrides = g_track_overrides.load();
+  if (overrides && overrides->open_folder) overrides->open_folder();
 }
 void stop() {
   ++g_song_generation;
@@ -547,7 +386,6 @@ void stop() {
   g_song.reset();
 }
 void set_melee_volume(uint8_t volume) { g_melee_volume.store(volume); }
-void set_next_song_gain(float gain) { g_next_song_gain.store(gain); }
 void set_user_volume(int percent) { g_user_volume.store(std::clamp(percent, 0, 100)); }
 int user_volume() { return g_user_volume.load(); }
 
@@ -588,7 +426,7 @@ bool render(Song& song, float* acc, size_t frames, double output_rate, uint32_t 
       song.position = loop + (song.position - total) % (total - loop);
       song.looped = true;
     }
-    const double g = gains[i] * song.gain * song.level;
+    const double g = gains[i] * song.level;
     std::array<double, 2> value{};
     if (song.position >= (size_t)(half - 1) && song.position + half < total &&
         (!song.looped || song.position >= loop + half - 1)) {
@@ -626,7 +464,7 @@ void mix(float* out, size_t frames, double master, double output_rate, uint32_t 
   std::shared_ptr<Song> song, fading;
   { std::lock_guard<std::mutex> lk(g_mutex); song = g_song; fading = g_fading; }
   if (!song && !fading) { g_gain_now = -1.0; return; }
-  const double target = (g_melee_volume.load() / 254.0) * (g_user_volume.load() / 100.0) * master;
+  const double target = (g_melee_volume.load() / 254.0) * (host::audio_music_volume(user_volume()) / 100.0) * master;
   const double step = (double)OUTPUT_RATE / output_rate;
   if (g_gain_now < 0.0) g_gain_now = target;
   static thread_local std::vector<double> gains;

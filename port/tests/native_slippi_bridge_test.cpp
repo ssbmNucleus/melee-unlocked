@@ -18,9 +18,8 @@ bool fake_handler(uint8_t cmd, const uint8_t*, uint32_t, std::vector<uint8_t>& r
   return true;
 }
 int32_t call(uint8_t cmd, const uint8_t* payload, uint32_t size, uint8_t* response, uint32_t capacity,
-             uint32_t* response_size, bool savestates = false) {
-  return native_command(cmd, payload, size, response, capacity, response_size, CAPACITY, savestates,
-                        fake_handler);
+             uint32_t* response_size) {
+  return native_command(cmd, payload, size, response, capacity, response_size, CAPACITY, fake_handler);
 }
 }  // namespace
 
@@ -32,17 +31,10 @@ int main() {
   // A missing size pointer is a bounds error before anything else happens.
   CHECK(call(CMD_ONLINE_INPUTS, inputs, 27, response.data(), CAPACITY, nullptr) == NATIVE_COMMAND_BOUNDS);
 
-  // Savestates are refused without native support, even with a well-formed payload.
+  // Both valid savestate commands reach the handler.
   uint8_t savestate[32] = {};
-  CHECK(call(CMD_CAPTURE_SAVESTATE, savestate, 32, response.data(), CAPACITY, &size) == NATIVE_COMMAND_NEEDS_NATIVE_ROLLBACK);
-  CHECK(size == 0);
-  CHECK(call(CMD_LOAD_SAVESTATE, savestate, 32, response.data(), CAPACITY, &size) == NATIVE_COMMAND_NEEDS_NATIVE_ROLLBACK);
-  CHECK(handler_calls == 0);
-
-  // With native savestates the same payloads reach the handler.
-  next_reply.clear();
-  CHECK(call(CMD_CAPTURE_SAVESTATE, savestate, 32, response.data(), CAPACITY, &size, true) == NATIVE_COMMAND_OK);
-  CHECK(call(CMD_LOAD_SAVESTATE, savestate, 32, response.data(), CAPACITY, &size, true) == NATIVE_COMMAND_OK);
+  CHECK(call(CMD_CAPTURE_SAVESTATE, savestate, 32, response.data(), CAPACITY, &size) == NATIVE_COMMAND_OK);
+  CHECK(call(CMD_LOAD_SAVESTATE, savestate, 32, response.data(), CAPACITY, &size) == NATIVE_COMMAND_OK);
   CHECK(handler_calls == 2);
 
   // Response buffer checks.
@@ -86,11 +78,11 @@ int main() {
   // 0xFA carries both the Ranked query (empty) and the replay viewer's gate (frame + phase). The gate
   // must reach the host, or replay pause, jumps, fast forward and take over do nothing.
   const uint8_t gate_ask[5] = {0, 0, 1, 0x2C, 0}, gate_restore[5] = {0, 0, 1, 0x2C, 1}, gate_bad[5] = {0, 0, 1, 0x2C, 2};
-  CHECK(command_payload_valid(CMD_YOUGAME_RANKED, nullptr, 0));
-  CHECK(command_payload_valid(CMD_YOUGAME_RANKED, gate_ask, 5));
-  CHECK(command_payload_valid(CMD_YOUGAME_RANKED, gate_restore, 5));
-  CHECK(!command_payload_valid(CMD_YOUGAME_RANKED, gate_bad, 5));
-  CHECK(!command_payload_valid(CMD_YOUGAME_RANKED, gate_ask, 4));
+  CHECK(command_payload_valid(CMD_NATIVE_MENU_FLAGS, nullptr, 0));
+  CHECK(command_payload_valid(CMD_NATIVE_MENU_FLAGS, gate_ask, 5));
+  CHECK(command_payload_valid(CMD_NATIVE_MENU_FLAGS, gate_restore, 5));
+  CHECK(!command_payload_valid(CMD_NATIVE_MENU_FLAGS, gate_bad, 5));
+  CHECK(!command_payload_valid(CMD_NATIVE_MENU_FLAGS, gate_ask, 4));
   std::printf("native slippi bridge: ok\n");
   return 0;
 }

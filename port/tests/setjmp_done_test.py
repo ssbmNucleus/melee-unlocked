@@ -9,6 +9,7 @@ import re
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+# The game's sources (the decomp submodule holds them as real files).
 SRC = ROOT / "sourceport/extern/melee/src"
 # file, function, buffer
 SITES = [
@@ -17,10 +18,6 @@ SITES = [
     ("sysdolphin/baselib/hsd_3B5C.c", "hsd_803B6BE4_inline", "state.work->jmp"),
 ]
 DIRECTIVE = re.compile(r"\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b")
-
-
-def section(patch, path):
-    return patch.split(f"+++ b/{path}", 1)[1].split("\ndiff --git ", 1)[0]
 
 
 def strip_comments(text):
@@ -70,16 +67,14 @@ def body(text, function):
 
 
 class SetjmpDoneTest(unittest.TestCase):
-    def test_patch_defines_and_uses_the_clear(self):
-        patch = (ROOT / "sourceport/patches/melee-native.patch").read_text(encoding="utf-8", errors="surrogateescape")
-        header = section(patch, "src/Runtime/Gecko_setjmp.h")
-        self.assertIn("+#define SETJMP_DONE(env) __builtin_memset(&(env), 0, sizeof(env))\n", header)
-        self.assertIn("+#define SETJMP_DONE(env) ((void) 0)\n", header)
+    def test_sources_define_and_use_the_clear(self):
+        header = (SRC / "Runtime/Gecko_setjmp.h").read_text(encoding="utf-8", errors="surrogateescape")
+        self.assertIn("#define SETJMP_DONE(env) __builtin_memset(&(env), 0, sizeof(env))\n", header)
+        self.assertIn("#define SETJMP_DONE(env) ((void) 0)\n", header)
         for path, function, buffer in SITES:
-            self.assertGreaterEqual(section(patch, f"src/{path}").count(f"+    SETJMP_DONE({buffer});\n"), 1, path)
+            text = (SRC / path).read_text(encoding="utf-8", errors="surrogateescape")
+            self.assertGreaterEqual(text.count(f"SETJMP_DONE({buffer});\n"), 1, path)
 
-    @unittest.skipUnless((SRC / "Runtime/Gecko_setjmp.h").is_file(),
-                         "prepared decomp absent: Runtime/Gecko_setjmp.h is missing")
     def test_every_return_clears_the_buffer(self):
         setjmp_h = SRC / "Runtime/Gecko_setjmp.h"
         self.assertIn("__builtin_setjmp", setjmp_h.read_text(), "prepare the sources first: tools/prepare_native_sources.py")
@@ -102,8 +97,6 @@ class SetjmpDoneTest(unittest.TestCase):
                     after = statements[i + 1] if i + 1 < len(statements) else ""
                     self.assertTrue(after.startswith("return"), f"{function}: clear not at an exit")
 
-    @unittest.skipUnless((SRC / "Runtime/Gecko_setjmp.h").is_file(),
-                         "prepared decomp absent: Runtime/Gecko_setjmp.h is missing")
     def test_no_other_setjmp_site(self):
         sites = set()
         for source in sorted(SRC.rglob("*.[ch]")):

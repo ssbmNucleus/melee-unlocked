@@ -183,19 +183,14 @@ class FileAndCommandTests(unittest.TestCase):
         self.assertFalse(batch.is_vanilla(mod))
         self.assertFalse(batch.is_vanilla(broken))
 
-    def test_engine_and_base_disc_are_separate_from_graphics(self):
+    def test_native_playback_launch_options(self):
         args = argparse.Namespace(out=self.root, exe=Path("playback.exe"),
-            iso=Path("mod.iso"), replay=Path("replay.slp"), engine="static",
-            mod_base_iso=Path("vanilla.iso"), visible=False, backend="d3d11")
+            iso=Path("retail.iso"), replay=Path("replay.slp"), visible=False, backend="d3d11")
         with mock.patch.dict(compare.os.environ, {"REPLAY_COMPARE_EXTRA": ""}):
             cmd = compare.game_command(args)
         self.assertEqual(cmd[cmd.index("--backend") + 1], "d3d11")
-        self.assertEqual(cmd[cmd.index("--mod-base-iso") + 1], "vanilla.iso")
-        self.assertIn("--sys-dir", cmd)
         for flag in ("--hidden", "--no-music", "--user-dir", "--settings-path"):
             self.assertIn(flag, cmd)
-        args.engine = "source"
-        self.assertNotIn("--sys-dir", compare.game_command(args))
 
     def test_game_nonzero_exit_cannot_pass_from_a_recording(self):
         reference = fixture_slp(self.root / "reference.slp")
@@ -220,10 +215,10 @@ class BatchTests(unittest.TestCase):
         self.slp = fixture_slp(self.root / "input.slp")
         self.out = self.root / "output"
         self.out.mkdir()
-        self.args = argparse.Namespace(engine="static", iso=self.root / "disc.iso",
-            exe=self.root / "playback.exe", backend="d3d12", mod_base_iso=self.root / "base.iso",
+        self.args = argparse.Namespace(iso=self.root / "disc.iso",
+            exe=self.root / "playback.exe", backend="d3d12",
             timeout=1, allow_preframe_ulp=False, no_cache=False)
-        self.common = {"engine": "static", "exe_sha256": "first-build"}
+        self.common = {"exe_sha256": "first-build"}
 
     def fake_comparison(self, cmd, **kwargs):
         out = Path(cmd[cmd.index("--out") + 1])
@@ -255,8 +250,6 @@ class BatchTests(unittest.TestCase):
             self.assertTrue(batch.result_passes(first))
             self.assertTrue(second["cached"])
             self.assertEqual(proc.call_count, 1)
-            self.assertIn("--mod-base-iso", proc.call_args.args[0])
-            self.assertIn("--engine", proc.call_args.args[0])
             batch.run(self.slp, self.out, self.args, dict(self.common, exe_sha256="new-build"))
             self.assertEqual(proc.call_count, 2)
             self.slp.write_bytes(self.slp.read_bytes() + b"changed")
@@ -315,22 +308,21 @@ class BatchTests(unittest.TestCase):
             opts = ["--src", str(src), "--count", "1", "--out", str(self.out)]
             self.assertEqual(batch.main(opts), 1)
             run.assert_not_called()
-            self.assertEqual(batch.main(opts + ["--include-mods", "--engine", "static"]), 0)
-            self.assertEqual(run.call_args.args[2].engine, "static")
+            self.assertEqual(batch.main(opts + ["--include-mods"]), 0)
+            run.assert_called_once()
 
     def test_hash_changes_for_disc_dll_and_options(self):
-        for p in (self.args.exe, self.args.iso, self.args.mod_base_iso,
+        for p in (self.args.exe, self.args.iso,
                   self.root / "melee_game.dll"):
             p.write_bytes(b"initial")
         tools = self.root / "tools"
         tools.mkdir()
         for name in ("replay_compare.py", "melee_iso.py"):
             (tools / name).write_bytes(b"tool")
-        self.args.engine = "source"
         with mock.patch.object(batch, "ROOT", self.root), \
                 mock.patch.dict(batch.os.environ, {}, clear=True):
             first = batch.run_identity(self.args)
-            for path in (self.args.iso, self.args.mod_base_iso, self.root / "melee_game.dll"):
+            for path in (self.args.iso, self.root / "melee_game.dll"):
                 with self.subTest(path=path.name):
                     path.write_bytes(b"changed")
                     self.assertNotEqual(first, batch.run_identity(self.args))

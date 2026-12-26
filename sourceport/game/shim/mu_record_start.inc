@@ -47,9 +47,6 @@ static void record_player(u8* g, const PlayerInitData* p)
  * the replay format does. msrb is the online match state (Slippi's MSRB), NULL offline; the online
  * fields come from it exactly where SendGameInfo copies them. */
 enum {
-    MSRB_P1_NAME = 46, MSRB_P1_CONNECT_CODE = 201, MSRB_P1_SLIPPI_UID = 241,
-    MSRB_MATCH_ID = 910, MSRB_ALT_STAGE_MODE = 961,
-    MSRB_RANKED_PLAYER_INFO = 962,   /* Slippi 3.7.0: RPI_SIZE (16) per port, then 4 bot flags */
     GS_NAMETAG = 0x161, GS_PAL = 0x1A1, GS_FROZEN_PS = 0x1A2, GS_MINOR = 0x1A3, GS_MAJOR = 0x1A4,
     GS_NAME = 0x1A5, GS_CODE = 0x221, GS_UID = 0x249, GS_LANGUAGE = 0x2BD, GS_MATCH_ID = 0x2BE,
     GS_GAME_NUMBER = 0x2F1, GS_TIEBREAK = 0x2F5,
@@ -60,8 +57,9 @@ enum {
     GS_SIZE = GS_IS_BOT + GS_IS_BOT_LENGTH,   /* 0x33D: the command byte and 828 payload bytes */
 };
 int mu_ps_frozen_toggle(void);
+void mu_online_record_game_numbers(unsigned int* game, unsigned int* tiebreak);   /* mu_online.c */
 
-static void emit_game_start(const StartMeleeData* data, const u8* msrb)
+static void emit_game_start(const StartMeleeData* data, const u8* msrb, const u8* forms, u32 seed)
 {
     u8 b[GS_SIZE];
     int i;
@@ -69,29 +67,28 @@ static void emit_game_start(const StartMeleeData* data, const u8* msrb)
     b[1] = 3; b[2] = 20; b[3] = 0;   /* replay version 3.20.0 */
     record_rules(b + 5, &data->rules);
     for (i = 0; i < 6; ++i) record_player(b + 5 + 0x60 + 0x24 * i, &data->players[i]);
-    /* The recorded copy only: a human Zelda holding A starts as Sheik, and a costume the character
-     * does not have records as the first one. */
+    /* Online Game Start is sent before player initialization. Offline has the
+     * initialized forms, including the CPU's, from the actual match. */
     for (i = 0; i < 4; ++i) {
         u8* p = b + 5 + 0x60 + 0x24 * i;
-        if (p[1] == 0 && p[0] == CKind_Zelda && (HSD_PadCopyStatus[i].button & HSD_PAD_A)) {
+        if (forms != NULL && (p[1] == Gm_PKind_Human || p[1] == Gm_PKind_Cpu) &&
+            (p[0] == CKind_Zelda || p[0] == CKind_Seak) &&
+            (forms[i] == CKind_Zelda || forms[i] == CKind_Seak))
+        {
+            p[0] = forms[i];
+        } else if (msrb != NULL && p[1] == 0 && p[0] == CKind_Zelda &&
+                   (HSD_PadCopyStatus[i].button & HSD_PAD_A)) {
             p[0] = CKind_Seak;
         }
     }
     for (i = 0; i < 4; ++i) {
         u8* p = b + 5 + 0x60 + 0x24 * i;
+        if (msrb == NULL) p[0xA] = GM_NAMETAG_COUNT;   /* no local card identity */
         if (p[1] == 0 && (s8) p[3] >= (s8) gm_GetNumCostumesForCKind(p[0])) {
             p[3] = 0;
         }
     }
-#if MU_MAKER
-    /* Melee Maker: every player's build in the block's spare bytes, as its Dolphin build records it
-     * (maker/platform/replay_builds.c). */
-    if (mu_bm_maker()) {
-        extern void BAM_ReplayBuildsStamp(u8* info);
-        BAM_ReplayBuildsStamp(b + 5);
-    }
-#endif
-    put32(b, 0x13D, *HSD_RandSeedPtr);
+    put32(b, 0x13D, seed);
     for (i = 0; i < 4; ++i) {   /* UCF dashback and shield drop, per port: the General Codes' */
         put32(b, 0x141 + i * 8, mu_general_codes() ? 1 : 0);
         put32(b, 0x145 + i * 8, mu_general_codes() ? 1 : 0);
@@ -104,28 +101,38 @@ static void emit_game_start(const StartMeleeData* data, const u8* msrb)
         }
     }
     b[GS_PAL] = 0;
-    b[GS_FROZEN_PS] = (u8) (msrb != NULL ? msrb[MSRB_ALT_STAGE_MODE] : mu_ps_frozen_toggle());
+    b[GS_FROZEN_PS] = (u8) (msrb != NULL ? muw_match_state_rx_alt_stage_mode(msrb) : mu_ps_frozen_toggle());
     b[GS_MINOR] = gm_GetCurrentSceneIndex();
     b[GS_MAJOR] = gm_GetCurrentGameMode();
     if (msrb != NULL) {
         for (i = 0; i < 4; ++i) {
             if (b[5 + 0x60 + 0x24 * i + 1] != 0) continue;   /* humans only */
-            memcpy(b + GS_NAME + 31 * i, msrb + MSRB_P1_NAME + 31 * i, 31);
-            memcpy(b + GS_CODE + 10 * i, msrb + MSRB_P1_CONNECT_CODE + 10 * i, 10);
-            memcpy(b + GS_UID + 29 * i, msrb + MSRB_P1_SLIPPI_UID + 29 * i, 29);
+            memcpy(b + GS_NAME + 31 * i, muw_match_state_rx_player_name(msrb, i),
+                   MUW_MATCH_STATE_RX_PLAYER_NAME_BYTES);
+            memcpy(b + GS_CODE + 10 * i, muw_match_state_rx_connect_code(msrb, i),
+                   MUW_MATCH_STATE_RX_CONNECT_CODE_BYTES);
+            memcpy(b + GS_UID + 29 * i, muw_match_state_rx_uid(msrb, i),
+                   MUW_MATCH_STATE_RX_UID_BYTES);
         }
     }
     b[GS_LANGUAGE] = (u8) lbLang_GetSavedLanguage();
     if (msrb != NULL) {
-        memcpy(b + GS_MATCH_ID, msrb + MSRB_MATCH_ID, 51);
-        /* The game number within this search (and the tiebreak number, ranked only) is kept by
-         * the host, which sees the searches; it fills GS_GAME_NUMBER in. */
+        memcpy(b + GS_MATCH_ID, muw_match_state_rx_match_id(msrb), MUW_MATCH_STATE_RX_MATCH_ID_BYTES);
+        /* The game number and the tiebreak number, from the game prep data as SendGameInfo takes
+         * them (mu_online_start_melee has just set them for this game): Ranked counts the set's
+         * games and its tiebreaks, the other modes count the games since the last search. */
+        {
+            unsigned int game, tiebreak;
+            mu_online_record_game_numbers(&game, &tiebreak);
+            put32(b, GS_GAME_NUMBER, game);
+            put32(b, GS_TIEBREAK, tiebreak);
+        }
         /* Ranked info and bot flags, every online mode, copied together (the MSRB keeps them in
          * this order); a local game writes zeroes. */
-        memcpy(b + GS_RANKED_PLAYER_INFO, msrb + MSRB_RANKED_PLAYER_INFO,
+        memcpy(b + GS_RANKED_PLAYER_INFO, msrb + MUW_MATCH_STATE_RX_RANKED,
                GS_RANKED_PLAYER_INFO_LENGTH + GS_IS_BOT_LENGTH);
     }
-#ifdef MU_AKANEIA_FIGHTERS
+#ifdef MU_FIGHTER_PLUGINS
     /* Convert the final serialized copy only. Costume and Zelda checks above use native kinds;
      * the replay keeps the original disc's external ids for Dolphin compatibility. */
     for (i = 0; i < 6; ++i) {

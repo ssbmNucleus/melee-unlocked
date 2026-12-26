@@ -1,9 +1,5 @@
-/* MxDt.dat, the m-ex data file, as it sits in memory: big-endian, its pointer words relocated in
- * place by the archive loader (shim/mu_mex.c reads it). The layout of m-ex's MexTK mxdt.h and
- * stage.h, checked on Akaneia 1.0.1 and ACE 2.0.0. Shared by shim/mu_mex.c and the native m-ex stage
- * services (mexstages/common/mu_gr_mex.c), which hand stage code these tables as MEX_GetData does
- * on the console. Never include it next to the TM-CE MexTK headers (tmce/MexTK): the names are
- * theirs. */
+/* Layout used by the installed fighter tables. Keep this separate from the TM-CE MexTK headers,
+ * which declare types with the same names. */
 #ifndef MU_MEX_DATA_H
 #define MU_MEX_DATA_H
 
@@ -12,7 +8,6 @@
 #include "mu_disc.h"
 
 
-/* ---- MxDt.dat layout (big-endian, relocated in place by the archive loader) ---- */
 typedef DISC_PTR(char) MexStr;
 
 typedef struct MexMeta {
@@ -123,61 +118,6 @@ typedef struct MexKirby {
     DISC_PTR(void) x14;               /* +14 [internal] words, all zero on the disc (runtime) */
 } DISC_STRUCT MexKirby;
 
-/* ---- MxDt "stage" (word 10) and the stage descriptor rows (word 11), m-ex MexTK stage.h ----
- * run-source/rel09-stages/PLAN.md 1.1. Every word that holds a callback, the map gobj table, the
- * joints or a collision table is a raw address of the retail main.dol: never relocated, never
- * dereferenced here. shim/mu_mex_stage.c turns them into native objects by matching MxDt rows 0
- * to 70 against the native retail rows. */
-typedef struct MexStageExt {
-    u32 internal;   /* external stage id -> internal id; then two words, 0 on both discs */
-    u32 x4, x8;
-} DISC_STRUCT MexStageExt;
-
-typedef struct MexStageColl {
-    u32 internal;
-    u32 table;      /* raw retail address of the mpLib_803BF248 row's table */
-} DISC_STRUCT MexStageColl;
-
-typedef struct MexPlaylistSong {
-    u16 song;       /* -1 (0xFFFF) is an error on the console */
-    u16 chance;
-} DISC_STRUCT MexPlaylistSong;
-
-typedef struct MexPlaylist {
-    u32 count;
-    DISC_PTR(MexPlaylistSong) songs;
-} DISC_STRUCT MexPlaylist;
-
-typedef struct MexStage {
-    DISC_PTR(MexStageExt) ext;            /* +0  [external] 12 bytes each */
-    DISC_PTR(u8) sound;                   /* +4  [internal] 3 bytes each: bank, reverb, third byte */
-    DISC_PTR(MexStageColl) coll;          /* +8  [internal] */
-    DISC_PTR(MexItemLookup) items;        /* +C  [internal] stage item kinds (m-ex 237 to 252) */
-    DISC_PTR(MexStr) names;               /* +10 [internal] */
-    DISC_PTR(MexPlaylist) playlists;      /* +14 [internal] */
-} DISC_STRUCT MexStage;
-
-/* The retail StageData layout, 13 words. */
-typedef struct MexGrDesc {
-    u32 grkind;
-    u32 map_gobjs;                        /* raw retail address */
-    MexStr file;                          /* relocated string */
-    u32 on_init, on_demo_init, on_load, on_start, callback4, on_touch_line, on_check_shadow_render;
-    u32 flags2;
-    u32 joints;                           /* raw retail address */
-    u32 joint_count;
-} DISC_STRUCT MexGrDesc;
-typedef DISC_PTR(MexGrDesc) MexGrDescPtr;
-
-/* MxDt "music" (word 5), m-ex MexTK MexMusicTable; +C read on both discs: one label per song
- * id ("2PM (Evening)", Shift JIS), the same count as +0. */
-typedef struct MexMusic {
-    DISC_PTR(MexStr) files;        /* +0 [song id] the .hps file name, no folder */
-    DISC_PTR(u8) menu_playlist;    /* +4 {u16 song, u16 chance} each */
-    u32 menu_playlist_count;       /* +8 */
-    DISC_PTR(MexStr) labels;       /* +C [song id] the song's display name */
-} DISC_STRUCT MexMusic;
-
 /* One item logic table of an item kind m-ex adds (kind 237 on): the 15 words of the game's
  * ItemLogicTable (it/kinds/types.h, the same order). Word 0 is relocated (a state table in
  * MxDt.dat) or 0; the callbacks are raw retail main.dol addresses, or 0: never called. An itFunction
@@ -206,19 +146,13 @@ typedef struct MexData {
      * functions, or 0); a fighter file's ftFunction export overrides its own entries. */
     DISC_PTR(MexWords) fighter_function;
     DISC_PTR(MexSsm) ssm;         /* the sound banks, by bank id */
-    DISC_PTR(MexMusic) music;     /* +14 */
+    u32 unused_music;
     DISC_PTR(MexEffect) effect;   /* the effect files, by effect file index */
     DISC_PTR(MexItem) item;       /* +1C the item tables */
     DISC_PTR(MexKirby) kirby;     /* +20 */
     /* +24 [kbFunction index] -> [internal]: retail functions, 0 for every added fighter (their hat
-     * files export their own). Not read: the added abilities are C (akaneia/common/mu_ak_kirby.c). */
+     * files export their own). Not read: the added abilities are C (mexft/common/mu_ak_kirby.c). */
     DISC_PTR(MexWords) kirby_function;
-    DISC_PTR(MexStage) stage;               /* +28 */
-    DISC_PTR(MexGrDescPtr) stage_desc;      /* +2C [internal] */
 } DISC_STRUCT MexData;
-
-/* The mexData root while the mod view is served, NULL in the retail view and on a retail disc
- * (shim/mu_mex.c). */
-MexData* mu_mex_root(void);
 
 #endif

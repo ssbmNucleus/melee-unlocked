@@ -31,7 +31,6 @@ struct SessionCallbacks {
 
 struct SessionOptions {
   uint64_t connect_limit_us = 8 * 1000000;   // from start() to both descriptors verified
-  uint64_t input_limit_us = 7 * 1000000;     // a wait for the peer's inputs longer than this ends the match
   int32_t game_frame_us = 16683;             // the game's 59.94 Hz frame, which the time sync is built on
   int32_t host_frame_us = 16667;             // what the host's pacer ticks at speed 1.0
   bool time_sync = true;                     // shed, advance and speed corrections every 30 frames
@@ -50,6 +49,9 @@ struct SessionOptions {
   // Early inputs (revision 2): send the local player's early pads to a peer that takes them, and
   // predict from the peer's. Off, nothing is sent and every received SAMPLE is dropped.
   bool early_inputs = true;
+  // Delay given to the local game in B3, independent of the verified descriptor. Zero uses
+  // the descriptor's default for callers that do not supply a local setting.
+  uint8_t local_input_delay = 0;
 };
 
 struct EndpointInfo {
@@ -105,10 +107,6 @@ class RollbackSession {
   // Before start(). The identity signs the handshake and, later, the result file.
   void configure(const SessionCallbacks& callbacks, const SessionOptions& options);
   void set_identity(const PeerIdentity& identity);
-  // Only when the descriptor already names this side's session key (a lobby that exchanged the
-  // keys before the game started): the X25519 secret that belongs to it. Otherwise a fresh key is
-  // made for every start() and written into the session's copy of the descriptor.
-  void set_session_secret(const Bytes32& x25519_secret);
 
   // Opens the socket and begins connecting. Returns at once; false with failure_text() set when
   // the descriptor is not playable or the socket cannot be opened.
@@ -120,7 +118,7 @@ class RollbackSession {
   // Pumps the network. Never waits. Harmless to call from the host as well as the pump thread.
   void tick();
 
-  // Command 0xB0. `reply` always comes back kInputsReplySize bytes long.
+  // Command 0xB0. `reply` comes back kInputsReplySize bytes long, or as the one byte "disconnected".
   void on_inputs(int32_t frame, int32_t finalized, uint32_t finalized_checksum, uint8_t delay,
                  const uint8_t pad[kPadGameSize], std::vector<uint8_t>& reply);
   // The same from the raw 25-byte command payload. A short payload answers "disconnected".
@@ -138,7 +136,7 @@ class RollbackSession {
   bool peer_takes_early_pads() const;
   // The Source Port host only, after on_inputs: appends the peer's early inputs to that reply (the
   // native game reads past the fixed 297 bytes when they are there). Unchanged while early inputs
-  // are off. on_inputs itself always answers exactly kInputsReplySize bytes.
+  // are off, and on a one-byte "disconnected" answer.
   void append_early_pads(std::vector<uint8_t>& reply);
 
   // More than one game over one connection. on_game_end() sends NEXT when another game may follow;

@@ -1,7 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-#ifdef YOUGAME_AGENT_TEST_HOOK
-#include "yougame_agent_paths.h"
-#endif
 #include "net_trace_file.h"
 #include <chrono>
 #include <filesystem>
@@ -12,12 +9,7 @@ namespace net_trace {
 namespace {
 
 constexpr auto kBatch = std::chrono::milliseconds(500);   // rows wait this long at most for the disk
-// What the log lines below start with: a neutral word in the build without the Slippi layer.
-#ifdef MELEE_NO_SLIPPI
-#define NET_TRACE_LOG_PREFIX "net: "
-#else
 #define NET_TRACE_LOG_PREFIX "slippi: "
-#endif
 
 std::string file_name(const std::string& path) {
   const size_t slash = path.find_last_of("\\/");
@@ -35,6 +27,16 @@ std::string trace_path(const std::string& slp_path) {
            (base[n - 2] | 0x20) == 'p' && (base[n - 1] | 0x20) == 'z')   // a compressed replay (.slpz)
     base.resize(n - 5);
   return base + ".trace";
+}
+
+std::string pending_trace_path(const std::string& replay_dir, FileId id) {
+  const std::string name = "Game_unsaved_" + std::to_string(_getpid()) + "_" + std::to_string(id) + ".trace.part";
+#ifdef _WIN32
+  // A bare drive such as C: is rooted by the backslash.
+  return replay_dir + "\\" + name;
+#else
+  return (std::filesystem::path(replay_dir) / name).string();
+#endif
 }
 
 Writer::Writer(Log log) : log_(log), thread_([this] { run(); }) {}
@@ -57,9 +59,9 @@ void Writer::post(Command&& command, bool wake) {
   if (wake) wake_.notify_one();
 }
 
-void Writer::begin(const std::string& replay_dir, const std::string& slp_path) {
+void Writer::begin(FileId id, const std::string& replay_dir, const std::string& slp_path) {
   Command c;
-  c.kind = Command::Begin; c.a = replay_dir; c.b = slp_path;
+  c.kind = Command::Begin; c.id = id; c.a = replay_dir; c.b = slp_path;
   post(std::move(c), true);
 }
 // Rows do not wake the worker: it collects them every kBatch.
@@ -68,14 +70,14 @@ void Writer::add(const Record& record) {
   c.kind = Command::Row; c.record = record;
   post(std::move(c), false);
 }
-void Writer::end() {
+void Writer::end(FileId id) {
   Command c;
-  c.kind = Command::End;
+  c.kind = Command::End; c.id = id;
   post(std::move(c), true);
 }
-void Writer::replay_saved(const std::string& slp_path) {
+void Writer::replay_saved(FileId id, const std::string& slp_path) {
   Command c;
-  c.kind = Command::Saved; c.a = slp_path;
+  c.kind = Command::Saved; c.id = id; c.a = slp_path;
   post(std::move(c), true);
 }
 
@@ -105,7 +107,7 @@ void Writer::run() {
     if (stop) break;
   }
   close_file();
-  drop_pending();
+  for (const auto& entry : pending_) std::remove(entry.second.path.c_str());
   std::lock_guard<std::mutex> lock(mutex_);
   busy_ = false;
   idle_.notify_all();
@@ -118,75 +120,49 @@ void Writer::report_saved(const std::string& path, size_t rows) {
   log_(line);
 }
 
-// A ".part" file whose match never got a replay: nothing is kept.
-void Writer::drop_pending() {
-  if (pending_.empty()) return;
-  #ifdef YOUGAME_AGENT_TEST_HOOK
-    yougame::agent_paths::remove_output(pending_);
-#else
-    std::remove(pending_.c_str());
-#endif
-  pending_.clear();
-  pending_rows_ = 0;
+void Writer::finish_file(const std::string& path, const std::string& final, size_t rows) {
+  std::error_code ec;
+  if (path != final) std::filesystem::rename(std::filesystem::path(path), std::filesystem::path(final), ec);
+  if (!ec) report_saved(final, rows);
+  else if (log_) {
+    char line[400];
+    std::snprintf(line, sizeof line, NET_TRACE_LOG_PREFIX "session trace left at %s (cannot rename it, error %d)", file_name(path).c_str(), ec.value());
+    log_(line);
+  }
 }
 
 void Writer::close_file() {
   if (!file_) return;
   std::fclose(file_);
   file_ = nullptr;
-  if (rows_ == 0 || !marked_) {
-    #ifdef YOUGAME_AGENT_TEST_HOOK
-    yougame::agent_paths::remove_output(path_);
-#else
+  if (rows_ == 0 || !marked_ || failed_) {
     std::remove(path_.c_str());
-#endif   // no player mark or checksum disagreement
-  } else if (path_ == final_) {
-    report_saved(final_, rows_);
   } else if (!final_.empty()) {
-    std::error_code ec;
-    #ifdef YOUGAME_AGENT_TEST_HOOK
-    yougame::agent_paths::rename_output(path_, final_, ec);
-#else
-    std::filesystem::rename(std::filesystem::path(path_), std::filesystem::path(final_), ec);
-#endif
-    if (!ec) report_saved(final_, rows_);
-    else if (log_) {
-      char line[400];
-      std::snprintf(line, sizeof line, NET_TRACE_LOG_PREFIX "session trace left at %s (cannot rename it, error %d)", file_name(path_).c_str(), ec.value());
-      log_(line);
-    }
+    finish_file(path_, final_, rows_);
   } else {
-    pending_ = path_;
-    pending_rows_ = rows_;
+    pending_.emplace(id_, Pending{std::move(path_), rows_});
   }
+  id_ = 0;
   path_.clear();
   final_.clear();
   rows_ = 0;
   marked_ = false;
+  failed_ = false;
 }
 
 void Writer::handle(const Command& command) {
   switch (command.kind) {
     case Command::Begin: {
       close_file();
-      drop_pending();
       std::error_code ec;
-#ifdef YOUGAME_AGENT_TEST_HOOK
-      if (!yougame::agent_paths::replay((std::filesystem::u8path(command.a) / "Game.trace").u8string()))
-#endif
       std::filesystem::create_directories(std::filesystem::path(command.a), ec);
       if (!command.b.empty()) {
         final_ = trace_path(command.b);
         path_ = final_;
       } else {
-        // The process id keeps two clients that share a replay folder apart.
-        path_ = command.a + "\\Game_unsaved_" + std::to_string(_getpid()) + ".trace.part";
+        path_ = pending_trace_path(command.a, command.id);
       }
-#ifdef YOUGAME_AGENT_TEST_HOOK
-      file_ = yougame::agent_paths::output(path_, true);
-#else
       file_ = std::fopen(path_.c_str(), "wb");
-#endif
       if (!file_) {
         if (log_) {
           char line[400];
@@ -197,6 +173,7 @@ void Writer::handle(const Command& command) {
         return;
       }
       std::fputs(csv_header(), file_);
+      id_ = command.id;
       rows_ = 0;
       marked_ = false;
       return;
@@ -210,21 +187,16 @@ void Writer::handle(const Command& command) {
       return;
     }
     case Command::End:
-      close_file();
+      if (command.id == id_) close_file();
       return;
     case Command::Saved:
-      if (file_) {
-        if (final_.empty()) final_ = trace_path(command.a);   // renamed when the match ends
-      } else if (!pending_.empty()) {
-        const std::string target = trace_path(command.a);
-        std::error_code ec;
-        #ifdef YOUGAME_AGENT_TEST_HOOK
-    yougame::agent_paths::rename_output(pending_, target, ec);
-#else
-    std::filesystem::rename(std::filesystem::path(pending_), std::filesystem::path(target), ec);
-#endif
-        if (!ec) { report_saved(target, pending_rows_); pending_.clear(); pending_rows_ = 0; }
-        else drop_pending();
+      if (command.id == id_ && file_) {
+        if (command.a.empty()) failed_ = true;
+        else if (final_.empty()) final_ = trace_path(command.a);
+      } else if (auto pending = pending_.find(command.id); pending != pending_.end()) {
+        if (command.a.empty()) std::remove(pending->second.path.c_str());
+        else finish_file(pending->second.path, trace_path(command.a), pending->second.rows);
+        pending_.erase(pending);
       }
       return;
   }

@@ -1,6 +1,7 @@
 #include "test_env.h"
-// The PhobGCC menu, full screen in the game's gold Main Menu look (practice_menu's bars, cursor ring,
-// title, description box, button glyphs and the game's own font), driven by the controller.
+#include "settings_runtime.h"
+#include "pc_settings_internal.h"
+// PhobGCC setup and controller diagnostics for the settings dialog.
 //
 // The screens, their order, their names and their help text follow PhobGCC's PhobVision menu
 // (rp2040 menu.h, menuStrings.h), so a Phob owner finds every setting where they expect it. PhobGCC
@@ -16,7 +17,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "phob_menu.h"
 #include "phob_adapter_input.h"
-#include "yougame_link.h"
 #include "host.h"
 #include "phob.h"
 #include "phobscope.h"
@@ -141,13 +141,12 @@ MenuState g_menu[4];
 bool g_open = false;
 bool g_scopes_only = false;   // opened as the Controls tab's "Controller test": PhobScope is the top screen
 int g_port = 0;
-double g_changed_at = 0;
 PhobNativeIn g_in;
 bool g_socket_armed = false;   // the socket's own controller was let go since the menu opened
 
 int latest(int port, std::vector<host::GCScopeSample>& out, int n) {
   out.resize((size_t)n);
-  const int got = host::gcadapter_scope(port, out.data(), n);
+  const int got = gx::settings_runtime::adapter_scope(port, out.data(), n);
   out.resize((size_t)got);
   return got;
 }
@@ -303,7 +302,7 @@ std::vector<Row> rows_for(int port, MenuState& m) {
       static int sock;
       sock = port;
       Row p = value("Socket", &sock, 0, 3, "The adapter socket this menu sets up.", [](int v) { return std::to_string(v + 1); });
-      p.act = []() { g_port = sock; g_changed_at = g_in.time; };
+      p.act = []() { g_port = sock; };
       rows.push_back(p);
       break;
     }
@@ -322,7 +321,7 @@ std::vector<Row> rows_for(int port, MenuState& m) {
           m.calibrating = true;
           m.last_buttons = 0xFFFF;
           m.screen = sc;
-          g_changed_at = g_in.time;
+
         };
       };
       rows.push_back(action("Calibrate Left Stick", s.a_cal.measured ? "Done" : "", "The stick at rest, then each notch, 16 times around the gate; then turn each diagonal and modder notch to the angle you want.", begin(ASTICKCAL, ASTICK, false)));
@@ -726,7 +725,7 @@ bool run_calibration(ImDrawList* dl, int port, MenuState& m, float gx0, float gy
   const Stick which = m.cal.which;
   StickCal& saved = which == ASTICK ? m.s.a_cal : m.s.c_cal;
   host::phob::HardwareInput in;
-  const bool have = host::gcadapter_phob_raw(port, in);
+  const bool have = gx::settings_runtime::adapter_raw(port, in);
   const float rx = which == ASTICK ? in.ax / 255.0f : in.cx / 255.0f;
   const float ry = which == ASTICK ? in.ay / 255.0f : in.cy / 255.0f;
   // The reading kept for a step: the adapter's last 32 ms averaged, as the firmware averages its
@@ -748,7 +747,7 @@ bool run_calibration(ImDrawList* dl, int port, MenuState& m, float gx0, float gy
   const uint16_t b = have ? in.buttons : 0;
   const uint16_t pressed = m.last_buttons == 0xFFFF ? 0 : (uint16_t)(b & ~m.last_buttons);
   m.last_buttons = b;
-  if (pressed & PAD_START) { m.calibrating = false; m.screen = CALIBRATE; g_changed_at = g_in.time; return false; }
+  if (pressed & PAD_START) { m.calibrating = false; m.screen = CALIBRATE; return false; }
 
   const float W = gx1 - gx0;
   const Card c = card(dl, gx0 + W * 0.06f, gy0 + 110 * u, gx1 - W * 0.06f, gy1 - 110 * u, u, which == ASTICK ? "LEFT STICK" : "C-STICK", a);
@@ -804,7 +803,7 @@ bool run_calibration(ImDrawList* dl, int port, MenuState& m, float gx0, float gy
   if ((pressed & (PAD_A | PAD_L | PAD_R)) && have && cal_advance(m.cal, ax, ay, saved)) {
     m.calibrating = false;
     m.screen = CALIBRATE;
-    g_changed_at = g_in.time;
+
     say(m, which == ASTICK ? "Left stick calibrated." : "C-stick calibrated.");
     changed = true;
   }
@@ -838,7 +837,7 @@ void draw_card(ImDrawList* dl, int port, MenuState& m, float x0, float y0, float
       text(dl, c.x0 + 24 * u, ty + 194 * u, 19 * u, with_alpha(kYellow, a), held.empty() ? std::string("No buttons") : held);
       // The neutral point, from the controller's first report after it connected: the game's centre.
       host::phob::HardwareInput hw;
-      if (host::gcadapter_phob_raw(port, hw)) {
+      if (gx::settings_runtime::adapter_raw(port, hw)) {
         std::snprintf(b, sizeof b, "Origin  %d, %d   C %d, %d", hw.ax0, hw.ay0, hw.cx0, hw.cy0);
         text(dl, c.x0 + 24 * u, ty + 222 * u, 16 * u, with_alpha(IM_COL32(200, 185, 150, 255), a), b);
       }
@@ -1074,7 +1073,7 @@ void draw_card(ImDrawList* dl, int port, MenuState& m, float x0, float y0, float
   static host::phob::MenuDiagnostic limiter;
   if (limiter.due(diag, g_in.time))
     host::log("ui diag: phob menu socket %d source %s connected %d stick %d,%d", port + 1,
-              yougame::stdio_bridge() ? "mirror" : have ? "direct" : "none", have ? 1 : 0, (int)s.ax, (int)s.ay);
+              have ? "direct" : "none", have ? 1 : 0, (int)s.ax, (int)s.ay);
   const Card c = card(dl, x0, y0, x1, y1, u, m.screen == PHOBCHECK ? "HOLD A NOTCH" : "LIVE STICK", a);
   char sub[64];
   std::snprintf(sub, sizeof sub, "Socket %d   Adapter %d Hz", port + 1, (int)std::lround(host::gcadapter_poll_rate_hz()));
@@ -1123,8 +1122,6 @@ Input read_input(const PhobNativeIn& f, bool stick_nav) {
   return in;
 }
 
-float ease(float t) { t = std::clamp(t, 0.0f, 1.0f); return 1 - (1 - t) * (1 - t) * (1 - t); }
-
 bool records_with_start(Screen s) { return s == XYSCOPE || s == TIMESCOPE || s == PRESSTIME || s == REACTION; }
 
 void load_port(int port) {
@@ -1142,7 +1139,7 @@ void phob_native_request(int port, bool scopes_only) {
   g_port = std::clamp(port, 0, 3);
   g_prev = 0xFFFF;
   g_socket_armed = false;
-  g_changed_at = ImGui::GetTime();
+
   g_scopes_only = scopes_only;
   if (scopes_only) {   // straight to PhobScope's screens, unless one of them is already open
     load_port(g_port);
@@ -1187,31 +1184,37 @@ PhobNativeOut phob_native_frame(const PhobNativeIn& in_frame) {
         if (arg("zoom:") >= 0) m.coord_zoom = std::clamp(arg("zoom:"), 0, 3);
         if (arg("cursor:") >= 0) m.cursor[m.screen] = arg("cursor:");
       }
-      g_changed_at = in_frame.time - 1.0;
+
     }
   }
-  pm::font_ensure();
-  ImDrawList* dl = ImGui::GetBackgroundDrawList();
-  const float gx0 = in_frame.x0, gy0 = in_frame.y0, gx1 = in_frame.x1, gy1 = in_frame.y1;
-  const float u = (gy1 - gy0) / 720.0f, W = gx1 - gx0;
-  const float a = ease((float)(in_frame.time - g_changed_at) / 0.12f) * 0.25f + 0.75f;
   const Settings before = m.s;
   bool changed = false;
-
-  // The game behind, darkened more on the menu's side.
-  {
-    const int v0 = dl->VtxBuffer.Size;
-    dl->AddRectFilled(ImVec2(0, 0), ImVec2(ImGui::GetIO().DisplaySize.x, ImGui::GetIO().DisplaySize.y), IM_COL32(0, 0, 0, 246));
-    ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, v0, dl->VtxBuffer.Size, ImVec2(gx0, 0), ImVec2(gx1, 0), IM_COL32(0, 0, 0, 246), IM_COL32(0, 0, 0, 228));
-  }
+  const ImVec2 size = ImGui::GetIO().DisplaySize;
+  ImGui::SetNextWindowPos({0, 0});
+  ImGui::SetNextWindowSize(size);
+  ImGui::Begin("##phob_tools", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings);
+  ImGui::TextUnformatted(g_scopes_only ? "Controller test" : "PhobGCC");
+  ImGui::SameLine();
+  ImGui::TextDisabled("Adapter socket %d", port + 1);
+  ImGui::Separator();
 
   // Calibration takes the whole screen and the controller being calibrated. Its screens have no
   // rows of their own; outside a calibration they show the calibration page.
   if (!m.calibrating && (m.screen == ASTICKCAL || m.screen == ANOTCHFIX || m.screen == CSTICKCAL || m.screen == CNOTCHFIX)) m.screen = CALIBRATE;
   if (m.calibrating) {
-    pm::gold::title(dl, gx0 + 48 * u, gy0 + 40 * u, u, "PHOBGCC", a);
-    text(dl, gx0 + 52 * u, gy0 + 76 * u, 17 * u, with_alpha(kGoldText, a), node(m.cal.which == ASTICK ? (m.cal.step >= kCalPoints ? ANOTCHFIX : ASTICKCAL) : (m.cal.step >= kCalPoints ? CNOTCHFIX : CSTICKCAL)).name);
-    changed |= run_calibration(dl, port, m, gx0, gy0, gx1, gy1, u, a);
+    ImGui::SeparatorText(node(m.cal.which == ASTICK ? ASTICKCAL : CSTICKCAL).name);
+    if (ImGui::Button("Cancel calibration")) {
+      m.calibrating = false;
+      m.screen = CALIBRATE;
+    } else {
+      const ImVec2 at = ImGui::GetCursorScreenPos();
+      const ImVec2 available = ImGui::GetContentRegionAvail();
+      const float units = std::max(0.35f, std::min(available.x / 760.0f, available.y / 630.0f));
+      pm::font_ensure();
+      changed |= run_calibration(ImGui::GetWindowDrawList(), port, m, at.x, at.y - 85 * units,
+                                 at.x + available.x, at.y + available.y, units, 1.0f);
+      ImGui::Dummy(available);
+    }
   } else {
     // Rows, then the controller.
     std::vector<Row> rows = rows_for(port, m);
@@ -1219,7 +1222,7 @@ PhobNativeOut phob_native_frame(const PhobNativeIn& in_frame) {
     cur = rows.empty() ? 0 : std::clamp(cur, 0, (int)rows.size() - 1);
     // Remapping and the reaction test read the controller itself; the menu takes no input meanwhile.
     host::phob::HardwareInput hw;
-    const bool have_hw = host::gcadapter_phob_raw(port, hw);
+    const bool have_hw = gx::settings_runtime::adapter_raw(port, hw);
     const uint16_t hb = have_hw ? hw.buttons : 0;
     const uint16_t hpressed = m.last_buttons == 0xFFFF ? 0 : (uint16_t)(hb & ~m.last_buttons);
     const bool listening = m.remap_step >= 0 || m.reaction_waiting || (m.screen == REACTION && m.cap.mode == Mode::Reaction && !m.cap.done);
@@ -1253,6 +1256,23 @@ PhobNativeOut phob_native_frame(const PhobNativeIn& in_frame) {
         if (hpressed & kRemapBits[i]) { m.s.remap[m.remap_step] = (uint8_t)(1 << i); m.remap_step = -1; }
       if (m.remap_step < 0) g_prev = 0xFFFF;   // the press that answered must not also move the menu
     }
+    const auto open_page = [&](Screen target) {
+      m.screen = target;
+      m.reset_pending = -1;
+      m.cap.mode = Mode::None;
+      m.have_shown = false;
+      m.reaction_waiting = false;
+      m.cap.stick_thresh = target == PRESSTIME || target == REACTION ? 23 : 10;
+      m.cap.trigger_thresh = target == REACTION ? 49 : 255;
+    };
+    const auto activate = [&](Row& row) {
+      if (row.kind == Kind::Page) open_page(row.target);
+      else if (row.kind == Kind::Action && row.act) row.act();
+      else if (row.kind == Kind::Value && row.v && row.hi - row.lo <= 1) {
+        *row.v = *row.v == row.lo ? row.hi : row.lo;
+        if (row.act) row.act();
+      }
+    };
     if (!rows.empty()) {
       const int count = (int)rows.size();
       if (in.up) cur = (cur + count - 1) % count;
@@ -1264,12 +1284,7 @@ PhobNativeOut phob_native_frame(const PhobNativeIn& in_frame) {
         *r.v = r.hi - r.lo <= 1 ? (*r.v == r.lo ? r.hi : r.lo) : std::clamp(*r.v + dir * r.step, r.lo, r.hi);
         if (*r.v != before_v && r.act) r.act();
       }
-      if (in.a && r.enabled) {
-        if (r.kind == Kind::Page) { m.screen = r.target; g_changed_at = in_frame.time; m.reset_pending = -1; m.cap.mode = Mode::None; m.have_shown = false; m.reaction_waiting = false;
-                                    m.cap.stick_thresh = r.target == PRESSTIME || r.target == REACTION ? 23 : 10; m.cap.trigger_thresh = r.target == REACTION ? 49 : 255; }
-        else if (r.kind == Kind::Action && r.act) r.act();
-        else if (r.kind == Kind::Value && r.v && r.hi - r.lo <= 1) { *r.v = *r.v == r.lo ? r.hi : r.lo; if (r.act) r.act(); }
-      }
+      if (in.a && r.enabled) activate(r);
     }
     if (in.start) {
       if (records_with_start(m.screen)) {
@@ -1281,10 +1296,11 @@ PhobNativeOut phob_native_frame(const PhobNativeIn& in_frame) {
         out.close_all = true;
       }
     }
-    if (in.b) {
+    const auto back = [&] {
       if (m.screen == MAIN || (g_scopes_only && m.screen == SCOPE)) out.back_to_panel = true;
-      else { m.screen = node(m.screen).parent; g_changed_at = in_frame.time; m.reset_pending = -1; m.cap.mode = Mode::None; m.have_shown = false; m.reaction_waiting = false; }
-    }
+      else open_page(node(m.screen).parent);
+    };
+    if (in.b) back();
 
     // PhobScope: keep the recordings going.
     if (m.screen == TIMESCOPE) {
@@ -1313,72 +1329,63 @@ PhobNativeOut phob_native_frame(const PhobNativeIn& in_frame) {
       if (feed_capture(port, m) && m.cap.mode == Mode::Reaction) m.shown = m.cap, m.have_shown = true;
     }
 
-    // Draw: title and path, hints, the bars, the card, the description.
     rows = rows_for(port, m);
-    int& cur2 = m.cursor[m.screen];
-    cur2 = rows.empty() ? 0 : std::clamp(cur2, 0, (int)rows.size() - 1);
-    pm::gold::title(dl, gx0 + 48 * u, gy0 + 34 * u, u, g_scopes_only ? "CONTROLLER TEST" : "PHOBGCC", a);
-    std::string path;
-    for (Screen sc = m.screen; sc != MAIN && !(g_scopes_only && sc == SCOPE); sc = node(sc).parent)
-      path = std::string(node(sc).name) + (path.empty() ? "" : "  >  " + path);
-    if (path.empty()) path = g_scopes_only ? "Socket " + std::to_string(port + 1) : m.s.phob_hardware ? "PhobGCC Controller" : "Stock Controller";
-    // A path wider than the screen is drawn smaller, and if still too wide loses its first steps.
-    const float path_room = W - 82 * u;
-    for (size_t cut; tw(13 * u, path) > path_room && (cut = path.find("  >  ", 4)) != std::string::npos;)
-      path = "...  >  " + path.substr(cut + 5);
-    const float path_px = std::max(13 * u, std::min(17 * u, 17 * u * path_room / std::max(1.0f, tw(17 * u, path))));
-    text(dl, gx0 + 52 * u, gy0 + 70 * u + (17 * u - path_px) * 0.5f, path_px, with_alpha(kGoldText, a), path);
-    const char* spec = records_with_start(m.screen) ? "D:Move|A:Pick|B:Back|S:Record"
-                     : measures_stick ? "D:Move|A:Pick|B:Back|S:Close"
-                     : m.screen == MAIN || (g_scopes_only && m.screen == SCOPE) ? "A:Pick|B:Controls|S:Close" : "A:Pick|B:Back|S:Close";
-    const float hw2 = pm::legend(dl, 0, 0, u, spec, a, false);
-    pm::legend(dl, gx1 - hw2 - 40 * u, gy0 + 52 * u, u, spec, a);
-
-    const float list_x0 = gx0 + 66 * u, list_x1 = gx0 + W * 0.52f, top = gy0 + 112 * u;
-    const float h = 44 * u, pitch = 54 * u;
-    const float desc_y = gy1 - 128 * u;
-    const int visible = std::max(1, (int)((desc_y - 24 * u - top) / pitch));
-    int& t = m.top[m.screen];
-    if (cur2 < t) t = cur2;
-    if (cur2 >= t + visible) t = cur2 - visible + 1;
-    t = std::clamp(t, 0, std::max(0, (int)rows.size() - visible));
-    const float since = (float)(in_frame.time - g_changed_at);
-    for (int i = 0; i < std::min(visible, (int)rows.size()); ++i) {
-      const int idx = t + i;
-      const Row& r = rows[(size_t)idx];
-      const bool lit = idx == cur2;
-      const float slide = (1.0f - ease((since - 0.025f * i) / 0.18f)) * 70.0f * u;
-      const float ba = a * ease((since - 0.025f * i) / 0.14f);
-      const float y = top + i * pitch;
-      const float l = list_x0 + (lit ? 14 * u : 0) - slide, rr = list_x1 + (lit ? 14 * u : 0) - slide;
-      std::string val = value_text(r);
-      const float maxw = (rr - l) - tw(h * 0.5f * 0.7f, r.label) - 90 * u;   // the label may shrink to 0.7 to make room
-      // A summary that does not fit is left off rather than cut, so a cut value cannot misread.
-      if (r.kind != Kind::Value && tw(h * 0.5f * 0.84f, val) > maxw) val.clear();
-      while (!val.empty() && tw(h * 0.5f * 0.84f, val) > maxw) val.pop_back();
-      pm::gold::bar(dl, l, y, rr, h, u, lit, r.label.c_str(), val, r.enabled, ba);
-      if (lit) {
-        pm::gold::ring(dl, rr - 6 * u, y + h * 0.5f, u, (float)in_frame.time, ba);
-        if (r.kind == Kind::Value && r.enabled && r.hi - r.lo > 1) {
-          const float vpx = h * 0.5f * 0.84f, vw = tw(vpx, val), vx = rr - 45 * u - vw, cy = y + h * 0.5f;
-          const ImU32 dark = with_alpha(IM_COL32(18, 16, 10, 255), ba);
-          dl->AddTriangleFilled(ImVec2(vx - 9 * u, cy - 6 * u), ImVec2(vx - 9 * u, cy + 6 * u), ImVec2(vx - 17 * u, cy), dark);
-          dl->AddTriangleFilled(ImVec2(vx + vw + 7 * u, cy - 6 * u), ImVec2(vx + vw + 7 * u, cy + 6 * u), ImVec2(vx + vw + 15 * u, cy), dark);
+    int& cursor = m.cursor[m.screen];
+    cursor = rows.empty() ? 0 : std::clamp(cursor, 0, int(rows.size()) - 1);
+    const float footer = ImGui::GetFrameHeightWithSpacing() + 68;
+    ImGui::BeginChild("phob_content", {0, -footer}, ImGuiChildFlags_Borders);
+    ImGui::SeparatorText(node(m.screen).name);
+    std::string help = node(m.screen).about;
+    if (!rows.empty()) help = rows[cursor].about;
+    const float width = ImGui::GetContentRegionAvail().x;
+    for (int i = 0; i < int(rows.size()); ++i) {
+      auto& row = rows[i];
+      ImGui::PushID(i);
+      ImGui::BeginDisabled(!row.enabled || listening);
+      const bool selected = i == cursor;
+      if (selected) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive));
+      if (row.kind == Kind::Value && row.v && row.hi - row.lo <= 1) {
+        bool on = *row.v == row.hi;
+        if (ImGui::Checkbox(row.label.c_str(), &on)) { cursor = i; activate(row); }
+      } else if (row.kind == Kind::Value && row.v) {
+        const auto display = value_text(row);
+        ImGui::SetNextItemWidth(std::min(240.0f, width * .50f));
+        if (ImGui::SliderInt(row.label.c_str(), row.v, row.lo, row.hi, "%d", ImGuiSliderFlags_AlwaysClamp)) {
+          cursor = i;
+          if (row.act) row.act();
         }
+        if (display != std::to_string(*row.v)) {
+          ImGui::SameLine();
+          ImGui::TextDisabled("%s", display.c_str());
+        }
+      } else if (row.kind == Kind::Info) {
+        ImGui::TextWrapped("%s    %s", row.label.c_str(), row.value.c_str());
+      } else if (ImGui::Button(row.label.c_str())) {
+        cursor = i;
+        activate(row);
       }
+      if (selected) ImGui::PopStyleColor();
+      ImGui::EndDisabled();
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) || ImGui::IsItemFocused()) help = row.about;
+      ImGui::PopID();
     }
-    if ((int)rows.size() > visible) {
-      const float x = list_x1 + 34 * u, y0 = top + 4 * u, y1 = top + (visible - 1) * pitch + h - 4 * u;
-      dl->AddRectFilled(ImVec2(x, y0), ImVec2(x + 5 * u, y1), with_alpha(IM_COL32(255, 255, 255, 34), a), 3 * u);
-      const float span = y1 - y0, th = span * visible / rows.size(), ty = y0 + (span - th) * t / (float)(rows.size() - visible);
-      dl->AddRectFilled(ImVec2(x, ty), ImVec2(x + 5 * u, ty + th), with_alpha(kGold, a), 3 * u);
+    if (measures_stick) {
+      const ImVec2 at = ImGui::GetCursorScreenPos();
+      const float units = std::min(1.0f, width / 430.0f);
+      const float height = 420.0f * units;
+      pm::font_ensure();
+      draw_card(ImGui::GetWindowDrawList(), port, m, at.x, at.y, at.x + width, at.y + height, units, 1.0f);
+      ImGui::Dummy({width, height});
     }
-    draw_card(dl, port, m, list_x1 + 56 * u, top, gx1 - 46 * u, desc_y - 24 * u, u, a);
-    std::string about = rows.empty() ? node(m.screen).about : rows[(size_t)cur2].about;
-    if (m.remap_step >= 0) about = std::string("Press the button that should press ") + kRemapNames[m.remap_step] + ". Start cancels.";
-    if (!m.status.empty() && in_frame.time < m.status_until) about = m.status;
-    pm::gold::description(dl, gx0 + 46 * u, desc_y, W - 92 * u, u, about, a);
+    ImGui::EndChild();
+    if (m.remap_step >= 0) help = std::string("Press the button to assign to ") + kRemapNames[m.remap_step] + ".";
+    if (!m.status.empty() && in_frame.time < m.status_until) help = m.status;
+    ImGui::BeginChild("phob_description", {0, -ImGui::GetFrameHeightWithSpacing()}, ImGuiChildFlags_Borders);
+    ImGui::TextWrapped("%s", help.c_str());
+    ImGui::EndChild();
+    if (ImGui::Button("Back")) back();
   }
+  ImGui::End();
 
   if (std::memcmp(&before, &m.s, sizeof(Settings)) != 0) changed = true;
   if (changed) {
@@ -1406,7 +1413,8 @@ bool draw_phob_menu(int port) {
 }
 
 void draw_controller_test(int port) {
-  if (ImGui::Button("Controller test", ImVec2(260, 0))) phob_native_request(port, true);
+  if (gx::settings_widgets::Button("Controller test", ImVec2(180, 0))) phob_native_request(port, true);
+  gx::settings_help("Open the live graphs for the sticks, triggers, and buttons on this adapter socket.");
   if (ImGui::IsItemHovered())
     ImGui::SetTooltip("Input viewer, Melee stickmaps and coordinates, stick and trigger scopes with snapback,\n"
                       "dashback, pivot and powershield odds, button timing and a reaction test.\n"

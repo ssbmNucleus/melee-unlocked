@@ -5,6 +5,8 @@
 #include <vector>
 #include <cstdint>
 
+namespace gx { struct RenderOptions; }
+
 namespace source_port {
 // Maps the game's memory where the console had it. Call first in main, before other allocations.
 bool reserve_memory();
@@ -22,34 +24,25 @@ int run(void (*shutdown)(int code));
 // combination. The menus still run; only the resulting match is forced. Returns false on a
 // malformed spec, which main reports and treats as a usage error.
 bool set_match(const char* spec);
-// Explicit loose-file packs, whose roots contain disc-relative filenames. May be repeated.
-void set_mod_directory(const char* path);
-// Import changed files from a user-provided patched ISO over the retail base disc.
-// May be repeated; conflicting replacements stop startup with both profile names.
-void set_mod_iso(const char* path);
-// Mount a user-provided .gci in slot A. The source file stays untouched; card
-// writes create a private copy under --card-dir. May be repeated.
-void set_mod_gci(const char* path);
-// Mods/Profiles/<name>.ini (or a path to an .ini): the profile's layers load first, in order.
-bool set_mod_profile(const char* name, bool explicit_layer = true);
-// Content identity of the enabled mod layers; empty when none are enabled.
-const std::string& mod_fingerprint();
-// True once any --mod-profile/--mod-iso/--mod-dir/--mod-gci was given.
-bool has_mod_layers();
+bool enable_boot_match();
+// Apply saved replay choices over the launcher arguments, keeping the original destination for fallback.
+// A replay being played back (`playback`) keeps the launch destination: the saved folder is for the
+// games the player plays (a match, a replay taken over).
+void configure_replay_output(const gx::RenderOptions& options, bool playback);
+// Every folder the replay writer saves into or falls back to (the saved, launch and data Replays
+// folders), for the start's cleanup of unfinished replays.
+std::vector<std::string> replay_output_folders();
 // --replay <file.slp>: plays a Slippi replay natively (boots straight into the match, applies the
 // recorded game start data and inputs where Slippi's playback codes do) and writes the played-back
 // game as a new .slp to --replay-dir. Returns false when the file cannot be read.
 bool set_replay(const char* path);
 // --online-test mode[:character[:color]]: automated tests only. The game boots straight into an
-// online match (no menus) found through --local-peer, or through YouGame when the app (or its dev
-// bridge) launched it. Mode is direct, unranked, ranked or teams. Ranked (YouGame mode only) plays
-// the whole best-of-3 set, locking the same character in for each game, then ends the run.
+// online match using the configured peer. Ranked plays the whole best-of-three set,
+// locking the same character in for each game.
 // Returns false for a malformed spec.
 bool set_online_test(const char* spec);
-#if MU_SQUAD
 // Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026)
 bool check_squad_test(bool local_peer, bool invalid_lineup, bool net_delay = false);
-#endif
 // --slippi-menus on|off (default on): Slippi's online menus in the native game. The host serves the
 // patched menu files and sets MU_GAME_OPT_SLIPPI_MENUS; forced off with --replay, --online-test,
 // --vanilla-game or when the system files cannot be built.

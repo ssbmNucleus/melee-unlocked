@@ -5,6 +5,7 @@
  * Slippi 3.7.0), ControlAllPanels (4231), GrayPanelsForRemotePlayers (4245). Every entry point is inert unless
  * the menus flag is on and the matching online scene is current. Console struct offsets from the
  * asm are translated to decomp field names; MSRB game info stays console layout (raw bytes). */
+#include "mu_slippi_splash.h"
 #include <string.h>
 #include <stdio.h>
 #include <melee/gm/gm_1601.h>
@@ -27,10 +28,7 @@
 #include <sysdolphin/baselib/sislib_font.h>
 #include <mu_native.h>
 #include <mu_ranked.h>
-#if MU_SQUAD
 #include "mu_squad.h"
-#endif
-
 /* MSRB game info (console StartMeleeData): rules 0x60 bytes, then 0x24 per player. */
 #define GI_IS_TEAMS 0x8
 #define GI_STAGE 0xE
@@ -165,7 +163,6 @@ void mu_slippi_splash_text(void)
         }
     }
 
-#if MU_SQUAD
     /* Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026)
      * The squads were trimmed to fit memory: both players see it here, before the first frame,
      * centred in the black band above the names, split after the colon. */
@@ -189,7 +186,6 @@ void mu_slippi_splash_text(void)
             create_subtext(t, &splash_colors[2], 0.45f, 320.0f, 50.0f, "%s", rest);
         }
     }
-#endif
 
     /* Stage name */
     t = HSD_SisLib_803A6754(0, 0);
@@ -278,11 +274,6 @@ HSD_Text* mu_slippi_hud_text(void)
     return hud_text;
 }
 
-int mu_slippi_hud_canvas(void)
-{
-    return hud_canvas;
-}
-
 static void hud_cobj_cb(HSD_GObj* gobj, intptr_t pass)
 {
     /* The asm also skips drawing while the name-tag pause flag (ifnametag.c un_804D6D6C, static)
@@ -290,39 +281,82 @@ static void hud_cobj_cb(HSD_GObj* gobj, intptr_t pass)
     HSD_GObj_803910D8(gobj, pass);
 }
 
-/* Tag plate width from the encoded name, as the asm counts it (20 - glyph width per glyph). */
-static int tag_width(HSD_Text* t)
+/* The name under a damage percent and the dark plate behind it.
+ *
+ * The plate is as wide as the name is drawn, plus the same margin on both sides at every length.
+ * name_units() measures the encoded name the way the game lays it out (HSD_SisLib_803A8134: a
+ * glyph advances 32 less its two side bearings, a space 16), in glyph units before any scale. The
+ * name is drawn at NAME_SCALE and squeezed to NAME_BOX when it is wider (default_fitting), so a
+ * name of fifteen wide letters stays inside its own slot and so does its plate: in a four-player
+ * match the slots are 14 world units apart and the widest plate is NAME_BOX * NAME_FONT +
+ * 2 * PLATE_MARGIN, 9.8 (a world unit is 16 pixels of a 960 wide picture). (Slippi's own count, 20 less the left bearing per glyph from one
+ * byte past the first, came out at its floor of 60 for every name here: a short name sat on the
+ * plate and a long one ran off both ends.) */
+#define NAME_FONT 0.06f       /* the text's font size: world units per glyph unit */
+#define NAME_SCALE 0.54f      /* the name's own scale */
+#define NAME_BOX 150.0f       /* the widest a name is drawn, in scaled glyph units */
+#define PLATE_MARGIN 0.40f    /* world units of plate left and right of the name */
+#define PLATE_WORLD 5.55f     /* the plate model's width at scale 1, in world units (measured) */
+
+static float name_units(HSD_Text* t)
 {
     s32 size = 0;
-    int width = 0;
-    const u8* widths_ext;
-    u8* cur = fn_803A6FEC(t->sis_buffer, 0, &size);
+    float width = 0.0f;
+    const TextGlyphMetrics* ext = NULL;
+    const u8* cur = fn_803A6FEC(t->sis_buffer, 0, &size);
+    int guard;
     if (cur == NULL) {
-        return 60;
+        return 0.0f;
     }
-    cur += 15; /* subtext header */
-    widths_ext = DP(HSD_SisLib_804D1124[t->font_idx][1]);
-    for (;;) {
-        u8 op = cur[0];
-        if (op == 0x20) {
-            width += 20 - HSD_SisLib_8040CB00[cur[1]].left;
+    cur += 14; /* the subtext's header: 07 x x y y, 0C r g b, 0E scale x, scale y */
+    if (HSD_SisLib_804D1124[t->font_idx] != NULL) {
+        ext = (const TextGlyphMetrics*) DP(HSD_SisLib_804D1124[t->font_idx][1]);
+    }
+    for (guard = 0; guard < 256; guard++) {
+        const u8 op = cur[0];
+        if (op >= 0x20) {
+            const unsigned code = ((unsigned) cur[0] << 8) | cur[1];
+            int left = 0, right = 0;
+            if (code < 0x4000) {
+                if (code - 0x2000 < 288) {
+                    left = HSD_SisLib_8040CB00[code - 0x2000].left;
+                    right = HSD_SisLib_8040CB00[code - 0x2000].right;
+                }
+            } else if (ext != NULL) {
+                left = ext[code - 0x4000].left;
+                right = ext[code - 0x4000].right;
+            }
+            width += 32.0f - (float) (left + right - 2);
             cur += 2;
-        } else if (op == 0x40) {
-            width += 20 - (widths_ext != NULL ? widths_ext[cur[1] * 2] : 0);
-            cur += 2;
-        } else if (op == 0x0F || op == 0x00) { /* 0x00: guard, the asm stops on 0x0F only */
+        } else if (op == 0x1A) {
+            width += 16.0f;
+            cur += 1;
+        } else if (op == 0x00 || op == 0x0D || op == 0x0F) {
             break;
+        } else if (op == 0x06 || op == 0x0A || op == 0x0E) {
+            cur += 5;
+        } else if (op == 0x0C) {
+            cur += 4;
+        } else if (op == 0x05) {
+            cur += 3;
         } else {
             cur += 1;
         }
     }
-    if (width < 60) {
-        width = 60;
-    }
-    if (width > 144) {
-        width = 144;
-    }
     return width;
+}
+
+/* The plate's X scale for a name of that many glyph units; 0 for no name (no plate). */
+static float plate_scale(float units)
+{
+    float drawn = units * NAME_SCALE;
+    if (units <= 0.0f) {
+        return 0.0f;
+    }
+    if (drawn > NAME_BOX) {
+        drawn = NAME_BOX;
+    }
+    return (drawn * NAME_FONT + 2.0f * PLATE_MARGIN) / PLATE_WORLD;
 }
 
 /* InitInGame: end of ifStatus_802F665C. */
@@ -380,7 +414,7 @@ void mu_slippi_ingame_hud_init(void)
     }
 
     for (i = 0; i < 6; i++) {
-        float hud_x;
+        float hud_x, units;
         HSD_GObj* bg_gobj;
         HSD_JObj* bg;
         HSD_JObj* child = NULL;
@@ -399,13 +433,16 @@ void mu_slippi_ingame_hud_init(void)
         t->pos_x = hud_x + 0.8f;
         t->pos_y = 20.64f;
         t->pos_z = 0.0f;
-        t->box_size_x = 150.0f;
+        t->box_size_x = NAME_BOX;
         t->box_size_y = 150.0f;
         HSD_SisLib_803A6B98(t, 0.0f, 0.0f, "%s", i < 4 ? ms->names[i] : "");
-        HSD_SisLib_803A7548(t, 0, 0.54f, 0.54f);
+        HSD_SisLib_803A7548(t, 0, NAME_SCALE, NAME_SCALE);
 
-        if (tag_joint == NULL) {
-            continue;
+        units = name_units(t);
+        OSReport("[hud] name plate: port %d, name %.1f units, plate scale %.3f, hud x %.2f\n", i, units,
+                 plate_scale(units), hud_x);
+        if (tag_joint == NULL || units <= 0.0f) {
+            continue;   /* no name (an agent copy's own port): no plate either */
         }
         bg_gobj = GObj_Create(14, 15, 0);
         bg = HSD_JObjLoadJoint(tag_joint);
@@ -430,7 +467,7 @@ void mu_slippi_ingame_hud_init(void)
                 }
             }
         }
-        HSD_JObjSetScaleX(bg, (float) tag_width(t) * 0.0146f);
+        HSD_JObjSetScaleX(bg, plate_scale(units));
     }
 }
 
@@ -452,6 +489,10 @@ static int results_active(void)
 void mu_slippi_results_control_all_panels(void)
 {
     int src, i;
+#ifdef MU_FIGHTER_PLUGINS
+    extern void mu_ak_results_portrait(void);
+    mu_ak_results_portrait();
+#endif
     if (!results_active()) {
         return;
     }
@@ -466,6 +507,11 @@ void mu_slippi_results_control_all_panels(void)
 /* GrayPanelsForRemotePlayers: remote panels take the CPU (grey) colour. */
 u8 mu_slippi_results_slot_type(int port, u8 slot_type)
 {
+#ifdef MU_FIGHTER_PLUGINS
+    /* Called for each occupied panel just after the retail name is set. */
+    extern void mu_ak_results_name(int);
+    mu_ak_results_name(port);
+#endif
     if (!results_active()) {
         return slot_type;
     }

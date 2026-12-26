@@ -52,21 +52,38 @@ void mu_ranked_setup_think(void)
 {
     const MuRankedSetupModel* model = mu_ranked_setup_model();
     const MuRankedSetupStep* step;
+    MuRankedSetupView before;
     unsigned down, repeat;
     int port = gm_801677F0();
     mu_ranked_view_sync(&view, model);
     down = mu_ranked_pad_buttons(gm_GetButtonsTriggered(port));
     repeat = mu_ranked_pad_buttons(gm_801A36C0(port));
+    memcpy(&before, &view, sizeof before);
     if (mu_ranked_view_input(&view, model, down, repeat)) {
         if (mu_ranked_setup_submit(&view.draft, 0)) lbAudioAx_80024030(1);
     } else if (down || repeat) {
+        /* GameSetup.c:597-715: the move sound for a press that moved or changed something (a
+         * stage, the OK/Redo hover, a strike, Redo, a color), and for B on a stage step even with
+         * nothing to clear. Up and down, Start, or left and right on the color step's lone OK
+         * change nothing and stay silent; 0.1.1 played it for any press. */
         step = mu_ranked_setup_current(model);
-        if (step && step->player == model->local_player) lbAudioAx_80024030(2);
+        if (step && step->player == model->local_player &&
+            (memcmp(&before, &view, sizeof view) != 0 ||
+             ((down & MU_SETUP_B) && !view.dialog &&
+              (step->type == MU_SETUP_STRIKE || step->type == MU_SETUP_STAGE))))
+            lbAudioAx_80024030(2);
     }
     /* Publish half-filled strikes and dialog costumes BEFORE a timeout tick. */
     if (view.step == model->step && model->status == MU_SETUP_ACTIVE)
         mu_ranked_setup_set_draft(&view.draft);
+    step = mu_ranked_setup_current(model);
+    const unsigned step_before = model->step;
+    const int theirs = step && step->player != model->local_player && model->status == MU_SETUP_ACTIVE;
     mu_ranked_setup_frame();
+    if (theirs && model->step != step_before && model->status == MU_SETUP_ACTIVE) {
+        lbAudioAx_80024030(1);
+        OSReport("ranked setup: the opponent finished step %u (sound)\n", step_before);
+    }
     mu_ranked_view_sync(&view, model);
     step = mu_ranked_setup_current(model);
     if (step && step->player == model->local_player && panic_step != model->step &&

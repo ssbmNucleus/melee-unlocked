@@ -1,5 +1,5 @@
 // Entirely synthetic images: no retail disc bytes and no game process.
-#include "sysgen_disc.h"
+#include "disc_image_reader.h"
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -99,26 +99,5 @@ int main() {
     check(!reader.read_dol(8, out), "truncated or out-of-bounds DOL refused");
   }
 
-  int current_verifies = 0, current_reads = 0;
-  host::sysgen::Disc current;
-  current.verify_retail = [&] { ++current_verifies; return false; };
-  current.read = [&](const std::string&, size_t, Bytes& out) { ++current_reads; out = {42}; return true; };
-  const auto lazy_path = root / "lazy.iso";
-  host::DiscImageReader base(lazy_path.u8string());
-  auto selected = host::sysgen::boot_disc("", base, current, 8, fake_dol);
-  Bytes out;
-  check(!selected.verify_retail() && current_verifies == 1, "without base, current retail verifier unchanged");
-  check(selected.read("asset.dat", 3, out) && out == Bytes({42}) && current_reads == 1,
-        "without base, current disc reader unchanged");
-  selected = host::sysgen::boot_disc(lazy_path.u8string(), base, current, 8, fake_dol);
-  // Create the image after constructing the reader AND selecting callbacks: neither opens it.
-  write(lazy_path, image);
-  check(selected.verify_retail(), "base opens lazily and verifies its own DOL");
-  check(selected.read("ASSET.DAT", 4, out) && out == Bytes({'T', 'W', 'O', '!'}), "base supplies its own FST and bytes");
-  check(!selected.read("ASSET.DAT", 3, out), "base callback enforces expected size");
-  check(current_verifies == 1 && current_reads == 1, "base callbacks never touch current disc");
-  host::DiscImageReader invalid(path.u8string());
-  selected = host::sysgen::boot_disc(path.u8string(), invalid, current, 8, fake_dol);
-  check(!selected.verify_retail(), "invalid base refuses verification without fallback to current disc");
   std::cout << checks << " checks passed\n";
 }

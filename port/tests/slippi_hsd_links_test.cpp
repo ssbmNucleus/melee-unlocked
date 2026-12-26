@@ -5,7 +5,10 @@
 // it also works on real files, as the crate's tests/local_files.rs: every disc archive must round
 // trip byte for byte, both shipped files are resolved against the disc and reported link by status,
 // and each result is compared structurally with the file of the same name in --ref (slpCSS.dat
-// stands in for SlippiCSS_gui.dat, its name before Slippi 3.7.0).
+// stands in for SlippiCSS_gui.dat, its name before Slippi 3.7.0). The repository no longer has those
+// files (port/slippi_sys*/GameFiles holds none of the three menu files): give the folder the game
+// rebuilt them into from the disc, <--sysgen-data-dir or the user folder's parent>/SysGenerated/Sys
+// (%LOCALAPPDATA%\MeleeUnlocked\User\SysGenerated\Sys for a player's install).
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "slippi_hsd_links.h"
 

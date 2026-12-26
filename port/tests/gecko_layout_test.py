@@ -2,18 +2,20 @@
 Source Port accepts: which variables (tools/gecko_targets.py) and which code types
 (tools/gecko_coverage.py, the rules port/runtime/host/user_gecko.cpp implements)."""
 
-import struct
 import re
+import struct
 import sys
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "recomp"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 import gecko  # noqa: E402
 import gecko_coverage  # noqa: E402
+from unittest.mock import patch
 import gecko_targets  # noqa: E402
 
+
+import gecko_functions
 
 class GeckoLayoutTest(unittest.TestCase):
     def test_linux_neutral_respawn_clone_cannot_be_half_patched(self):
@@ -27,19 +29,22 @@ class GeckoLayoutTest(unittest.TestCase):
         # The console symbol stays in the host map; only the native patch eligibility changes.
         self.assertIn('"fn_8016719C"', (root / 'port/runtime/host/user_gecko_targets.h').read_text())
 
-    def test_results_upgrade_matches_new_generated_caves(self):
-        header = Path(__file__).resolve().parents[1] / "runtime/hle/offline_results_code_policy.h"
-        text = header.read_text()
-        save = int(re.search(r"kSaveNext = 0x([0-9A-Fa-f]+)u", text).group(1), 16)
-        restore = int(re.search(r"kRestoreNext = 0x([0-9A-Fa-f]+)u", text).group(1), 16)
-        codes = {lines[0][0]: lines for _, flag, lines in gecko.PORT_CODES if flag == "offline_results"}
-        self.assertEqual(codes[0xC21A5B00][1][1], save)
-        self.assertEqual(codes[0xC21A5B18][2][0], restore)
-
-    def test_mod_unlock_sites_match_generated_switches(self):
-        header = Path(__file__).resolve().parents[1] / "runtime/hle/unlock_code_policy.h"
-        addresses = {int(a, 16) for a in re.findall(r"case 0x([0-9A-Fa-f]+)u:", header.read_text())}
-        self.assertEqual(addresses, set(gecko.TWO_WAY_TEXT))
+    def test_inlined_linux_functions_cannot_be_patched(self):
+        # A native entry point is insufficient when the same function was also inlined.
+        root = Path(__file__).resolve().parents[2]
+        table = root / "sourceport/game/shim/mu_gecko_functions_linux.inc"
+        functions = re.findall(r"^MU_GECKO_FN\([^,]+, (\w+),", table.read_text(), re.M)
+        names = ("Command_Execute", "Toy_803062BC", "Toy_803063D4")
+        types = {1: ("DW_TAG_base_type", {"DW_AT_byte_size": 4, "DW_AT_encoding": 5})}
+        subs = {i: {"DW_AT_name": name, "DW_AT_type": 1, "DW_AT_external": 1}
+                for i, name in enumerate(names, 2)}
+        for i in range(2, 5):
+            subs[i + 3] = {"DW_AT_low_pc": 0x100 * i, "DW_AT_high_pc": 32, "DW_AT_abstract_origin": i}
+        with patch.object(gecko_functions, "read_dwarf", return_value=(types, subs, {2, 3})):
+            allowed, refused = gecko_functions.eligible(Path("fixture.elf"), "unused", 16)
+        self.assertEqual(refused, {names[0]: "inlined", names[1]: "inlined"})
+        self.assertEqual(allowed, {names[2]: 0x41})
+        self.assertEqual(set(names).intersection(functions), {names[2]})
 
     def test_host_gated_port_codes_are_a_final_suffix(self):
         normal = gecko.GeckoCode("normal")
@@ -148,7 +153,7 @@ class SourcePortGeckoWriteTest(unittest.TestCase):
 
     def test_code_write_is_refused_with_the_function_name(self):
         self.assertEqual(self.write(0x04100010, 0x60000000),
-                         "writes game code at ftCo_Attack_Example: needs the Static Recomp engine")
+                         "writes game code at ftCo_Attack_Example, which is compiled C here")
 
     def test_pointer_bearing_object_is_refused_by_name(self):
         self.assertEqual(self.write(0x04400028, 0x80100000), "writes callback_table, which holds pointers")
@@ -187,7 +192,7 @@ class SourcePortGeckoTableTest(unittest.TestCase):
         self.assertEqual(gecko_targets.check_write(self.symbols, 0x803D05D6, 4), "writes past the end of ftPr_Init_803D05C8")
         code = gecko_targets.find(self.symbols, 0x80003100)
         self.assertEqual(gecko_targets.check_write(self.symbols, 0x80003100, 4),
-                         "writes game code at %s: needs the Static Recomp engine" % code.name)
+                         "writes game code at %s, which is compiled C here" % code.name)
 
     def test_no_supported_ranges_overlap(self):
         supported = [s for s in self.symbols if s.kind == gecko_targets.OK]
@@ -674,6 +679,29 @@ class SourcePortGeckoStructTest(unittest.TestCase):
         self.assertEqual(gecko_targets.string_size("a\\n\\x41\\0"), 5)
         self.assertEqual(gecko_targets.string_size("\u3042"), 3)   # one two-byte character
         self.assertIsNone(gecko_targets.string_size("\\q"))
+
+
+class GeneralIniBytesTest(unittest.TestCase):
+    """The derived General INI and the recording header stay the bytes shipped before the copy went."""
+
+    INI = "112350d1326f6f001e450a4b61dc85c913b3041dd746b6a9e6a5cdd3721bb0cc"
+    HEADER = "3bb31996fe724353bd77ee325982dc7a24caa0d63f05ff543201fa5b5a0b54f6"
+
+    def test_pinned_bytes(self):
+        import hashlib
+        import subprocess
+        import tempfile
+        import general_ini
+        root = Path(__file__).resolve().parents[2]
+        derived = general_ini.general_ini_bytes()
+        canon = (root / "port/slippi_sys/GameSettings/GALE01r2.ini").read_bytes()
+        self.assertEqual(b"\r\n" in derived, b"\r\n" in canon)
+        self.assertEqual(hashlib.sha256(derived.replace(b"\r\n", b"\n")).hexdigest(), self.INI)
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / "native_recording_codes.h"
+            subprocess.check_call([sys.executable, str(root / "tools/native_recording_codes.py"), str(out)])
+            header = out.read_bytes().replace(b"\r\n", b"\n")
+        self.assertEqual(hashlib.sha256(header).hexdigest(), self.HEADER)
 
 
 class SourcePortGeckoBuiltInTest(unittest.TestCase):

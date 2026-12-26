@@ -7,10 +7,15 @@ symbols.txt. globals(model_text): {stc name: (type text, address, decomp symbol,
 import bisect
 import os
 import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import tmce_upstream as U  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SYMBOLS = os.path.join(ROOT, 'sourceport', 'extern', 'melee', 'config', 'GALE01', 'symbols.txt')
-MEXTK = os.path.join(ROOT, 'run-source', 'tmce-src', 'MexTK')
+# The upstream checkout at the pin (--upstream when run by itself, else TMCE_UPSTREAM, else run-source/tmce-src).
+MEXTK = os.path.join(U.checkout(sys.argv if __name__ == '__main__' else None), 'MexTK')
 R13 = 0x804DB6A0
 
 

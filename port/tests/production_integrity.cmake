@@ -1,9 +1,6 @@
-# Window/game-free checks of the production scanner, overlay and session policy.
+# Retail disc identity and launch policy checks.
 add_executable(port_production_integrity_test
-  "${PROJECT_SOURCE_DIR}/port/tests/production_integrity_test.cpp"
-  "${PROJECT_SOURCE_DIR}/port/runtime/host/mod_scan.cpp"
-  "${PROJECT_SOURCE_DIR}/port/runtime/host/mod_profile.cpp"
-  "${PROJECT_SOURCE_DIR}/port/runtime/host/source_mod_overlay.cpp")
+  "${PROJECT_SOURCE_DIR}/port/tests/production_integrity_test.cpp")
 target_compile_features(port_production_integrity_test PRIVATE cxx_std_17)
 target_include_directories(port_production_integrity_test PRIVATE
   "${PROJECT_SOURCE_DIR}/port/runtime/host")
@@ -16,17 +13,20 @@ elseif(APPLE)
     "${PROJECT_SOURCE_DIR}/port/tests/identity_stubs/hash_apple.cpp")
   target_include_directories(port_production_integrity_test PRIVATE
     "${PROJECT_SOURCE_DIR}/port/tests/identity_stubs")
+elseif(MELEE_BUILD_NATIVE_LINUX)
+  target_link_libraries(port_production_integrity_test PRIVATE port_linux_test_platform)
 endif()
 add_test(NAME port_production_integrity COMMAND port_production_integrity_test)
-add_test(NAME port_real_disc_vanilla COMMAND port_production_integrity_test --real-disc)
-set_tests_properties(port_real_disc_vanilla PROPERTIES SKIP_RETURN_CODE 77)
-target_compile_definitions(port_production_integrity_test PRIVATE
-  MU_INTEGRITY_FIXTURE_DIR="${PROJECT_SOURCE_DIR}")
+if(NOT MELEE_BUILD_NATIVE_LINUX)
+  add_test(NAME port_real_disc_vanilla COMMAND port_production_integrity_test --real-disc)
+  set_tests_properties(port_real_disc_vanilla PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 # Compile the actual small C policy functions against window-free host/online stubs.
 # Keep the test tied to the game implementation without compiling or launching the game.
 file(READ "${PROJECT_SOURCE_DIR}/sourceport/game/shim/mu_20xx_ai.c" ai_source)
 string(REPLACE "\r\n" "\n" ai_source "${ai_source}")
-string(FIND "${ai_source}" "int mu_20xx_ai_enabled(void)" ai_start)
+# From ai_global (the option and test switch for every CPU) through mu_20xx_ai_enabled.
+string(FIND "${ai_source}" "static int ai_global(void)" ai_start)
 string(FIND "${ai_source}" "unsigned int mu_20xx_ai(void*" ai_end)
 math(EXPR ai_length "${ai_end} - ${ai_start}")
 string(SUBSTRING "${ai_source}" ${ai_start} ${ai_length} ai_policy)
@@ -42,9 +42,6 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
   "${PROJECT_SOURCE_DIR}/sourceport/game/shim/mu_20xx_ai.c")
 target_include_directories(port_production_integrity_test PRIVATE
   "${CMAKE_CURRENT_BINARY_DIR}" "${PROJECT_SOURCE_DIR}/port/runtime/abi")
-foreach(mode plain yougame vanilla)
+foreach(mode plain vanilla)
   add_test(NAME port_native_ai_env_${mode} COMMAND port_production_integrity_test --native-ai-${mode})
 endforeach()
-find_package(Python3 COMPONENTS Interpreter REQUIRED)
-add_test(NAME port_production_env_wiring
-  COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/port/tests/production_env_wiring_test.py")

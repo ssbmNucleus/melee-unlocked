@@ -48,7 +48,7 @@ int main() {
   const auto path = root / "synthetic.gcm";
   const auto hash = [&](const std::vector<uint8_t>& v) {
     { std::ofstream out(path, std::ios::binary | std::ios::trunc); out.write(reinterpret_cast<const char*>(v.data()), v.size()); CHECK(out.good()); }
-    return source_port::mods::gc_content_sha1(path, [] { return TestSha1{}; });
+    return host::gc_content_sha1(path, [] { return TestSha1{}; });
   };
   const auto original = image(false);
   const auto expected = hash(original);
@@ -65,7 +65,7 @@ int main() {
   v = original; put(v, 0x3800 + 28, 0xffffff00); CHECK(hash(v).empty());
   v = original; put(v, 0x428, 0xffffffff); CHECK(hash(v).empty());
   v = original; v.resize(0x100); CHECK(hash(v).empty());
-  CHECK(source_port::mods::gc_content_sha1(root / "absent", [] { return TestSha1{}; }).empty());
+  CHECK(host::gc_content_sha1(root / "absent", [] { return TestSha1{}; }).empty());
   CHECK(fs::remove_all(root) == 2);
   std::puts("GC content SHA-1: layout invariance, covered regions, raw names and malformed inputs passed");
 }

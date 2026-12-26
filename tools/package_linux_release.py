@@ -1,31 +1,58 @@
 #!/usr/bin/env python3
-"""Package the Linux release: release/MeleeUnlocked-<version>-linux-x86_64.tar.gz.
+"""Package the Linux release: release/NucleusClient-<version>-linux-x86_64.tar.gz, and beside it the
+same folder as NucleusClient-<version>-linux-x86_64.zip with its sidecar manifest
+NucleusClient-<version>-linux-x86_64.manifest.json, which is what SSBM Nucleus installs (the tar.gz is
+for people who download the game by hand).
 
-The same game files as the Windows zip (tools/package_release.py: Sys, SysPlayback, the CRT shader
-pack, the settings appearance assets, translations, licenses), with the Linux Source Port, its game
-library (with melee_game.dbg and melee_game.snapexcl), the Linux launcher and, in lib/, every
-library they need that differs between distributions, so the archive runs on any x86-64 desktop
-without installing anything. The archive's root folder is MeleeUnlocked-<version>, which is what the
-updater unpacks and copies over the installed folder.
+The same game files as the Windows client zip (windows-build/client_release.py: Sys, SysPlayback,
+deltas, the settings appearance assets, Training Mode CE's TM/ files, the
+license texts), with the Linux Source Port, its game library (melee_game.snapexcl beside it; the
+crash symbols melee_game.dbg stay out of the archive) and, in lib/, every library they need that
+differs between distributions, so the archive runs on any x86-64 desktop without installing
+anything. The archive's root folder has the archive's name. Nucleus.sh (port/linux/Nucleus.sh)
+starts the game with the folder's own places and asks for the disc the first time.
 
-Run inside Linux (WSL is fine) after tools/build_linux.py:
-    python3 tools/package_linux_release.py
+The manifest is the Windows client's (windows-build/client_release.py: format 1, kind
+"nucleus-client", name, version, git commit, the packaged program's --print-info answer, every
+file's path, size and SHA-256) with two additions SSBM Nucleus requires of a Linux package:
+"platform": "linux-x86_64", and "executable": true on each file that is a program (SSBM Nucleus
+sets the executable bit on those files and on no others; nothing in the zip's own mode bits is
+used). release-manifest.json in the folder is the manifest without "zip"; the sidecar adds the
+zip's name, size and SHA-256. Only a public build is packaged (NUCLEUS_PUBLIC_BUILD on both
+halves, tools/build_linux.py --public): the program must answer "public_build": true and
+melee_game.so must export mu_public_build. The Linux program cannot read its own library, so its
+--print-info says "game_public_build": null; the export is checked here, and by SSBM Nucleus.
+
+Run inside Linux (WSL is fine) after tools/build_linux.py --public:
+    python3 tools/package_linux_release.py --skip-compat     # AVX2 only, as the Windows client
+    python3 tools/package_linux_release.py                   # also the SSE2 compatibility build
 """
 import argparse
+import datetime as dt
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
-import struct
 import subprocess
 import sys
 import tarfile
-import build_content_release
+import zipfile
+
+from sys_data import stage_release_sys
 
 ROOT = Path(__file__).resolve().parents[1]
 EXE = 'melee_' + 'source'
+# The manifest SSBM Nucleus reads (the same as windows-build/client_release.py, plus PLATFORM).
+MANIFEST_NAME = 'release-manifest.json'
+MANIFEST_FORMAT = 1
+KIND = 'nucleus-client'
+PLATFORM = 'linux-x86_64'
+PUBLIC_BUILD_SYMBOL = 'mu_public_build'   # sourceport/game/shim/mu_entry.c, exported only by a public build
+VERSION_RE = re.compile(r'^\d+\.\d+\.\d+$')
+FORBIDDEN_SHIPPED_NAMES = frozenset({'pipelines.bin', 'recipes.bin', 'vk_recipes.bin'})
 
 # Libraries the system must provide itself: the C runtime and the loader, the graphics driver stack,
 # the display server's client libraries, the sound server's, and udev (from AppImage's exclude list).
@@ -39,71 +66,81 @@ SYSTEM_LIBRARIES = (
     'libfontconfig', 'libfreetype', 'libexpat', 'libz.so', 'libgcc_s.so',
 )
 
-README = """Melee Unlocked {version} for Linux
+README = """Nucleus Unlocked {version} for Linux
+{underline}
 
-Melee Unlocked runs Super Smash Bros. Melee natively on Linux: the same Source Port as on Windows,
-with Slippi online, replays and Watch live, spectating, mods, skins, music packs, Gecko codes, the
-settings panel, and GameCube adapters, box controllers and other pads. You need your own clean,
-uncompressed Melee NTSC 1.02 disc image; none is included.
+Super Smash Bros. Melee NTSC 1.02 as a native Linux program, compiled from the game's C source
+(melee_source with melee_game.so): the same game as the Windows client, with Slippi online,
+replays, the Mods menu, skins and music packs. You need your own Melee NTSC 1.02 disc image; nothing
+from the game is included. Not affiliated with, endorsed by, or supported by Nintendo, HAL
+Laboratory or the Slippi team. This is the first Linux release.
 
-Experimental: this is the first Linux version. If something does not work, Help > Send logs in
-the launcher sends us your log and a note. The Static Recomp engine (needed for Melee 3D) is
-Windows only for now.
+What you need
+
+  - A 64-bit (x86-64) Linux desktop (X11, or Wayland with XWayland) with glibc {glibc} or newer:
+    Ubuntu {ubuntu} or newer, or another distribution of the same age.{too_old}
+{cpu}
+  - A graphics driver with OpenGL 4.5: Mesa (Intel, AMD) or NVIDIA's own driver.
+  - Your own Melee NTSC 1.02 disc image (an .iso, game ID GALE01, revision 1.02). Other versions,
+    PAL discs and compressed images are refused.
+  - zenity or kdialog to choose the disc in a window (most desktops have one). Without them, start
+    the game with the disc's path.
+  Every other library the game needs is in lib/ beside it; nothing has to be installed.
 
 Start
 
-  ./MeleeUnlocked
+  Unpack this folder anywhere you can write to, then from a terminal in it:
 
-Choose your disc image on the Play page, then Play. Settings opens the full settings panel, which
-is also in game (F1). Replays lists your replays and the Slippi Launcher's; Watch live plays the
-broadcast you open in the Slippi Launcher's Spectate tab. Online is the Melee Unlocked lobby, shared
-with Windows players on the same version.
+    ./Nucleus.sh                      the first time it asks for your disc (or takes melee.iso from
+                                      this folder) and remembers it
+    ./Nucleus.sh /path/to/melee.iso   that disc
+    ./Nucleus.sh --settings           the settings window (video, audio, controllers ...)
 
-For Steam Game Mode, add the launch option --play to open the game directly without a launcher
-window. It uses the ISO and replay choices saved in launcher.ini and picks the compatibility
-game on older processors. You can also run ./MeleeUnlocked --play --iso "/path/to/melee.iso".
+  Escape closes the game. The settings are not in the game window: change them in the settings
+  window. ./melee_source --help lists the command line for a launcher or a script.
 
-Requirements
+Controllers
 
-  - An x86-64 Linux desktop and an OpenGL 4.5 graphics driver (Mesa or NVIDIA). Processors without
-    AVX2 (older than Intel Haswell 2013 or AMD Ryzen) start the compatibility build beside the game.
-  - Everything else the game needs is in lib/ beside it.
-  - zenity or kdialog for file pickers (most desktops have one).
-
-GameCube adapter, box controllers, PlayStation and Switch Pro pads
-
-  Give your desktop user access once, then unplug and reconnect the device:
+  Xbox-style, PlayStation and Switch Pro pads and other SDL game controllers work at once. For a
+  GameCube controller adapter (Nintendo's, or one in Wii U mode), give your desktop user access
+  once, then unplug and reconnect it:
 
     sudo install -m 644 51-melee-unlocked-gc-adapter.rules /etc/udev/rules.d/
     sudo udevadm control --reload-rules
 
-  Xbox-style and other pads work without it.
-
 Music packs
 
-  F1 > Audio > turn on Use custom music > Open music packs. Tracks.txt there lists the original
-  track names. For /audio/name.hps, put your song at MusicPacks/audio/name.mp3 (or .wav, .m4a,
-  .flac, .ogg, or stereo .hps). For random picks, put several songs in MusicPacks/audio/name/; one
-  folder named name+othername serves both tracks, such as a stage's main and alternate songs. A
-  direct replacement comes before a playlist. Extract ZIP packs first: audio goes directly inside
-  MusicPacks. Leave and re-enter the stage or menu to hear a new song. Packs replace music, not
-  voices or sound effects.
-
-Updates
-
-  The launcher and the game's settings panel offer each new version and install it in place.
+  Settings window > Audio > turn on Use custom music > Open music packs. Tracks.txt there lists the
+  original track names. For /audio/name.hps, put your song at MusicPacks/audio/name.mp3 (or .wav,
+  .m4a, .flac, .ogg, or stereo .hps). For random picks, put several songs in
+  MusicPacks/audio/name/; one folder named name+othername serves both tracks, such as a stage's main
+  and alternate songs. A direct replacement comes before a playlist. Extract ZIP packs first: audio
+  goes directly inside MusicPacks. Packs replace music, not voices or sound effects.
 
 Saves, settings and logs
 
-  Everything stays in this folder: User/ (memory card, Slippi sign-in), port-settings.ini,
-  Replays/, melee_port.log. Help > Send logs sends the log to the developer with your note.
+  Standalone settings, memory cards, the remembered disc and replays stay in
+  $XDG_DATA_HOME/Nucleus Client, or ~/.local/share/Nucleus Client. To migrate a previous
+  standalone install, extract this release over it and run Nucleus.sh once. If a file exists in both places, the old
+  copy stays in the old extraction. New recordings go to the Slippi Launcher's replay
+  folder or ~/Slippi if either exists. The game log and crash report are beside the game.
 
-Licensing
+Credits and licensing
 
-  Melee Unlocked is free software under the GNU General Public License version 3 or later
-  (licenses/COPYING.txt, notices in licenses/NOTICE.txt). The libraries in lib/ keep their own
-  licenses, in licenses/.
+  Nucleus Unlocked is built from Melee Unlocked by Hero88go and the Melee Unlocked contributors
+  (https://github.com/Hero88go/melee-unlocked), by way of Melee Unlocked: Slippi Ranked by 0xburn.
+  Melee Unlocked is free software under the GNU General Public License, version 3 or (at your
+  option) any later version: licenses/COPYING.txt, with the notices in licenses/NOTICE.txt. The
+  libraries in lib/ and the programs in bin/ keep their own licenses, in licenses/.
 """
+
+CPU_AVX2 = """  - A processor with AVX2: Intel Core 4th generation (Haswell, 2013) or newer, or any AMD Ryzen.
+    Nucleus.sh says so plainly on a processor without it."""
+CPU_COMPAT = """  - Any x86-64 processor. On one without AVX2 (older than Intel Haswell, 2013, or AMD Ryzen),
+    Nucleus.sh starts the compatibility build beside the game, melee_source_compat."""
+# The oldest Ubuntu release with each glibc, for the README's plain-words requirement.
+UBUNTU_GLIBC = ((2, 39, '24.04'), (2, 35, '22.04'), (2, 31, '20.04'), (2, 27, '18.04'))
+LAUNCHER = ROOT / 'port/linux/Nucleus.sh'
 
 UDEV = (ROOT / 'port/linux/51-melee-unlocked-gc-adapter.rules')
 
@@ -136,25 +173,14 @@ def bundled(name):
     return not any(name.startswith(prefix) for prefix in SYSTEM_LIBRARIES)
 
 
-def shader_pak():
-    shaders = ROOT / 'port/third_party/slang-shaders'
-    if not (shaders / 'crt').is_dir():
-        raise SystemExit(f'missing shader presets: {shaders}')
-    entries = sorted((p.relative_to(shaders).as_posix(), p.read_bytes()) for p in shaders.rglob('*') if p.is_file())
-    digest = hashlib.sha256()
-    for entry, data in entries:
-        digest.update(entry.encode('utf-8') + b'\0' + data)
-    pak = bytearray(b'MUSHPAK1' + digest.hexdigest()[:16].encode('ascii') + struct.pack('<I', len(entries)))
-    for entry, data in entries:
-        raw = entry.encode('utf-8')
-        pak += struct.pack('<H', len(raw)) + raw + struct.pack('<I', len(data)) + data
-    return bytes(pak)
-
-
-def agent_test_hook_enabled(executable):
-    # Inspect the artifact rather than a possibly stale CMake cache. The hook loader always
-    # carries this filename, including in stripped builds (the production scanner uses it too).
-    return b'agent-test.json' in executable.read_bytes()
+def min_glibc(binaries):
+    """The newest GLIBC_x.y symbol version any of the binaries asks for: the oldest glibc they all run on."""
+    newest = (2, 0)
+    for binary in binaries:
+        listing = subprocess.run(['objdump', '-T', str(binary)], capture_output=True, text=True).stdout
+        for major, minor in re.findall(r'\bGLIBC_(\d+)\.(\d+)', listing):
+            newest = max(newest, (int(major), int(minor)))
+    return newest
 
 
 def package_snapexcl(source: Path, library: Path, original: Path):
@@ -172,18 +198,111 @@ def package_snapexcl(source: Path, library: Path, original: Path):
         for line in lines) + '\n')
 
 
+def git(*args):
+    return subprocess.run(['git', *args], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for block in iter(lambda: f.read(1 << 20), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def exports(library, symbol):
+    """Whether the ELF library defines `symbol` in its dynamic symbol table."""
+    listing = subprocess.run(['nm', '-D', '--defined-only', str(library)], capture_output=True, text=True).stdout
+    return any(line.split()[-1:] == [symbol] for line in listing.splitlines())
+
+
+def probe(folder, version, programs):
+    """The packaged program's own --print-info answer, once it says it is the public build of this
+    version and each game library exports PUBLIC_BUILD_SYMBOL (the Linux program cannot read its
+    library, so it answers "game_public_build": null). Nothing else is packaged."""
+    before = sorted(p.relative_to(folder).as_posix() for p in folder.rglob('*') if p.is_file())
+    info = None
+    for program, library in programs:
+        done = subprocess.run([str(folder / program), '--print-info'], cwd=folder, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=60)
+        try:
+            said = json.loads(done.stdout)
+        except json.JSONDecodeError:
+            raise SystemExit(f'{program} --print-info did not answer JSON (exit {done.returncode}): {done.stdout[:200]!r}')
+        if done.returncode != 0 or 'error' in said:
+            raise SystemExit(f'{program} --print-info failed (exit {done.returncode}): {done.stdout[:300]}')
+        if said.get('version') != version:
+            raise SystemExit(f'{program} --print-info says version {said.get("version")!r}, the release is {version!r}')
+        if said.get('engine') != 'source':
+            raise SystemExit(f'{program} --print-info says engine {said.get("engine")!r}, not the Source Port')
+        if said.get('public_build') is not True:
+            raise SystemExit(f'{program} is not a public build (--print-info public_build is not true): '
+                             'build with tools/build_linux.py --public')
+        if said.get('game_public_build') is False or not exports(folder / library, PUBLIC_BUILD_SYMBOL):
+            raise SystemExit(f'{library} is not a public build (it does not export {PUBLIC_BUILD_SYMBOL}): '
+                             'build with tools/build_linux.py --public')
+        info = info or said
+    after = sorted(p.relative_to(folder).as_posix() for p in folder.rglob('*') if p.is_file())
+    if after != before:
+        raise SystemExit(f'{EXE} --print-info wrote files into the release folder')
+    text = json.dumps(info)
+    for form in {str(folder), str(folder.resolve())}:   # no build machine's path in the manifest
+        text = text.replace(json.dumps(form)[1:-1], '<release>')
+    return json.loads(text)
+
+
+def shipped_files(folder):
+    """Every file of the release, as the archives hold it: no crash symbols, no manifest."""
+    return sorted(p.relative_to(folder).as_posix() for p in folder.rglob('*')
+                  if p.is_file() and not p.name.endswith('.dbg') and p.relative_to(folder).as_posix() != MANIFEST_NAME)
+
+
+def file_entries(folder, *, program_starts=(b'\x7fELF', b'#!')):
+    """path, size and sha256 of each shipped file, and "executable": true on a program: a file whose
+    owner may execute it and that starts as an ELF file or a #! script (SSBM Nucleus refuses a marked
+    file that starts any other way)."""
+    entries = []
+    for rel in shipped_files(folder):
+        path = folder / rel
+        if path.is_symlink():
+            raise SystemExit(f'{rel} is a link: SSBM Nucleus installs plain files only')
+        entry = {'path': rel, 'size': path.stat().st_size, 'sha256': sha256_file(path)}
+        if path.stat().st_mode & stat.S_IXUSR:
+            with open(path, 'rb') as f:
+                start = f.read(4)
+            if not start.startswith(program_starts):
+                raise SystemExit(f'{rel} is executable but does not begin with a supported program header')
+            entry['executable'] = True
+        entries.append(entry)
+    return entries
+
+
+def make_zip(folder, archive, when, entries):
+    part = archive.with_name(archive.name + '.part')
+    with zipfile.ZipFile(part, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+        for entry in entries + [{'path': MANIFEST_NAME}]:
+            info = zipfile.ZipInfo(f'{folder.name}/{entry["path"]}', date_time=when)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = (stat.S_IFREG | (0o755 if entry.get('executable') else 0o644)) << 16
+            with open(folder / entry['path'], 'rb') as source, z.open(info, 'w') as target:
+                shutil.copyfileobj(source, target, 1 << 20)
+    os.replace(part, archive)
+
+
 def ship_vulkan_cache(source, target):
-    """The warmed Vulkan SPIR-V and its recipes (as tools/package_release.py ships them for Windows):
+    """The warmed Vulkan SPIR-V and its recipes:
     SPIR-V is the same on every GPU and driver, so a first Linux session on Vulkan builds its common
     pipelines before the first frame. The recipes ship as vk_recipes.shipped.bin, which an extracted
-    update never writes over the player's own vk_recipes.bin."""
+    update never writes over the player's own vk_recipes.bin. GPU-specific pipelines.bin never ships."""
     recipes = source / 'vk_recipes.bin'
     if not recipes.is_file():
         print(f'vulkan cache: none at {source} (first Vulkan sessions compile their shaders)')
         return 0
+    if (source / 'pipelines.bin').is_file():
+        print(f'vulkan cache: skipping dev-machine {source / "pipelines.bin"} (GPU-specific)')
     target.mkdir(parents=True, exist_ok=True)
     count = 0
-    for spv in sorted(source.glob('*.spv')):
+    for spv in sorted(source.glob('*.spvc')):
         shutil.copy2(spv, target / spv.name)
         count += 1
     shutil.copy2(recipes, target / 'vk_recipes.shipped.bin')
@@ -199,57 +318,66 @@ def main():
     # those players' game stopped on its first instruction with code 132.
     parser.add_argument('--compat-build-dir', type=Path, default=ROOT / 'build-linux-compat/port/linux/full')
     parser.add_argument('--compat-game-build-dir', type=Path, default=ROOT / 'build-linux-game-compat')
+    # The Windows client ships no compatibility build (windows-build/client_release.py); this matches it.
+    # Its netplay against AVX2 builds has not been checked.
+    parser.add_argument('--skip-compat', action='store_true',
+                        help='ship only the AVX2 build (Nucleus.sh refuses a processor without AVX2 with a message)')
     parser.add_argument('--out', type=Path, default=ROOT / 'release')
-    parser.add_argument('--ghost-ai-dir', type=Path, default=None,
-                        help='ghost_ai_<pro>.bin for each released pro plus ghost_ai_models.json (Fight a pro)')
-    parser.add_argument('--pro-ai-dir', type=Path,
-                        default=ROOT / 'release/ProAI' if (ROOT / 'release/ProAI/catalog.json').is_file() else None,
-                        help='Fight a pro: a ProAI folder from tools/ghost_ai/phillip_catalog.py; '
-                             'libonnxruntime.so comes from port/third_party/onnxruntime/bin (tools/fetch_onnxruntime.py)')
+    parser.add_argument('--tag', default=None, help='release tag being packaged (must equal unlocked-v<version>)')
+    parser.add_argument('--allow-dirty', action='store_true',
+                        help='package a tree with uncommitted changes (a test package: the manifest says git_dirty, '
+                             'and SSBM Nucleus\'s publisher refuses it)')
     args = parser.parse_args()
     if sys.platform != 'linux':
         parser.error('run this inside Linux (WSL is fine)')
+    dirty = bool(git('status', '--porcelain', '--untracked-files=no'))
+    if dirty and not args.allow_dirty:
+        raise SystemExit('the working tree has uncommitted changes: commit them first (or --allow-dirty for a test package)')
+    commit = git('rev-parse', 'HEAD')
+    commit_time = dt.datetime.fromisoformat(git('log', '-1', '--format=%cI')).astimezone(dt.timezone.utc)
     version = (ROOT / 'VERSION').read_text().strip()
+    if not VERSION_RE.fullmatch(version):
+        raise SystemExit(f'VERSION {version!r} must be three numbers X.Y.Z (docs/release-versioning.md)')
+    want_tag = f'unlocked-v{version}'
+    if args.tag and args.tag != want_tag:
+        raise SystemExit(f'--tag {args.tag!r} does not match VERSION {version!r} (expected {want_tag!r})')
+    if not args.allow_dirty:
+        release_tags = [t for t in git('tag', '--points-at', 'HEAD').splitlines() if t.startswith('unlocked-v')]
+        if release_tags and want_tag not in release_tags:
+            raise SystemExit(f'HEAD tag(s) {release_tags} do not match VERSION {version!r} (expected {want_tag!r})')
+    compat = not args.skip_compat
     exe = args.build_dir / EXE
-    launcher = args.build_dir / 'launcher' / 'MeleeUnlocked'
     game = args.game_build_dir / 'melee_game.so'
     snapexcl = args.game_build_dir / 'melee_game.snapexcl'
     compat_exe = args.compat_build_dir / (EXE + '_compat')
     compat_game = args.compat_build_dir / 'melee_game_compat.so'
     compat_snapexcl = args.compat_game_build_dir / 'melee_game.snapexcl'
-    for need in (exe, launcher, game, snapexcl, compat_exe, compat_game, compat_snapexcl):
+    for need in (exe, game, snapexcl, LAUNCHER) + ((compat_exe, compat_game, compat_snapexcl) if compat else ()):
         if not need.is_file():
-            raise SystemExit(f'missing {need} (run tools/build_linux.py first)')
-    agent_hook = agent_test_hook_enabled(exe)
-    hook_status = 'ON (STAGING ONLY; not a production package)' if agent_hook else 'OFF'
-    print('YOUGAME_AGENT_TEST_HOOK=' + hook_status, flush=True)
+            raise SystemExit(f'missing {need} (run tools/build_linux.py first, or pass --skip-compat)')
     reported = subprocess.run([str(exe), '--version'], capture_output=True, text=True, timeout=60).stdout.strip()
     if reported != version:
         raise SystemExit(f'the Source Port reports {reported!r}, not {version!r}')
-    reported = subprocess.run([str(compat_exe), '--version'], capture_output=True, text=True, timeout=60).stdout.strip()
-    if reported != version:
-        raise SystemExit(f'the compatibility build reports {reported!r}, not {version!r}')
-    for binary in (compat_exe, compat_game):
-        listing = subprocess.run(['objdump', '-d', '--no-show-raw-insn', str(binary)], capture_output=True, text=True).stdout
-        if any(' %ymm' in line or ',%ymm' in line or 'vfmadd' in line for line in listing.splitlines()):
-            raise SystemExit(f'{binary} uses AVX instructions; the compatibility build must not')
-    if version.encode() not in launcher.read_bytes():
-        raise SystemExit(f'the launcher was built before VERSION became {version}')
+    if compat:
+        reported = subprocess.run([str(compat_exe), '--version'], capture_output=True, text=True, timeout=60).stdout.strip()
+        if reported != version:
+            raise SystemExit(f'the compatibility build reports {reported!r}, not {version!r}')
+        for binary in (compat_exe, compat_game):
+            listing = subprocess.run(['objdump', '-d', '--no-show-raw-insn', str(binary)], capture_output=True, text=True).stdout
+            if any(' %ymm' in line or ',%ymm' in line or 'vfmadd' in line for line in listing.splitlines()):
+                raise SystemExit(f'{binary} uses AVX instructions; the compatibility build must not')
 
-    name = f'MeleeUnlocked-{version}' + ('-agent-test' if agent_hook else '')
+    name = f'NucleusClient-{version}-linux-x86_64'
     stage = args.out / 'linux-stage'
     folder = stage / name
     if stage.exists():
         shutil.rmtree(stage)
     folder.mkdir(parents=True)
-    (folder / 'BUILD-INFO.txt').write_text('YOUGAME_AGENT_TEST_HOOK=' + hook_status + '\n', encoding='utf-8')
 
     # The programs, without their debug information; the game library's goes to melee_game.dbg, linked
     # back to it, as the Windows build's does (addr2line -e melee_game.dbg reads crash offsets).
     shutil.copy2(exe, folder / EXE)
-    shutil.copy2(launcher, folder / 'MeleeUnlocked')
     run('strip', '--strip-unneeded', folder / EXE)
-    run('strip', '--strip-unneeded', folder / 'MeleeUnlocked')
     # The game build already split them (sourceport/game/CMakeLists.txt). The debug file's sections are
     # compressed (a third of the size; gdb and addr2line read them as is), then the library's debug link
     # is written again so it carries the compressed file's CRC. Only that non-loaded section changes.
@@ -261,51 +389,25 @@ def main():
     run('objcopy', '--compress-debug-sections=zlib', folder / 'melee_game.dbg')
     subprocess.run(['objcopy', '--remove-section=.gnu_debuglink', '--add-gnu-debuglink=melee_game.dbg',
                     'melee_game.so'], cwd=folder, check=True)
-    # The compatibility pair, which the launcher starts on processors without AVX2. Its debug file stays
+    # The compatibility pair, for processors without AVX2. Its debug file stays
     # out of the archive (the AVX2 one is most of its size); the link to the other one is removed.
-    shutil.copy2(compat_exe, folder / (EXE + '_compat'))
-    shutil.copy2(compat_game, folder / 'melee_game_compat.so')
-    run('strip', '--strip-unneeded', folder / (EXE + '_compat'))
-    run('objcopy', '--remove-section=.gnu_debuglink', folder / 'melee_game_compat.so')
-
-    # Fight a pro: one network per released pro beside the Source Port, as in the Windows zip.
-    for pro_file in [] if args.ghost_ai_dir is None else [f'ghost_ai_{pro}.bin' for pro in ('mang0', 'zain', 'cody', 'amsa')] + ['ghost_ai_models.json']:
-        source = args.ghost_ai_dir / pro_file
-        if not source.is_file():
-            raise SystemExit(f'missing {source} (the pro AI files for Fight a pro)')
-        shutil.copy2(source, folder / pro_file)
+    if compat:
+        shutil.copy2(compat_exe, folder / (EXE + '_compat'))
+        shutil.copy2(compat_game, folder / 'melee_game_compat.so')
+        run('strip', '--strip-unneeded', folder / (EXE + '_compat'))
+        run('objcopy', '--remove-section=.gnu_debuglink', folder / 'melee_game_compat.so')
+    # Training Mode CE's data files, which the game build writes into TM/ beside the library (as the
+    # Windows client ships them): Event Match opens TM-CE with them.
+    training = sorted((args.game_build_dir / 'TM').glob('*.dat'))
+    if not training:
+        raise SystemExit(f'no TM/*.dat in {args.game_build_dir} (a game built without TM-CE)')
+    (folder / 'TM').mkdir()
+    for path in training:
+        shutil.copy2(path, folder / 'TM' / path.name)
 
     # lib/: the bundled libraries and their license files.
     lib = folder / 'lib'
     lib.mkdir()
-    # Fight a pro with Phillip's policies: ProAI/ beside the game and onnxruntime in lib/ (dlopen).
-    if args.pro_ai_dir:
-        catalog = json.loads((args.pro_ai_dir / 'catalog.json').read_text())
-        if catalog.get('version') != 1 or not catalog.get('models'):
-            raise SystemExit(f'{args.pro_ai_dir}/catalog.json: no policies')
-        (folder / 'ProAI').mkdir()
-        # As in the Windows zip: each pro's own policy ships, a matchup policy downloads the first
-        # time its pairing is played (Phillip's from Hugging Face, ours from the content release).
-        sources = ('https://huggingface.co/vladfi/phillip-models/resolve/', build_content_release.CONTENT_BASE)
-        for model in catalog['models']:
-            source = args.pro_ai_dir / model['file']
-            if model['kind'] != 'imitation':
-                if not str(model.get('source') or '').startswith(sources):
-                    raise SystemExit(f"Fight a pro policy {model['file']} has nowhere to download from: "
-                                     f"run tools/build_content_release.py and upload it to the content release")
-                continue
-            if not source.is_file():
-                raise SystemExit(f'missing Fight a pro policy: {source}')
-            if hashlib.sha256(source.read_bytes()).hexdigest() != model['sha256']:
-                raise SystemExit(f'Fight a pro policy changed: {source}')
-            shutil.copy2(source, folder / 'ProAI' / source.name)
-        shutil.copy2(args.pro_ai_dir / 'catalog.json', folder / 'ProAI' / 'catalog.json')
-        ort = ROOT / 'port/third_party/onnxruntime/bin/libonnxruntime.so'
-        if not ort.is_file():
-            raise SystemExit(f'missing {ort} (py -3.12 tools/fetch_onnxruntime.py --linux)')
-        shutil.copy2(ort, lib / 'libonnxruntime.so')
-        os.chmod(lib / 'libonnxruntime.so', 0o755)
-        print(f"Fight a pro: {len(catalog['models'])} Phillip policies")
     # bin/: the shader tools the OpenGL renderer runs (renderer_gl.cpp looks in bin/ first). Without
     # them the game stopped on its first frame ("Cannot run spirv-cross") on systems lacking them.
     tools_dir = folder / 'bin'
@@ -322,26 +424,34 @@ def main():
     # with it from bin/ (gx_dxc_linux.cpp), with glslangValidator as the fallback.
     dxc = ROOT / 'port/third_party/dxc/linux/libdxcompiler.so'
     if not dxc.is_file():
-        raise SystemExit(f'missing {dxc}')
+        raise SystemExit(f'missing {dxc}: run python3 tools/fetch_graphics_dlls.py --dxc-linux')
     shutil.copy2(dxc, tools_dir / 'libdxcompiler.so')
     os.chmod(tools_dir / 'libdxcompiler.so', 0o755)
     shader_tools.append(tools_dir / 'libdxcompiler.so')
     libraries = {}
-    for binary in (exe, launcher, game, compat_exe, compat_game, *shader_tools):
+    for binary in (exe, game, *((compat_exe, compat_game) if compat else ()), *shader_tools):
         libraries.update(ldd(binary))
     licenses = folder / 'licenses'
     licenses.mkdir()
+
+    def owning_package(path):
+        owner = subprocess.run(['dpkg', '-S', os.path.realpath(path)], capture_output=True, text=True).stdout
+        if not owner:
+            owner = subprocess.run(['dpkg', '-S', path], capture_output=True, text=True).stdout
+        return owner.split(':')[0].strip() if owner else None
+
     packages = set()
     for soname, path in sorted(libraries.items()):
         if not bundled(soname):
             continue
         shutil.copy2(os.path.realpath(path), lib / soname)
         os.chmod(lib / soname, 0o755)
-        owner = subprocess.run(['dpkg', '-S', os.path.realpath(path)], capture_output=True, text=True).stdout
-        if not owner:
-            owner = subprocess.run(['dpkg', '-S', path], capture_output=True, text=True).stdout
-        if owner:
-            packages.add(owner.split(':')[0].strip())
+        if owning_package(path):
+            packages.add(owning_package(path))
+    # The programs in bin/ and tools/ that come from the build machine's packages: their copyright files too.
+    for tool in ('glslangValidator', 'spirv-cross'):
+        if owning_package(shutil.which(tool)):
+            packages.add(owning_package(shutil.which(tool)))
     for dxc_licence in ('LICENSE-LLVM.txt', 'LICENSE-MS.txt'):
         shutil.copy2(ROOT / 'port/third_party/dxc' / dxc_licence, licenses / f'directx-shader-compiler-{dxc_licence[8:]}')
     for package in sorted(packages):
@@ -349,14 +459,7 @@ def main():
         if copyright_file.is_file():
             shutil.copyfile(copyright_file, licenses / f'lib-{package}.txt')
             os.chmod(licenses / f'lib-{package}.txt', 0o644)   # a build host's doc files can be 0777 (GitHub Actions runner)
-    # librashader (shader presets), loaded at run time with dlopen, so ldd does not list it. Built from
-    # its source tag (port/third_party/librashader/README.txt); without it the presets are off.
-    rashader = ROOT / 'port/third_party/librashader/bin/librashader.so'
-    if rashader.is_file():
-        shutil.copy2(rashader, lib / 'librashader.so')
-        os.chmod(lib / 'librashader.so', 0o755)
-    else:
-        print('lib: librashader.so not built; shader presets will be off on Linux')
+
     print(f'lib: {len(list(lib.iterdir()))} libraries from {len(packages)} packages')
     # A program's RUNPATH only serves its own direct dependencies, so each bundled library gets its own
     # ($ORIGIN = lib/): otherwise libcurl looked for librtmp and libssl in the system's folders, which
@@ -364,17 +467,20 @@ def main():
     for path in lib.iterdir():
         run('patchelf', '--set-rpath', '$ORIGIN', path)
     run('patchelf', '--set-rpath', '$ORIGIN/lib', folder / 'melee_game.so')
-    run('patchelf', '--set-rpath', '$ORIGIN/lib', folder / 'melee_game_compat.so')
+    if compat:
+        run('patchelf', '--set-rpath', '$ORIGIN/lib', folder / 'melee_game_compat.so')
     # Last step that changes either game library: bind the snapshot ranges to the shipped size now.
     package_snapexcl(snapexcl, folder / 'melee_game.so', game)
-    package_snapexcl(compat_snapexcl, folder / 'melee_game_compat.so', compat_game)
+    if compat:
+        package_snapexcl(compat_snapexcl, folder / 'melee_game_compat.so', compat_game)
     for tool in shader_tools:
         run('patchelf', '--set-rpath', '$ORIGIN/../lib', tool)
     # Prove it: with no help from the environment, every dependency the package bundles resolves to lib/.
     env = {k: v for k, v in os.environ.items() if k != 'LD_LIBRARY_PATH'}
     wrong = []
-    for binary in [folder / EXE, folder / 'MeleeUnlocked', folder / 'melee_game.so', folder / (EXE + '_compat'),
-                   folder / 'melee_game_compat.so', *shader_tools, *lib.iterdir()]:
+    programs = [folder / EXE, folder / 'melee_game.so'] + \
+        ([folder / (EXE + '_compat'), folder / 'melee_game_compat.so'] if compat else [])
+    for binary in [*programs, *shader_tools, *lib.iterdir()]:
         out = subprocess.run(['ldd', str(binary)], capture_output=True, text=True, env=env).stdout
         dynamic = subprocess.run(['readelf', '-d', str(binary)], capture_output=True, text=True).stdout
         needed = {line.split('[', 1)[1].split(']', 1)[0] for line in dynamic.splitlines() if '(NEEDED)' in line}
@@ -392,134 +498,133 @@ def main():
     print('lib: every bundled dependency resolves inside lib/')
 
     # The game files, as in the Windows release.
-    sys_src = ROOT / 'port/slippi_sys'
-    sys_dst = folder / 'Sys'
-    (sys_dst / 'GameSettings').mkdir(parents=True)
-    shutil.copy2(sys_src / 'GameSettings/GALE01r2.ini', sys_dst / 'GameSettings/GALE01r2.ini')
-    shutil.copy2(sys_src / 'codehandler.bin', sys_dst / 'codehandler.bin')
-    shutil.copy2(sys_src / 'bootloader.gct', sys_dst / 'bootloader.gct')
-    shutil.copytree(sys_src / 'GameFiles', sys_dst / 'GameFiles')
-    coef = sys_src / 'GC/dsp_coef.bin'
-    if hashlib.sha256(coef.read_bytes()).hexdigest() != 'c41e7d9f763da40983e83a5291cbecec1f536fd8b08ac6dda05eab33f57501ea':
-        raise SystemExit(f'missing or unrecognized free DSP coefficient table: {coef}')
-    (sys_dst / 'GC').mkdir()
-    shutil.copy2(coef, sys_dst / 'GC/dsp_coef.bin')
-    playback = ROOT / 'port/slippi_sys_playback'
-    if (playback / 'codehandler.bin').is_file():
-        shutil.copytree(playback, folder / 'SysPlayback', ignore=shutil.ignore_patterns('README.md', '.git*'))
-        (folder / 'SysPlayback/GC').mkdir(exist_ok=True)
-        shutil.copy2(coef, folder / 'SysPlayback/GC/dsp_coef.bin')
-    # Two of Slippi's Sys files are mostly Nintendo's own disc assets (compliance review, 10-25): they never ship. The
-    # host rebuilds them from the player's disc (host/sysgen.cpp reads deltas/ beside the program), as on the Mac.
-    deltas = json.loads((ROOT / 'port/sys_deltas/manifest.json').read_text())
-    for target in {f['target'] for f in deltas['files']}:
-        for sys_folder in ('Sys', 'SysPlayback'):
-            (folder / sys_folder / 'GameFiles/GALE01' / target).unlink(missing_ok=True)
-    (folder / 'deltas').mkdir()
-    shutil.copy2(ROOT / 'port/sys_deltas/manifest.json', folder / 'deltas/manifest.json')
-    for f in deltas['files']:
-        shutil.copy2(ROOT / 'port/sys_deltas' / f['delta'], folder / 'deltas' / f['delta'])
-    # How the YouGame app starts this build, beside the program as on Windows (tools/package_release.py).
-    shutil.copy2(ROOT / 'port/yougame/yougame-native.json', folder / 'yougame-native.json')
-    (folder / 'Shaders').mkdir()
-    (folder / 'Shaders/crt-shaders.pak').write_bytes(shader_pak())
-    if (ROOT / 'lang').is_dir():
-        shutil.copytree(ROOT / 'lang', folder / 'lang')
-    # The launcher's picture of Bailey (the Windows launcher has her compiled in).
-    (folder / 'ui').mkdir()
-    shutil.copy2(ROOT / 'port/app/bailey_cut.bmp', folder / 'ui/bailey.bmp')
+    stage_release_sys(ROOT, folder)
     ui_src = ROOT / 'port/runtime/gx/ui_sources'
-    for source in ('gd_melee', 'mockups', 'menu_previews', 'vendor'):
+    for source in ('gd_melee', 'vendor'):
         shutil.copytree(ui_src / source / 'assets', folder / 'ui_sources' / source)
-    for sub in ('User/Slippi', 'Replays', 'MusicPacks', 'Borders', 'VideoBackgrounds', 'Mods/Discs', 'Mods/Saves'):
+    for sub in ('User/Slippi', 'Replays', 'MusicPacks', 'Borders'):
         (folder / sub).mkdir(parents=True, exist_ok=True)
     shutil.copy2(ROOT / 'docs/training-mods.md', folder / 'TrainingMods.md')
     shutil.copy2(UDEV, folder / UDEV.name)
-    staging = 'STAGING AGENT-TEST BUILD — NOT FOR PRODUCTION\n\n' if agent_hook else ''
-    (folder / 'README.txt').write_text(staging + README.format(version=version), encoding='utf-8')
+    # The launcher, with Unix line ends whatever the checkout made of them (a Windows working tree).
+    (folder / 'Nucleus.sh').write_bytes(LAUNCHER.read_bytes().replace(b'\r\n', b'\n'))
+    os.chmod(folder / 'Nucleus.sh', 0o755)
+    # The oldest glibc every program and library here runs on, for the README.
+    glibc = min_glibc([p for p in folder.rglob('*') if p.is_file() and p.read_bytes()[:4] == b'\x7fELF'])
+    ubuntu = next((name for major, minor, name in reversed(UBUNTU_GLIBC) if (major, minor) >= glibc), None)
+    print(f'glibc: {glibc[0]}.{glibc[1]} or newer (Ubuntu {ubuntu or "?"})')
+    (folder / 'README.txt').write_text(README.format(
+        version=version, underline='=' * len(f'Nucleus Unlocked {version} for Linux'),
+        glibc=f'{glibc[0]}.{glibc[1]}', ubuntu=ubuntu or 'of the same age',
+        # glibc 2.35 / 2.36: what the distributions players still often run have.
+        too_old='' if glibc <= (2, 35) else
+        '\n    Ubuntu 22.04, Linux Mint 21 and Debian 12 are too old.' if glibc > (2, 36) else
+        '\n    Ubuntu 22.04 and Linux Mint 21 are too old.',
+        cpu=CPU_COMPAT if compat else CPU_AVX2), encoding='utf-8')
     for src, dst in ((ROOT / 'LICENSE', 'COPYING.txt'), (ROOT / 'NOTICE', 'NOTICE.txt'),
-                     (ROOT / 'port/third_party/dht/LICENCE', 'dht.txt'),
                      (ROOT / 'port/third_party/monocypher/LICENCE.md', 'monocypher.md'),
                      (ROOT / 'port/third_party/enet/LICENSE', 'enet.txt'),
                      (ROOT / 'port/third_party/imgui/LICENSE.txt', 'imgui.txt'),
                      (ROOT / 'port/third_party/stb/LICENSE', 'stb.txt'),
                      (ROOT / 'port/third_party/zstd/LICENSE', 'zstd.txt'),
-                     (ROOT / 'port/third_party/bzip2/LICENSE', 'bzip2.txt'),
-                     (ROOT / 'port/third_party/lzma/lzma-sdk.txt', 'lzma-sdk.txt'),
                      (ROOT / 'port/third_party/earcut/LICENSE', 'earcut.txt'),
-                     (ROOT / 'port/third_party/librashader/LICENSE.md', 'librashader-MPL-2.0.md'),
                      (ROOT / 'docs/licenses/dsp-coefficients.txt', 'dsp-coefficients.txt'),
                      (ROOT / 'docs/licenses/hps_decode-MIT.txt', 'hps_decode.txt'),
-                     (ROOT / 'docs/licenses/slippilab-MIT.txt', 'slippilab.txt'),
-                     (ROOT / 'docs/licenses/slippi-ai-MIT.txt', 'phillip-slippi-ai-MIT.txt'),
-                     (ROOT / 'port/third_party/onnxruntime/LICENSE', 'onnxruntime.txt'),
-                     (ROOT / 'port/third_party/onnxruntime/ThirdPartyNotices.txt', 'onnxruntime-third-party.txt'),
                      (ROOT / 'port/runtime/gx/ui_sources/gd_melee/assets/kit/SourceSans3-OFL.md', 'source-sans-3-OFL.md'),
                      (ROOT / 'docs/third-party-ui-attribution.md', 'ui-attribution.md'),
-                     (ROOT / 'docs/third-party-training-mode-ce.txt', 'training-mode-ce.txt')):
+                     (ROOT / 'docs/third-party-training-mode-ce.txt', 'training-mode-ce.txt'),
+                     # The same notices as the Windows client (windows-build/client_release.py LICENSES).
+                     (ROOT / 'port/third_party/libusb/COPYING', 'libusb-LGPL-2.1.txt'),
+                     (ROOT / 'port/runtime/gx/ui_sources/gd_melee/ORIGIN.md', 'gd-melee-origin.md')):
         if not src.is_file():
             raise SystemExit(f'missing license text: {src}')
         shutil.copy2(src, licenses / dst)
+    sys.path.insert(0, str(ROOT / 'tools'))
+    import release_notices
+    (licenses / 'nlohmann-json.txt').write_text(release_notices.json_notice(), encoding='utf-8')
+    (licenses / 'imgui-fonts.txt').write_text(release_notices.imgui_font_notice(), encoding='utf-8')
     ship_vulkan_cache(ROOT / 'shadercache/vulkan-v1', folder / 'shadercache/vulkan-v1')
-    # The Lab view's fighter packs are their own download, as on Windows: MeleeUnlocked-Lab.zip on the
-    # content release, fetched the first time the Lab view is used. The same checks as
-    # tools/package_release.py: the packs here must be the ones in the zip the game names by hash.
-    lab_packs = sorted((ROOT / 'build/lab').glob('*.lab'))
-    if len(lab_packs) != 27:
-        raise SystemExit(f'Lab packs missing: {len(lab_packs)} of 27 in build/lab (run tools/build_lab_assets.py)')
-    lab_zip = ROOT / 'release/content-1/MeleeUnlocked-Lab.zip'
-    if not lab_zip.is_file() or hashlib.sha256(lab_zip.read_bytes()).hexdigest() != build_content_release.pinned_lab_sha():
-        raise SystemExit(f'{lab_zip} is missing or is not the zip the game checks for (tools/build_content_release.py)')
-    if not build_content_release.lab_zip_matches(lab_zip, ROOT / 'build/lab'):
-        raise SystemExit(f'the Lab packs in build/lab differ from {lab_zip}: publish them as a new content release')
-    (folder / 'Lab').mkdir(exist_ok=True)
-    (folder / 'Lab' / 'README.txt').write_text(
-        "The Lab view's fighters are a separate download (about 85 MB). The game fetches them the first\n"
-        'time the Lab view is turned on (Ctrl+F3) and keeps them here through updates.\n', encoding='utf-8')
-    # Mod import tools: the system's 7-Zip and xdelta3, as the Windows release carries its own.
-    tools = folder / 'tools'
-    tools.mkdir()
-    for wanted, names in (('7zr', ('7zz', '7zr', '7za', '7z')), ('xdelta3', ('xdelta3',))):
-        found = next((shutil.which(n) for n in names if shutil.which(n)), None)
-        if found and open(found, 'rb').read(2) == b'#!':
-            # Debian's 7zip installs 7zr as a two-line sh wrapper around /usr/lib/7zip/7zr: it only works where that
-            # path exists, so a wrapper is never shipped (build 98 on Actions carried one). Ship the program it runs.
-            import re as _re
-            target = _re.search(r'exec\s+(\S+)', open(found, encoding='utf-8', errors='replace').read())
-            real = target.group(1) if target else ''
-            if real and os.path.isfile(real) and open(real, 'rb').read(4) == b'\x7fELF':
-                print(f'{wanted}: {found} is a wrapper; bundling the program it runs, {real}')
-                found = real
-            else:
-                print(f'warning: {found} is a script wrapper, not a program; {wanted} not bundled')
-                found = None
-        if found:
-            shutil.copy2(found, tools / wanted)
-            for soname, path in ldd(found).items():
-                if bundled(soname) and not (lib / soname).exists():
-                    shutil.copy2(os.path.realpath(path), lib / soname)
-        else:
-            print(f'warning: {wanted} not found on this system; mod archives will need it installed')
-    # A desktop entry players can copy to their applications directory.
-    (folder / 'MeleeUnlocked.desktop').write_text(
-        '[Desktop Entry]\nType=Application\nName=Melee Unlocked\nComment=Super Smash Bros. Melee, natively\n'
-        'Exec=sh -c \'cd "$(dirname "$(readlink -f "%k")")" && ./MeleeUnlocked\'\nTerminal=false\nCategories=Game;\n',
-        encoding='utf-8')
     for path in folder.rglob('*'):
         if path.name.endswith('.md') and path.parent == folder and path.name != 'TrainingMods.md':
             raise SystemExit(f'private notes in the package: {path}')
 
-    archive = args.out / f'{name}-linux-x86_64.tar.gz'
+    # The manifest: the public-build check, then every file as it ships. Written last, so nothing
+    # above changes a file after its hash is taken.
+    info = probe(folder, version, [(EXE, 'melee_game.so')] + ([(EXE + '_compat', 'melee_game_compat.so')] if compat else []))
+
+    def compiler(build_dir, language):
+        cache = build_dir / 'CMakeCache.txt'
+        text = cache.read_text(errors='replace') if cache.is_file() else ''
+        found = re.search(rf'^CMAKE_{language}_COMPILER:\w+=(.+)$', text, re.M)
+        if not found:
+            return None
+        said = subprocess.run([found.group(1), '--version'], capture_output=True, text=True).stdout.splitlines()
+        return said[0] if said else found.group(1)
+
+    entries = file_entries(folder)
+    forbidden = [e['path'] for e in entries if Path(e['path']).name in FORBIDDEN_SHIPPED_NAMES]
+    if forbidden:
+        raise SystemExit(f'dev/GPU shader cache files must not ship: {", ".join(forbidden)}')
+    for required in (EXE, 'melee_game.so'):
+        if not any(e['path'] == required for e in entries):
+            raise SystemExit(f'the release folder has no {required}')
+    if not next(e for e in entries if e['path'] == EXE).get('executable'):
+        raise SystemExit(f'{EXE} is not executable in the release folder')
+    manifest = {
+        'format': MANIFEST_FORMAT,
+        'kind': KIND,
+        'platform': PLATFORM,
+        'name': name,
+        'version': version,
+        'git_commit': commit,
+        'git_dirty': dirty,
+        'created': dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z'),
+        'toolchains': {
+            'host': compiler(args.build_dir.parents[2] if args.build_dir.name == 'full' else args.build_dir, 'CXX') or 'unknown',
+            'game': compiler(args.game_build_dir, 'C') or 'unknown',
+        },
+        'plugin_format': info.get('plugin_format'),
+        'plugin_abi': info.get('plugin_abi'),
+        'notes': ['AVX2 only: no compatibility build'] if not compat else [],
+        'print_info': info,
+        'files': entries,
+    }
+    (folder / MANIFEST_NAME).write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8', newline='\n')
+    os.chmod(folder / MANIFEST_NAME, 0o644)
+    zip_archive = args.out / f'{name}.zip'
+    make_zip(folder, zip_archive, commit_time.timetuple()[:6], entries)
+    outer = dict(manifest, zip={'name': zip_archive.name, 'size': zip_archive.stat().st_size,
+                                'sha256': sha256_file(zip_archive)})
+    sidecar = args.out / f'{name}.manifest.json'
+    sidecar.write_text(json.dumps(outer, indent=2) + '\n', encoding='utf-8', newline='\n')
+
+    archive = args.out / f'{name}.tar.gz'
     if archive.exists():
         archive.unlink()
+
+    def entry(item):
+        # The crash symbols stay in the unpacked folder (addr2line reads them there); the game never
+        # opens them. No build machine's user or group names in the archive.
+        if item.name.endswith('.dbg'):
+            return None
+        item.uid = item.gid = 0
+        item.uname = item.gname = ''
+        return item
+
     with tarfile.open(archive, 'w:gz', compresslevel=9) as tar:
-        # The crash symbols stay in the unpacked folder (addr2line reads them there); the game never opens them.
-        tar.add(folder, arcname=name, filter=lambda item: None if item.name.endswith('.dbg') else item)
-    symbols = args.out / 'symbols' / f'{name}-linux'
+        tar.add(folder, arcname=name, filter=entry)
+    symbols = args.out / 'symbols' / name
     symbols.mkdir(parents=True, exist_ok=True)
     shutil.copy2(folder / 'melee_game.dbg', symbols / 'melee_game.dbg')   # kept for crash reports (bugwatch release_check reads it)
-    total = sum(p.stat().st_size for p in folder.rglob('*') if p.is_file())
-    print(f'{archive} ({archive.stat().st_size / 1e6:.1f} MB packed, {total / 1e6:.1f} MB unpacked)')
+    total = sum(p.stat().st_size for p in folder.rglob('*') if p.is_file() and not p.name.endswith('.dbg'))
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    print(f'{archive} ({archive.stat().st_size / 1e6:.1f} MB packed, {total / 1e6:.1f} MB unpacked), sha256 {digest}')
+    programs = sum(1 for e in entries if e.get('executable'))
+    print(f'{zip_archive} ({zip_archive.stat().st_size / 1e6:.1f} MB, {len(entries)} files, {programs} marked executable), '
+          f'sha256 {outer["zip"]["sha256"]}')
+    print(f'{sidecar}')
+    print('SSBM Nucleus installs the zip with its manifest (its tools/build/client_feed.py --platform linux checks them); '
+          'the tar.gz is for a download by hand.')
 
 
 if __name__ == '__main__':

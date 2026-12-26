@@ -14,6 +14,7 @@
 
 #include "mu_native.h"
 #include "mu_practice_cpu.h"
+#include <mu_commands.h>
 
 int mu_online_abi_command(unsigned int command, const unsigned char* payload, unsigned int size,
                           unsigned char* response, unsigned int capacity, unsigned int* response_size);
@@ -21,7 +22,7 @@ unsigned int mu_replay_abi_live_ports(void);
 int mu_replay_frame_index(void);
 int mu_practice_cpu_drive_as(void* fighter, void* opponent, const MuPcConfig* c, MuLabInput* out);
 
-#define CMD_REPLAY_DEFENSE 0xE9   /* source_host.cpp: reply MuPcConfig, or nothing to follow the recording */
+/* MU_CMD_REPLAY_DEFENSE (mu_commands.h): source_host.cpp: reply MuPcConfig, or nothing to follow the recording */
 
 static int def_off[4];   /* frames in a row this fighter did not match the recording */
 static int def_on[4];    /* it left the recording and defends on its own */
@@ -39,7 +40,7 @@ static const MuPcConfig* defense_config(void)
         static unsigned char response[4096];   /* the host's minimum reply capacity */
         unsigned int got = 0;
         def_config_frame = now;
-        def_have = mu_online_abi_command(CMD_REPLAY_DEFENSE, NULL, 0, response, sizeof response, &got) == 0 &&
+        def_have = mu_online_abi_command(MU_CMD_REPLAY_DEFENSE, NULL, 0, response, sizeof response, &got) == 0 &&
                    got == sizeof def_config && response[0] == MU_PC_CONFIG_VERSION;
         if (def_have) __builtin_memcpy(&def_config, response, sizeof def_config);
     }
@@ -48,7 +49,7 @@ static const MuPcConfig* defense_config(void)
 
 /* From mu_replay_input with this frame's recorded values (f[5], f[6] position, `action` motion).
  * Nonzero when it set the fighter's controller for the frame instead of the recording. */
-int mu_replay_defend(Fighter* fp, const float* f, unsigned int action)
+int mu_replay_defend(Fighter* fp, const float* f, unsigned int action, int recorded)
 {
     const unsigned int live = mu_replay_abi_live_ports();
     const int port = fp->player_idx & 3;
@@ -61,7 +62,7 @@ int mu_replay_defend(Fighter* fp, const float* f, unsigned int action)
         return 0;
     }
     if (!def_on[port]) {
-        const int off = absf(fp->cur_pos.x - f[5]) > 0.5f || absf(fp->cur_pos.y - f[6]) > 0.5f ||
+        const int off = !recorded || absf(fp->cur_pos.x - f[5]) > 0.5f || absf(fp->cur_pos.y - f[6]) > 0.5f ||
                         (unsigned int) fp->motion_id != action;
         def_off[port] = off ? def_off[port] + 1 : 0;
         if (def_off[port] < 2) return 0;

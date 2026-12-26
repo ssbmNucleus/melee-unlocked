@@ -1,7 +1,9 @@
 // Gecko codes in a network match: one connection's offer, answer and lock (gecko_session.h).
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "gecko_session.h"
-#include "host.h"
+#include "host_log.h"
+#include <string>
+#include <vector>
 #include "user_gecko.h"
 
 #include <algorithm>

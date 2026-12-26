@@ -5,11 +5,8 @@
 #define MU_SQUAD_H
 
 /* Optional native Squad Strike. All state is in the game image and rolls back.
- * A nonempty lineup opts into the mode at runtime, only in stock singles VS
- * (including Friends' shared, synced VS character select), or the explicit
- * YouGame Unranked Squad Strike row with exchanged, canonical lineups.
- * Offline: R clears the last extra; holding L clears the lineup and restores normal VS.
- * The online row picks four fighters with A; B removes the last pick, holding B clears them.
+ * A nonempty lineup selects Squad Strike in local stock singles VS. R removes the last
+ * extra fighter. Holding L clears the lineup and restores ordinary VS.
  */
 
 #include <stdbool.h>
@@ -19,16 +16,12 @@
 #include <melee/lb/forward.h>
 #include <melee/mn/forward.h>
 
-#if MU_SQUAD
 
 #include <mu_squad_wire.h>
 struct GameCache;
 /* Explicit Online row. Virtual picker door 0 maps to the local controller;
  * negotiated game ports are imported only from the host's exchanged bytes. */
 bool gmSquad_OnlineChosen(void);
-bool gmSquad_LobbyChosen(void);
-void gmSquad_LobbyChoose(bool chosen);
-bool gmSquad_LobbyAdmission(void);
 bool gmSquad_OnlineReady(void);
 void gmSquad_GetBudgets(u32* main_bytes, u32* animation_bytes);
 void gmSquad_TrimOnline(StartMeleeData* start);
@@ -36,14 +29,11 @@ void gmSquad_ApplyLiveStart(StartMeleeData* start);
 bool gmSquad_OnlineEditable(void);
 void gmSquad_OnlineChoose(bool chosen);
 /* Friend rooms (Direct): Squad Strike picked for a friend room, by "Play a friend" on the Squad
- * Strike row (picked) or because the friend picked it (gmSquad_OnlineFriendJoin). */
+ * Strike row (picked) or because the friend picked it. */
 void gmSquad_OnlineChooseFriend(bool friends_pick);
 bool gmSquad_OnlineFriend(void);
 /* The squad rules apply to this online mode: Unranked's squad search, or a friend room in Direct. */
 bool gmSquad_OnlineLive(int mode);
-/* Direct friend room character select, every frame until squads are on: asks the host whether the
- * friend picked Squad Strike; on yes turns squads on and opens the squad CSS. 1 when it switched. */
-bool gmSquad_OnlineFriendJoin(void);
 /* Online CSS entry: drops a Squad Strike choice this screen's mode or friend room doesn't carry
  * (a room joined from the character select or results keeps no earlier choice). */
 void gmSquad_OnlineRoom(int mode);
@@ -57,11 +47,6 @@ bool gmSquad_OnlineSelect(u8 coin_ck, u8 coin_color);
 /* Agent-test hook hosts only: the squadLineup the host gave for this CSS visit, once. */
 bool gmSquad_OnlineAgentLineup(MuSquadSide* out);
 bool gmSquad_OnlineBudget(void);
-/* Friends' synced select (a console session): want arms the host's costume rule (a skin over its
- * fighter's fixed size opens the disc's copy), sending the costume facts first when the host has
- * none; !want disarms it. The host's answer: 1 armed, 2 or 3 a standard copy is over its size (so
- * the fixed budget cannot hold), 0 off or no answer. */
-u8 gmSquad_ConsoleCostumes(bool want);
 bool gmSquad_OnlineSearchReady(void);
 const char* gmSquad_OnlineError(void);
 void gmSquad_OnlineNeedLineup(int count); /* "Pick 4 fighters first (n/4)." */
@@ -73,6 +58,24 @@ u32 gmSquad_FileSize(const char* name, int* entry);
 u32 gmSquad_CostumeBytes(int kind, int use);
 void gmSquad_OnlineSetup(StartMeleeData* start);
 int gmSquad_OnlineTest(const int* picks, int n);
+/* Squad Strike in Direct (the online select's "Squad Strike" row; mu_squad_wire.h version 4).
+ * gmSquad_DirectSetup, at the match's setup (online splash, the harness's scene, a replay): reads the
+ * host's agreed setup (MU_SQUAD_OP_MATCH_SETUP) into the rows (door i = port i, coin = fighter 1) and
+ * `start` (fighter 1 of each side), trims as offline; true when this match is a squad match.
+ * gmSquad_DirectReset drops it (each online select visit). gmSquad_OnlineReady is true after a
+ * DirectSetup that returned true, until the reset. */
+bool gmSquad_DirectSetup(StartMeleeData* start);
+void gmSquad_DirectReset(void);
+bool gmSquad_DirectLive(void);
+void gmSquad_DirectFirst(StartMeleeData* start); /* each side's fighter 1 into the match's start */
+/* The online select (shim/mu_squad_css.c picks squads there as offline): DirectPickable, Direct with the
+ * Squad Strike row On and no peer keeping it off (asked of the host every 20 of the select's frames);
+ * DirectVisit, a new visit asks at once; DirectLineup, this player's lineup (coin pick first, then door
+ * 0's tokens) to the host whenever it changes, and at lock-in (shim/mu_slippi_sss.c). */
+bool gmSquad_DirectPickable(u32 frame);
+bool gmSquad_DirectRepeatsAllowed(void);
+void gmSquad_DirectVisit(void);
+void gmSquad_DirectLineup(u8 coin_ck, u8 coin_color);
 int mu_online_harness(void); /* shim/mu_online.c: the --online-test harness only */
 int mu_online_launch_query(void); /* shim/mu_online.c: inside the host's launch answer */
 
@@ -89,6 +92,13 @@ typedef struct GmSquadMember {
 
 /// Squad members after the coin pick, per CSS port, packed from index 0.
 extern GmSquadMember gmSquad_rows[GMSQUAD_PORTS][GMSQUAD_EXTRA];
+
+/* shim/mu_squad_css.c, the online select: door 0's coin pick and lineup as they stand (the pick
+ * preview), and how many fighters it has, -1 while that select picks no squads. */
+int gmSquad_CssPreview(u8* coin_ck, u8* coin_color, GmSquadMember out[GMSQUAD_SIZE]);
+int gmSquad_CssPickCount(void);
+bool gmSquad_CssDirectLockIn(u8 coin_ck);
+const char* gmSquad_CssNotice(void);
 
 /// Where the coin pick goes in each port's fighting order: how many of
 /// gmSquad_rows were added before the coin was dropped (so a squad fights
@@ -109,7 +119,8 @@ int gmSquad_Lineup(int port, u8 coin_ck, u8 coin_color,
 bool gmSquad_ModeAllowed(void);
 int gmSquad_Count(int port);
 bool gmSquad_Any(void);
-/// Stocks a squad match gives everyone: the biggest squad's size.
+/// Stocks an online squad match gives everyone: the biggest squad's size. (Offline the match keeps
+/// its rules' stock count; see gmSquad_OnEnterVs.)
 int gmSquad_StocksFor(void);
 void gmSquad_Clear(int port);
 void gmSquad_ClearAll(void);
@@ -126,7 +137,6 @@ s32 mu_squad_fighter_kinds(CharacterKind kind, s32* extra);
 u32 mu_squad_main_heap(u32 original, uintptr_t lo, uintptr_t hi);
 u32 mu_squad_animation_heap(u32 original, uintptr_t lo, uintptr_t hi);
 u32 mu_squad_sound_heap(u32 original, const u32 banks[8]);
-int gmSquad_StockRule(bool active, int current, int need, int* saved, int* applied);
 /* Enumerate exactly the archives requested by the fighter/copy preload paths. `use` says what
  * the file is: costumes and Kirby's colour hats are cosmetics a skin may replace. */
 #define GMSQUAD_FILE_MAIN 0
@@ -143,8 +153,9 @@ u64 gmSquad_SoundMask(void);
 
 /// lbDvd_80017960: request squad members' files (and Kirby's copies).
 void gmSquad_AddPreloads(struct GameCache* cache);
-/// gmVsMelee_EnterVs: decide whether this match is a squad match and give
-/// everyone gmSquad_StocksFor() stocks if it is.
+/// gmVsMelee_EnterVs: decide whether this match is a squad match. Offline each
+/// player keeps the stocks the rules gave (fighters one a stock, the last one
+/// keeping the rest); online everyone gets gmSquad_StocksFor() stocks.
 void gmSquad_OnEnterVs(StartMeleeData* start);
 /// fn_8016E124 (end of VS setup): initialise every
 /// squad member's preloaded files while the match is still in its lockstep
@@ -159,6 +170,5 @@ void gmSquad_OnVsFrame(void);
 /// icon (icon 0, or no squad).
 bool gmSquad_StockIconFrame(int slot, int i, f32* frame);
 
-#endif
 
 #endif

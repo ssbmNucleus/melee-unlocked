@@ -7,7 +7,7 @@ SECTIONS
   __data_end__ = ADDR(.data) + SIZEOF(.data);
   __bss_start__ = ADDR(.bss);
   __bss_end__ = ADDR(.bss) + SIZEOF(.bss);
-  ASSERT(ADDR(.bss) + SIZEOF(.bss) <= 0x84000000,
+  ASSERT(ADDR(.bss) + SIZEOF(.bss) <= @MU_GAME_IMAGE_LIMIT@,
          "melee_game exceeds the console-compatible GX address window")
 }
 INSERT AFTER .bss;

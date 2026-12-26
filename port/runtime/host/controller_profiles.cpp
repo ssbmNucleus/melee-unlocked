@@ -12,7 +12,7 @@
 namespace host {
 namespace {
 
-// Action names as the settings file already spells them (pc_settings.cpp kActionNames).
+// Action names as the settings file already spells them (settings_controls.cpp kActionNames).
 constexpr const char* kActions[] = {"A", "B", "X", "Y", "Z", "Start", "L", "R", "DUp", "DDown", "DLeft", "DRight",
                                  "CUp", "CDown", "CLeft", "CRight", "SUp", "SDown", "SLeft", "SRight",
                                  "LAnalog", "RAnalog", "ModX", "ModY", "LightShield", "MidShield", "StickMod"};
@@ -23,7 +23,7 @@ static_assert(std::size(kActions) == static_cast<size_t>(BindAction::Count),
 // Missing appended actions keep what the caller passed in, as the stick directions always did.
 constexpr int kFirstStickAction = static_cast<int>(BindAction::SUp);
 constexpr const char* kDeviceKeys[(int)ProfileDevice::Count] = {"keyboard", "xinput", "playstation", "gcadapter", "switchpro", "hid"};
-constexpr const char* kHeader = "# Melee Unlocked controller profile";
+constexpr const char* kHeader = "# Nucleus controller profile";
 constexpr const char* kExtension = ".profile";
 
 std::filesystem::path g_folder = "ControllerProfiles";

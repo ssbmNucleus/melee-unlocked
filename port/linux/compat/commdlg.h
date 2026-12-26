@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "windows.h"
+#include <optional>
 #include <string>
 
 #define OFN_READONLY 0x1u
@@ -23,5 +24,5 @@ typedef struct tagOFNW {
 } OPENFILENAMEW;
 BOOL GetOpenFileNameW(OPENFILENAMEW* dialog);
 BOOL GetSaveFileNameW(OPENFILENAMEW* dialog);
-// A folder picker, for the launcher's "choose folder" buttons. Empty when cancelled.
-namespace linux_compat { std::wstring choose_folder(const wchar_t* title); }
+// The desktop folder picker. Empty path when canceled, nullopt when no picker is installed.
+namespace linux_compat { std::optional<std::string> choose_folder(const wchar_t* title); }

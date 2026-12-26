@@ -674,6 +674,21 @@ namespace Slippi {
     return game->frameCount;
   }
 
+  int32_t SlippiGame::GetLatestPlayableIndex() {
+    processData();
+    if (isProcessingComplete) return game->frameCount;
+    const auto& version = game->version;
+    const bool hasFinalized = version[0] > 3 || (version[0] == 3 && version[1] >= 7);
+    const int32_t limit = hasFinalized && game->lastFinalizedFrame < game->frameCount
+        ? game->lastFinalizedFrame : game->frameCount;
+    while (latestPlayable < limit) {
+      const auto next = game->framesByIndex.find(latestPlayable + 1);
+      if (next == game->framesByIndex.end() || !next->second->inputsFullyFetched) break;
+      ++latestPlayable;
+    }
+    return latestPlayable;
+  }
+
   GameSettings* SlippiGame::GetSettings() {
     processData();
     return &game->settings;

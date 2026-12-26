@@ -7,14 +7,16 @@
  * the native form of what a console savestate saves and skips.
  */
 #include "mu_host.h"
+#include "mu_player_fx.h"
 #include "mu_shim.h"
+#include "mu_test_env.h"
 
 typedef unsigned int (*MuExclusionList)(const MuExclusion** out);
 
 #define PROVIDERS(X)                                                                               \
     X(ax_vpb) X(ax_alloc) X(ax_aux) X(ax_cl) X(ax_out) X(ax_spb) X(ax_prof) X(synth) X(axdriver)  \
     X(lbaudio_reverb) X(video) X(perf) X(pobj_bridge) X(gx_regs) X(gx_fifo) X(os) X(card) X(audio) \
-    X(replay_abi) X(lab) X(content) X(practice) X(console_boot)
+    X(port_costume_voices) X(css_form) X(replay_abi) X(lab) X(practice) X(data_guard) X(player_fx) X(particle_display)
 
 #define DECLARE(name) unsigned int mu_exclusions_##name(const MuExclusion** out);
 PROVIDERS(DECLARE)
@@ -54,7 +56,7 @@ extern char __data_start__[], __data_end__[], __bss_start__[], __bss_end__[];
  * never leave them out of step with the game's own records of what they hold. */
 void HSD_GetNextArena(void** lo, void** hi);
 
-uint32_t mu_snapshot_ranges(MuStateRegion* out, uint32_t capacity)
+uint32_t mu_snapshot_ranges(MuStateRegion* out, uint32_t capacity, MuSnapshotSidecar* sidecar)
 {
     MuStateRegion ranges[3];
     uint32_t count = 0, i;
@@ -62,8 +64,7 @@ uint32_t mu_snapshot_ranges(MuStateRegion* out, uint32_t capacity)
     /* Diagnostic (MELEE_SNAPSHOT_HEAP_ONLY=1): only the scene's main heap, the previous capture set. */
     static int heap_only = -1;
     if (heap_only < 0) {
-        char* getenv(const char* name);
-        const char* v = getenv("MELEE_SNAPSHOT_HEAP_ONLY");
+        const char* v = mu_test_getenv("MELEE_SNAPSHOT_HEAP_ONLY");
         heap_only = v != NULL && v[0] == '1';
     }
     {
@@ -83,7 +84,7 @@ uint32_t mu_snapshot_ranges(MuStateRegion* out, uint32_t capacity)
         ranges[count].address = lo;
         ranges[count].size = (uint32_t) ((uintptr_t) hi - (uintptr_t) lo);
     } else {
-        ranges[count].address = (void*) (uintptr_t) 0x80000000u;
+        ranges[count].address = (void*) MU_Z(0x80000000u);
         ranges[count].size = mu_host->mem1_size();
     }
     count++;
@@ -93,8 +94,17 @@ uint32_t mu_snapshot_ranges(MuStateRegion* out, uint32_t capacity)
     ranges[count].address = __bss_start__;
     ranges[count].size = (uint32_t) (__bss_end__ - __bss_start__);
     count++;
+    if (sidecar != NULL) mu_fx_particle_snapshot(sidecar);
     for (i = 0; out != NULL && i < count && i < capacity; i++) {
         out[i] = ranges[i];
     }
+#ifdef MU_FIGHTER_PLUGINS
+    /* The fighter plugins' variables (mexft/mexft_plugins.c): game state like the image's own. */
+    if (!heap_only) {
+        unsigned int mexft_plugin_ranges(void* out, unsigned int capacity);
+        count += mexft_plugin_ranges(out != NULL && capacity > count ? out + count : NULL,
+                                     capacity > count ? capacity - count : 0);
+    }
+#endif
     return count;
 }

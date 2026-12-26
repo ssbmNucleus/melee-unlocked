@@ -5,13 +5,14 @@ from pathlib import Path
 import struct
 
 
-def image_range(data: bytes) -> tuple[int, int]:
+def image_range(data: bytes, machine: int = 62) -> tuple[int, int]:
     if data[:4] == b'\x7fELF':
         if data[4:6] != b'\x02\x01':
             raise ValueError('the native game must be a little-endian ELF64 library')
         header = struct.unpack_from('<16sHHIQQQIHHHHHH', data)
-        if header[1:3] != (3, 62):
-            raise ValueError('the native game must be an x86-64 ELF shared object')
+        if header[1] != 3 or header[2] != machine:
+            target = 'AArch64' if machine == 183 else 'x86-64'
+            raise ValueError(f'the native game must be an {target} ELF shared object')
         phoff, phentsize, phnum = header[5], header[9], header[10]
         if phentsize < 56:
             raise ValueError('invalid ELF program header size')
@@ -36,8 +37,8 @@ def image_range(data: bytes) -> tuple[int, int]:
     raise ValueError('unrecognized game library format')
 
 
-def check(data: bytes, base: int, limit: int = 0x84000000) -> tuple[int, int]:
-    start, end = image_range(data)
+def check(data: bytes, base: int, limit: int = 0x84000000, machine: int = 62) -> tuple[int, int]:
+    start, end = image_range(data, machine)
     if start != base:
         raise ValueError(f'game image base is 0x{start:x}; required 0x{base:x}')
     if end <= start or end > limit:
@@ -49,9 +50,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('image', type=Path)
     parser.add_argument('--base', type=lambda value: int(value, 0), required=True)
+    parser.add_argument('--limit', type=lambda value: int(value, 0), default=0x84000000)
+    parser.add_argument('--elf-machine', type=int, choices=(62, 183), default=62)
     args = parser.parse_args()
     try:
-        start, end = check(args.image.read_bytes(), args.base)
+        start, end = check(args.image.read_bytes(), args.base, args.limit, args.elf_machine)
     except (ValueError, struct.error) as error:
         parser.exit(1, f'check_game_image: {error}\n')
     print(f'check_game_image: 0x{start:x}..0x{end:x} fits the native game window')

@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "test_env.h"
+#include "user_data.h"
 #include "replay_control.h"
 #include "replay_coach.h"
 #include "audio.h"
-#include "host.h"
+#include "host_exit.h"
+#include "host_input.h"
+#include "host_log.h"
+#include "host_options.h"
+#include "host_timing.h"
+#include "host_video.h"
+#include <filesystem>
 #include "sim_work.h"
-#ifdef MELEE_NO_SLIPPI
-#include "netplay_state.h"   // no host music player to pause in this build
-#else
 #include "jukebox.h"
-#endif
 #include "net_overlay.h"
 #include "net_trace.h"
 #include "net_trace_file.h"
@@ -20,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -34,8 +38,7 @@ namespace replay_control {
 namespace {
 
 constexpr double kTick = net_trace::kTickSeconds;
-constexpr double kSpeeds[3] = {0.25, 0.5, 1.0};
-constexpr int kNormalSpeed = 2;               // index of 1.0 in kSpeeds
+constexpr double kSpeedSteps[] = {0.1, 0.2, 0.25, 0.5, 1.0};
 constexpr double kFastFactor = 4.0;           // fast forward: four times the game's rate
 constexpr int32_t kJumpFrames = 5 * 60, kLongJumpFrames = 30 * 60;
 constexpr int32_t kKeepMinFrames = 2 * 60;    // kept states are never closer than two seconds
@@ -43,6 +46,7 @@ constexpr uint16_t kPadStart = 0x1000, kPadZ = 0x0010, kPadR = 0x0020;
 
 // Takeover state (see replay_control.h). Requests come from the render thread.
 std::atomic<int> g_take_port{-1};
+std::atomic<bool> g_took_over{false};   // took_over
 std::atomic<int32_t> g_take_frame{kNoFrame};
 std::atomic<int> g_take_request{-2};    // -2 none, else the port to take over
 std::atomic<int> g_take_action{0};      // 1 retry, 2 back to watching
@@ -75,15 +79,15 @@ struct State {
   std::atomic<bool> active{false}, paused{false}, seeking{false}, fast{false}, skip_render{false},
       holding{false}, ui_busy{false}, as_played{false};
   std::atomic<int32_t> frame{0}, first_frame{0}, last_frame{0}, seek_target{0}, req_seek{kNoFrame};
-  std::atomic<int> speed_index{kNormalSpeed}, req_toggle{0};
-  std::atomic<double> last_input{0.0};
+  std::atomic<int> req_toggle{0};
+  std::atomic<double> speed{1.0}, last_input{0.0};
 
   // Simulation thread only.
   Engine engine;
   bool configured = false;
   bool base_fast = false;          // the run itself is unpaced (--fast): no sleeps of ours either
   bool keep_on = false;
-  int32_t keep_interval = kKeepMinFrames, next_keep = kNoFrame, first_kept = kNoFrame;
+  int32_t keep_interval = kKeepMinFrames, next_keep = kNoFrame;
   int32_t want_seek = kNoFrame, back_target = kNoFrame, seek_from = 0;
   double seek_started = 0.0, last_release = 0.0, last_toggle = 0.0, last_pad_poll = 0.0;
   int step_pending = 0;
@@ -104,6 +108,11 @@ struct State {
   int32_t trace_last = kNoFrame;   // the last frame whose ticks went to the overlay
 };
 State g;
+// Launch choices are published before either the game or render thread starts.
+int32_t launch_first = kNoFrame, launch_last = kNoFrame;
+bool launch_threaded = false, launch_recording = false;
+int32_t fetched_frame = kNoFrame;
+bool drew_first = false, drew_last = false;
 
 const char* base_name(const std::string& path) {
   const size_t slash = path.find_last_of("\\/");
@@ -116,7 +125,7 @@ void note_input() { g.last_input.store(host::now_seconds(), std::memory_order_re
 // music holds its place while the picture stands still or jumps.
 void apply_audio() {
   const bool paused = g.paused.load(), seeking = g.seeking.load();
-  host::audio_set_muted(paused || seeking || g.fast.load() || g.speed_index.load() != kNormalSpeed);
+  host::audio_set_muted(paused || seeking || g.fast.load() || catching_up() || g.speed.load() != 1.0);
   slippi::jukebox::set_paused(paused || seeking);
 }
 
@@ -161,12 +170,24 @@ void set_paused(bool paused, int32_t frame) {
   if (!paused) g.last_release = host::now_seconds();
 }
 
-void set_speed(int index, int32_t frame) {
-  index = std::clamp(index, 0, kNormalSpeed);
-  if (index == g.speed_index.load()) return;
-  g.speed_index.store(index);
-  host::log("replay: speed %gx at frame %d", kSpeeds[index], frame);
+void set_speed(double speed, int32_t frame) {
+  if (speed == g.speed.load()) return;
+  g.speed.store(speed);
+  host::log("replay: speed %gx at frame %d", speed, frame);
   apply_audio();
+}
+
+void step_speed(bool faster, int32_t frame) {
+  const double speed = g.speed.load();
+  auto first = std::begin(kSpeedSteps), last = std::end(kSpeedSteps);
+  if (faster) {
+    auto next = std::upper_bound(first, last, speed);
+    if (next != last) set_speed(*next, frame);
+  } else {
+    auto next = std::lower_bound(first, last, speed);
+    if (next != first) set_speed(*std::prev(next), frame);
+  }
+  note_input();
 }
 
 void set_fast(bool fast, int32_t frame) {
@@ -180,12 +201,12 @@ void set_fast(bool fast, int32_t frame) {
 
 // MELEE_TEST_REPLAY_CONTROLS (tests): a comma separated list of <action>@<frame>[:<argument>]. The
 // frame is a replay frame number as the log prints it (the match's first frame is -123); the action
-// fires once, before that frame is simulated.
+// fires once, in script order, before that frame is simulated.
 //   pause@F:N    pause, resume by itself after N sixtieths of a second (default 60)
 //   step@F:N     pause, step N frames (default 1), resume
 //   back@F:N     jump back N frames (default 300)        fwd@F:N   jump forward N frames (default 300)
 //   seek@F:T     jump to frame T                         restart@F jump to the first frame
-//   speed@F:S    S is 4x (fast forward until another speed action), 1x, 0.5x or 0.25x
+//   speed@F:S    S is 0.1x through 1x, or 4x (fast forward until another speed action)
 // Example: "pause@600:120,back@1500:300,speed@2000:4x,speed@2600:1x".
 void parse_script() {
   const char* text = host::test_env::getenv("MELEE_TEST_REPLAY_CONTROLS");
@@ -219,7 +240,11 @@ void parse_script() {
     else if (name == "fwd") it.kind = ScriptItem::Forward;
     else if (name == "seek") it.kind = ScriptItem::Seek;
     else if (name == "restart") it.kind = ScriptItem::Restart;
-    else if (name == "speed") { it.kind = ScriptItem::Speed; it.speed = std::strtod(arg.c_str(), nullptr); }
+    else if (name == "speed") {
+      it.kind = ScriptItem::Speed;
+      if (!arg.empty() && arg.back() == 'x') arg.pop_back();
+      it.speed = arg == "4" ? kFastFactor : parse_speed(arg.c_str());
+    }
     else known = false;
     if (!known || !frame_ok || (it.kind == ScriptItem::Seek && !it.has_arg) || (it.kind == ScriptItem::Speed && it.speed <= 0.0)) {
       host::log("replay: test controls: \"%s\" is not an action (see replay_control.cpp)", item.c_str());
@@ -232,7 +257,8 @@ void parse_script() {
 
 void run_script(int32_t frame) {
   for (ScriptItem& it : g.script) {
-    if (it.fired || frame < it.frame) continue;
+    if (it.fired) continue;
+    if (frame < it.frame) break;
     it.fired = true;
     note_input();
     switch (it.kind) {
@@ -245,14 +271,14 @@ void run_script(int32_t frame) {
         g.step_pending = it.has_arg ? std::max(it.arg, 1) : 1;
         g.resume_after_steps = true;
         break;
-      case ScriptItem::Back: g.want_seek = frame - (it.has_arg ? it.arg : kJumpFrames); break;
-      case ScriptItem::Forward: g.want_seek = frame + (it.has_arg ? it.arg : kJumpFrames); break;
-      case ScriptItem::Seek: g.want_seek = it.arg; break;
-      case ScriptItem::Restart: g.want_seek = g.first_frame.load(); break;
+      case ScriptItem::Back: g.want_seek = frame - (it.has_arg ? it.arg : kJumpFrames); return;
+      case ScriptItem::Forward: g.want_seek = frame + (it.has_arg ? it.arg : kJumpFrames); return;
+      case ScriptItem::Seek: g.req_seek.store(it.arg); return;
+      case ScriptItem::Restart: g.want_seek = g.first_frame.load(); return;
       case ScriptItem::Speed:
-        g.fast_script = it.speed >= 2.0;
+        g.fast_script = it.speed == kFastFactor;
         set_fast(g.fast_script, frame);
-        set_speed(it.speed >= 0.75 ? kNormalSpeed : it.speed >= 0.375 ? 1 : 0, frame);
+        set_speed(g.fast_script ? 1.0 : it.speed, frame);
         break;
     }
   }
@@ -286,7 +312,12 @@ void poll_controls(int32_t frame, bool waiting) {
   const double now = host::now_seconds();
   if (g.req_toggle.exchange(0) & 1) toggle_pause_now(frame);
   const int32_t wanted = g.req_seek.exchange(kNoFrame);
-  if (wanted != kNoFrame) { g.want_seek = wanted; note_input(); }
+  const bool watching = g_take_port.load() < 0;
+  const int32_t last = g.last_frame.load();
+  if (wanted != kNoFrame && watching && (frame < last || wanted < last)) {
+    g.want_seek = wanted;
+    note_input();
+  }
 
   // While the game stands still nothing reads the controllers: read them here, so Start resumes.
   if (waiting && now - g.last_pad_poll >= 0.016) {
@@ -312,7 +343,7 @@ void poll_controls(int32_t frame, bool waiting) {
       if (p.err != 0) continue;
       if ((p.button & kPadStart) && !(p.button & kPadZ) && !g_pad_layer.load()) start = true;   // Z + Start opens the settings
       // R fast-forwards, except while a port is played live (R is its shield then).
-      if (((p.button & kPadR) || p.trig_r > 150) && g_take_port.load() < 0) trigger = true;
+      if (((p.button & kPadR) || p.trig_r > 150) && watching) trigger = true;
     }
   }
   if (!g.prev_valid) {   // the first read: nothing held now is a press
@@ -342,23 +373,23 @@ void poll_controls(int32_t frame, bool waiting) {
       g.step_repeat_at = now + 0.05;
       note_input();
     }
-  } else if (k.right && !was.right) {
+  } else if (watching && k.right && !was.right) {
     g.want_seek = frame + jump;
     note_input();
   }
-  if (k.left && !was.left) { g.want_seek = frame - jump; note_input(); }
-  if (k.home && !was.home) { g.want_seek = g.first_frame.load(); note_input(); }
-  if ((k.slower && !was.slower) || (k.down && !was.down)) { set_speed(g.speed_index.load() - 1, frame); note_input(); }
-  if ((k.faster && !was.faster) || (k.up && !was.up)) { set_speed(g.speed_index.load() + 1, frame); note_input(); }
+  if (watching && k.left && !was.left) { g.want_seek = frame - jump; note_input(); }
+  if (watching && k.home && !was.home) { g.want_seek = g.first_frame.load(); note_input(); }
+  if ((k.slower && !was.slower) || (k.down && !was.down)) step_speed(false, frame);
+  if ((k.faster && !was.faster) || (k.up && !was.up)) step_speed(true, frame);
   const bool fast = !paused && (k.tab || trigger || g.fast_script);
   if (fast && !g.fast.load()) note_input();
   set_fast(fast, frame);
 }
 
 void keep_if_due(int32_t frame) {
-  if (!g.keep_on || (g.next_keep != kNoFrame && frame < g.next_keep)) return;
+  // Only keep the replay's history, including the point a live attempt can return to.
+  if (!g.keep_on || g_take_port.load() >= 0 || (g.next_keep != kNoFrame && frame < g.next_keep)) return;
   g.engine.keep(frame);
-  if (g.first_kept == kNoFrame || frame < g.first_kept) g.first_kept = frame;
   g.next_keep = frame + g.keep_interval;
 }
 
@@ -383,11 +414,21 @@ void finish_seek(int32_t frame) {
   host::log("replay: jumped to frame %d (from %d, %.0f ms)", frame, g.seek_from, (now - g.seek_started) * 1000.0);
 }
 
+void refresh_live_range() {
+  if (!g.engine.live_range) return;
+  const LiveRange range = g.engine.live_range();
+  g.last_frame.store(range.last_frame);
+  if (range.complete) g.engine.live_range = nullptr;
+}
+
 Gate begin_seek(int32_t frame, int32_t target) {
-  const int32_t first = g.first_frame.load(), last = g.last_frame.load();
-  // Not into the last second: reaching the end closes the viewer.
-  target = std::clamp(target, first, std::max(first, last - 60));
-  if (target == frame || (target > frame && frame >= last - 60)) return Gate::Run;
+  int32_t first = g.first_frame.load();
+  const int32_t last = std::max(first, g.last_frame.load());
+  // Clamp forward jumps without turning one into a rewind after the last frame.
+  if (target > frame && frame >= last) return Gate::Run;
+  if (target < frame && g.engine.oldest_kept) first = std::max(first, g.engine.oldest_kept());
+  target = std::clamp(target, first, std::max(first, last));
+  if (target == frame) return Gate::Run;
   g.seek_from = frame;
   g.seek_started = host::now_seconds();
   if (target > frame) {
@@ -417,7 +458,7 @@ void load_trace() {
   }
   // MELEE_TRACE_FRAME_OFFSET (tests): the online frame number minus the replay frame number.
   int32_t offset = net_trace::kOnlineToReplay;
-  if (const char* v = std::getenv("MELEE_TRACE_FRAME_OFFSET")) offset = (int32_t)std::strtol(v, nullptr, 10);
+  if (const char* v = host::test_env::getenv("MELEE_TRACE_FRAME_OFFSET")) offset = (int32_t)std::strtol(v, nullptr, 10);
   g.schedule.build(trace, offset);
   // The trace has to be this match's: its frames must cover the replay's to within five seconds.
   const int32_t slack = 5 * 60;
@@ -475,11 +516,11 @@ void show_trace(int32_t frame, bool paced) {
 // forward are paced here, against the time the frame before was let through.
 void pace(int32_t frame) {
   const bool fast = g.fast.load();
-  const int speed = g.speed_index.load();
-  if (g.trace_on) show_trace(frame, !g.base_fast && !fast && speed == kNormalSpeed);
+  const double speed = g.speed.load();
+  if (g.trace_on && g_take_port.load() < 0) show_trace(frame, !g.base_fast && !fast && speed == 1.0);
   if (!g.base_fast) {
     if (fast) sleep_until(g.last_release + kTick / kFastFactor);
-    else if (speed != kNormalSpeed) sleep_until(g.last_release + kTick / kSpeeds[speed]);
+    else if (speed != 1.0) sleep_until(g.last_release + kTick / speed);
   }
   g.last_release = host::now_seconds();
 }
@@ -500,15 +541,6 @@ void takeover_requests(int32_t frame) {
     if (test_frame >= 0 && frame >= test_frame && g_take_port.load() < 0) { g_take_request.store(test_port); test_frame = -1; }
     if (test_retry >= 0 && frame >= test_retry && g_take_port.load() >= 0) { g_take_action.store(1); test_retry = -1; }
   }
-  const int port = g_take_request.exchange(-2);
-  if (port >= 0 && port < 4) {
-    // The state before this frame is kept: Retry and Back to watching return to it.
-    if (g.engine.keep) g.engine.keep(frame);
-    g_take_frame.store(frame);
-    g_take_port.store(port);
-    set_paused(false, frame);
-    host::log("replay: takeover of P%d from frame %d", port + 1, frame);
-  }
   const int action = g_take_action.exchange(0);
   if (action && g_take_frame.load() != kNoFrame) {
     if (action == 2) {
@@ -521,6 +553,21 @@ void takeover_requests(int32_t frame) {
     set_paused(false, frame);
     if (action == 2) g_take_frame.store(kNoFrame);
   }
+}
+
+void start_takeover(int32_t frame) {
+  const int port = g_take_request.exchange(-2);
+  if (g_take_port.load() >= 0 || port < 0 || port >= 4 || !(g_players.load() & (1u << port))) return;
+  // Retry and Back to watching return to the state before the first live frame.
+  if (g.engine.keep) g.engine.keep(frame);
+  g_take_frame.store(frame);
+  g_take_port.store(port);
+  g_took_over.store(true);
+  g.fast_script = false;
+  set_fast(false, frame);
+  set_speed(1.0, frame);
+  set_paused(false, frame);
+  host::log("replay: takeover of P%d from frame %d", port + 1, frame);
 }
 
 void analyze_steps(int32_t frame) {
@@ -568,16 +615,12 @@ void analyze_steps(int32_t frame) {
 void analyze() { g_an_request.store(true); }
 bool analyzing() { return g_an_phase.load(std::memory_order_relaxed) != 0 || g_an_request.load(std::memory_order_relaxed); }
 bool analyzed() { return g_an_done.load(std::memory_order_relaxed); }
-float analyze_progress() {
-  const int phase = g_an_phase.load(std::memory_order_relaxed);
-  const int32_t first = g.first_frame.load(), last = g.last_frame.load(), now = g.frame.load();
-  if (phase == 2) return std::clamp((float)(now - first) / (float)std::max(1, last - 60 - first), 0.0f, 1.0f);
-  return phase == 3 ? 1.0f : 0.0f;
-}
 void take_over(int port) { g_take_request.store(port); }
 void retry_takeover() { g_take_action.store(1); }
 void stop_takeover() { g_take_action.store(2); }
 int takeover_port() { return g_take_port.load(std::memory_order_relaxed); }
+bool took_over() { return g_took_over.load(); }
+void forget_takeovers() { g_took_over.store(false); }
 int32_t takeover_frame() { return g_take_frame.load(std::memory_order_relaxed); }
 void set_players(uint32_t ports, const std::string names[4]) {
   std::lock_guard<std::mutex> lock(g_names_mutex);
@@ -590,40 +633,94 @@ std::string player_name(int port) {
   return port >= 0 && port < 4 ? g_names[port] : std::string();
 }
 
+double parse_speed(const char* text) {
+  char* end = nullptr;
+  const double speed = std::strtod(text, &end);
+  return end != text && *end == '\0' && speed >= kSpeedSteps[0] && speed <= 1.0 ? speed : 0.0;
+}
+
+void set_initial_speed(double speed) { g.speed.store(speed); }
 void set_trace_file(const std::string& path) { g.trace_file = path; }
 void set_as_experienced(bool on) { g.as_experienced = on; }
-void set_replay_path(const std::string& path) { g.replay_path = path; }
+void set_launch_range(int32_t first, int32_t last, bool threaded, bool recording) {
+  launch_first = first;
+  launch_last = last;
+  launch_threaded = threaded;
+  launch_recording = recording;
+}
+bool has_launch_range() { return launch_first != kNoFrame || launch_last != kNoFrame; }
+bool validate_launch_range(int32_t first, int32_t last, bool complete) {
+  if (!has_launch_range()) return true;
+  if (!complete) {
+    std::fprintf(stderr, "Replay frame ranges and recording require a complete replay\n");
+    return false;
+  }
+  if ((launch_first != kNoFrame && (launch_first < first || launch_first > last)) ||
+      (launch_last != kNoFrame && (launch_last < first || launch_last > last))) {
+    std::fprintf(stderr, "Requested replay frames are outside the available range %d..%d\n", first, last);
+    return false;
+  }
+  return true;
+}
+bool before_launch_start(int32_t frame) {
+  return !launch_recording && frame < launch_first;
+}
+bool launch_start_frame(int32_t frame) { return launch_first != kNoFrame && frame == launch_first; }
+bool launch_end_frame(int32_t frame) { return launch_last != kNoFrame && frame == launch_last; }
+bool synchronous_launch() { return has_launch_range() && !launch_threaded; }
+void note_input_frame(int32_t frame) { fetched_frame = frame; }
+int32_t input_frame() { return fetched_frame; }
+void note_drawn_frame(int32_t frame) {
+  if (frame == launch_first) drew_first = true;
+  if (frame == launch_last) drew_last = true;
+}
+bool launch_range_reached() {
+  return (launch_first == kNoFrame || drew_first) && (launch_last == kNoFrame || drew_last);
+}
+void set_replay_path(const std::string& path) {
+  if (host::test_env::agent_copy() && g.as_experienced && g.trace_file.empty())
+    host::user_data::require_agent_path(std::filesystem::u8path(net_trace::trace_path(path)), "the replay trace");
+  g.replay_path = path;
+}
 
 void begin(int32_t first_frame, int32_t last_frame, const Engine& engine) {
   if (!g.configured) {
     g.configured = true;
     g.base_fast = host::options.fast;
-    parse_script();
+    if (!has_launch_range()) parse_script();
   }
   g_an_done.store(false);
   g_an_phase.store(0);
   g.engine = engine;
   g.first_frame.store(first_frame);
   g.last_frame.store(last_frame);
+  refresh_live_range();
   g.frame.store(first_frame);
   // States for jumping back cover the whole replay: one every two seconds, further apart for a
   // long match so their number stays under kMaxKeptStates. An unpaced run with no test script
   // (the replay compare gates) keeps none.
-  const int32_t total = std::max(1, last_frame - first_frame + 1);
+  const int32_t total = std::max(1, g.last_frame.load() - first_frame + 1);
   g.keep_interval = std::max(kKeepMinFrames, (total + (kMaxKeptStates - 10) - 1) / (kMaxKeptStates - 10));
-  g.keep_on = engine.keep != nullptr && (!g.script.empty() || !g.base_fast);
+  g.keep_on = !has_launch_range() && engine.keep != nullptr && (!g.script.empty() || !g.base_fast);
   g.next_keep = kNoFrame;
-  g.first_kept = kNoFrame;
   g.prev_valid = false;
   g.trace_last = kNoFrame;
   g.last_release = host::now_seconds();
-  load_trace();
-  if (!g.active.exchange(true) && g.keep_on)
-    host::log("replay: controls on, a state kept every %d frames for jumping back", g.keep_interval);
+  if (!has_launch_range()) load_trace();
+  if (!g.active.exchange(true)) {
+    if (g.keep_on) host::log("replay: controls on, a state kept every %d frames for jumping back", g.keep_interval);
+    if (const double speed = g.speed.load(); speed != 1.0) {
+      host::log("replay: speed %gx at frame %d", speed, first_frame);
+      note_input();
+      apply_audio();
+    }
+  }
+  if (!launch_recording && launch_first > first_frame) begin_seek(first_frame, launch_first);
 }
 
 void end() {
   if (!g.active.exchange(false)) return;
+  fetched_frame = kNoFrame;
   g.paused.store(false);
   g.seeking.store(false);
   g.skip_render.store(false);
@@ -639,9 +736,24 @@ bool active() { return g.active.load(std::memory_order_relaxed); }
 // live one are simulated but not drawn, so the window shows "joining live" and then the match as it
 // is now, never a fast-forward.
 std::atomic<bool> g_catching_up{false};
-void set_catching_up(bool on) { g_catching_up.store(on, std::memory_order_relaxed); }
+void set_catching_up(bool on) {
+  g_catching_up.store(on, std::memory_order_relaxed);
+  apply_audio();
+}
 bool catching_up() { return g_catching_up.load(std::memory_order_relaxed); }
-bool skip_render() { return g.skip_render.load(std::memory_order_relaxed) || g_catching_up.load(std::memory_order_relaxed); }
+double presentation_period() {
+  if (!active() || g.base_fast) return 0.0;
+  const double speed = g.speed.load(std::memory_order_relaxed);
+  return speed != 1.0 && !g.fast.load(std::memory_order_relaxed) &&
+         !g.seeking.load(std::memory_order_relaxed) && !catching_up() ? kTick / speed : 0.0;
+}
+double frame_release_time() { return g.last_release; }
+bool skip_render() {
+  // A bounded launch never shows its preroll. Still execute its GX commands on
+  // a threaded renderer so textures made by earlier frames are available.
+  return (!has_launch_range() && g.skip_render.load(std::memory_order_relaxed)) ||
+         g_catching_up.load(std::memory_order_relaxed);
+}
 bool repaint_wanted() {
   return g.active.load(std::memory_order_relaxed) &&
          (g.paused.load(std::memory_order_relaxed) || g.holding.load(std::memory_order_relaxed));
@@ -649,6 +761,7 @@ bool repaint_wanted() {
 
 Gate gate(int32_t frame) {
   if (!g.active.load(std::memory_order_relaxed)) return Gate::Run;
+  refresh_live_range();
   g.frame.store(frame, std::memory_order_relaxed);
   if (g.seeking.load()) {
     const int32_t target = g.seek_target.load();
@@ -658,10 +771,18 @@ Gate gate(int32_t frame) {
       return Gate::Run;
     }
     finish_seek(frame);
+    // The next frame would close a completed replay. Leave the last one available for takeover.
+    if (!has_launch_range() && !g.engine.live_range && frame >= g.last_frame.load() && g_an_phase.load() == 0)
+      set_paused(true, frame);
+  }
+  if (has_launch_range()) {
+    if (!launch_recording) pace(frame);
+    return Gate::Run;
   }
   run_script(frame);
   bool waiting = false;
   for (;;) {
+    if (waiting) refresh_live_range();
     poll_controls(frame, waiting);
     takeover_requests(frame);
     analyze_steps(frame);
@@ -674,6 +795,7 @@ Gate gate(int32_t frame) {
         return Gate::Run;
       }
     }
+    start_takeover(frame);
     if (!g.paused.load()) break;
     if (g.step_pending > 0) {   // one frame is let through, the pause holds at the next
       --g.step_pending;
@@ -696,14 +818,17 @@ Gate go_back() {
   g.back_target = kNoFrame;
   if (!g.active.load() || target == kNoFrame) return Gate::Run;
   if (g.engine.restore) {
-    const int32_t goal = g.first_kept != kNoFrame ? std::max(target, g.first_kept) : target;
-    const int32_t landed = g.engine.restore(goal);
+    const int32_t landed = g.engine.restore(target);
     if (landed != kNoFrame) {
-      // The game goes on from the kept state: `landed` is simulated next, with no gate call for it.
+      // The game calls the gate again for the first frame after this restore.
       g.next_keep = landed + g.keep_interval;
       g.frame.store(landed);
-      if (landed < goal) enter_seek(landed, goal);
-      else finish_seek(landed);
+      if (landed < target) {
+        enter_seek(landed, target);
+      } else {
+        finish_seek(landed);
+        if (g.paused.load()) return Gate::RestoredPaused;
+      }
       return Gate::Restored;
     }
   }
@@ -726,7 +851,7 @@ Status status() {
   s.first_frame = g.first_frame.load(std::memory_order_relaxed);
   s.last_frame = g.last_frame.load(std::memory_order_relaxed);
   s.seek_target = g.seek_target.load(std::memory_order_relaxed);
-  s.speed = kSpeeds[std::clamp(g.speed_index.load(std::memory_order_relaxed), 0, kNormalSpeed)];
+  s.speed = g.speed.load(std::memory_order_relaxed);
   s.last_input = g.last_input.load(std::memory_order_relaxed);
   return s;
 }

@@ -96,6 +96,28 @@ void check_triggers() {
   CHECK(host::hid_trigger_rest(0, 255, 0) == host::kTriggerRestMin);
   CHECK(host::hid_trigger_value(0, 255, 0, host::kTriggerRestMin) == 0);
   CHECK(host::hid_trigger_value(0, 255, 255, host::kTriggerRestMin) == 255);
+  CHECK(host::hid_trigger_value(0, 255, 49, host::kTriggerRestMin) == 49);
+  // A B0XX r2 in DInput (-32767..32767): rest, light shield, mid shield as the bytes Dolphin makes of them.
+  CHECK(host::hid_trigger_value(-32767, 32767, 40735 - 65536, host::kTriggerRestMin) == 30);
+  CHECK(host::hid_trigger_value(-32767, 32767, 53328 - 65536, host::kTriggerRestMin) == 79);
+  CHECK(host::hid_trigger_value(-32767, 32767, 64893 - 65536, host::kTriggerRestMin) == 124);
+  CHECK(host::hid_trigger_value(-32767, 32767, 32767, host::kTriggerRestMin) == 255);
+  // The origin, as the console's pad library takes it: the trigger's resting value comes off every
+  // reading (the game's own clamp takes nothing off). A B0XX r2 in DInput rests at 30, so light and
+  // mid shield reach the game as 49 and 94, Slippi's values; at rest the game sees 0.
+  {
+    uint8_t origin = host::kTriggerOriginUnknown;
+    CHECK(host::hid_trigger_from_origin(30, &origin) == 0);
+    CHECK(host::hid_trigger_from_origin(79, &origin) == 49);
+    CHECK(host::hid_trigger_from_origin(124, &origin) == 94);
+    CHECK(host::hid_trigger_from_origin(255, &origin) == 225);
+    CHECK(host::hid_trigger_from_origin(30, &origin) == 0);
+    uint8_t zero = host::kTriggerOriginUnknown;   // a trigger resting at 0 is unchanged
+    CHECK(host::hid_trigger_from_origin(0, &zero) == 0 && host::hid_trigger_from_origin(140, &zero) == 140);
+    uint8_t held = host::kTriggerOriginUnknown;   // held down when the pad appeared: no origin past 64,
+    CHECK(host::hid_trigger_from_origin(255, &held) == 191);   // and the lower rest seen after takes over
+    CHECK(host::hid_trigger_from_origin(30, &held) == 0 && host::hid_trigger_from_origin(79, &held) == 49);
+  }
   // vJoy's Z with nothing writing it: 16384 of 0..32767. Released there, fully pressed at the top.
   const int8_t vjoy = host::hid_trigger_rest(0, 32767, 16384);
   CHECK(vjoy == host::kTriggerRestCentre);
@@ -484,6 +506,54 @@ void check_haybox_shape() {
   CHECK((uint32_t)(int)host::HID_HAT_LEFT == host::HID_HAT_LEFT);
 }
 
+// A B0XX on its own firmware 4.x (Hero88go/melee-unlocked d23c1ef1, 60e19328): told from HayBox on the
+// same Arduino board by its descriptor, and given HayBox's order with A and B the other way round.
+void check_b0xx_firmware4() {
+  CHECK(host::b0xx_firmware4_descriptor(-32767, 32767, 1, 20, "Arduino Leonardo"));
+  CHECK(!host::b0xx_firmware4_descriptor(0, 0xFFFF, 1, 16, "Arduino Leonardo"));   // HayBox DInput
+  CHECK(!host::b0xx_firmware4_descriptor(-32767, 32767, 1, 16, "Arduino Leonardo"));
+  CHECK(!host::b0xx_firmware4_descriptor(-32767, 32767, 1, 20, "Pico"));
+  const host::HidBindings b = host::b0xx_firmware4_bindings(), h = host::haybox_dinput_bindings();
+  using host::BindAction;
+  CHECK(b.mask[(size_t)BindAction::A] == 1u << 0 && b.mask[(size_t)BindAction::B] == 1u << 1);
+  for (size_t i = 0; i < (size_t)BindAction::Count; ++i)
+    if (i != (size_t)BindAction::A && i != (size_t)BindAction::B) CHECK(b.mask[i] == h.mask[i] && b.level[i] == h.level[i]);
+
+  // Its sticks send the GameCube's direction, up positive: neither Y axis is flipped as HID's Y. Its raw
+  // values: up +20688, down -20432 on a field declared -32767..32767.
+  using host::hid_stick_flipped;
+  using host::hid_stick_value;
+  using host::kStickDeclared;
+  const bool b0xx = host::b0xx_firmware4_descriptor(-32767, 32767, 1, 20, "Arduino Leonardo");
+  CHECK(!hid_stick_flipped(true, b0xx, kStickDeclared, -32767) && !hid_stick_flipped(false, b0xx, kStickDeclared, -32767));
+  CHECK(hid_stick_value(-32767, 32767, 16, 20688, kStickDeclared, hid_stick_flipped(true, b0xx, kStickDeclared, -32767)) >= 79);
+  CHECK(hid_stick_value(-32767, 32767, 16, 0xB030, kStickDeclared, hid_stick_flipped(true, b0xx, kStickDeclared, -32767)) <= -79);
+  // Every other pad keeps HID's Y (down positive) flipped, except two's-complement data in a field declared
+  // unsigned (a B0XX r2 on firmware v3); an X axis is never flipped.
+  CHECK(hid_stick_flipped(true, false, kStickDeclared, 0) && hid_stick_flipped(true, false, kStickDeclared, -32767));
+  CHECK(!hid_stick_flipped(true, false, host::kStickTwos, 0) && hid_stick_flipped(true, false, host::kStickTwos, -32768));
+  CHECK(!hid_stick_flipped(false, false, kStickDeclared, 0));
+
+  // Its layout goes only to a slot with no saved layout (the generic defaults, or those from before the
+  // D-pad was bound). A saved layout stays, HayBox's that an earlier version gave a 4.x box included
+  // (owner, client ticket 41).
+  auto same = [](const host::HidBindings& x, const host::HidBindings& y) { return std::memcmp(&x, &y, sizeof x) == 0; };
+  const host::HidBindings generic = host::default_hid_bindings()[0], before_hat = host::hid_bindings_before_hat();
+  host::HidBindings out{};
+  CHECK(host::known_box_layout(generic, host::KnownBox::B0xxFirmware4, &out) && same(out, b));
+  CHECK(host::known_box_layout(before_hat, host::KnownBox::B0xxFirmware4, &out) && same(out, b));
+  out = generic;
+  CHECK(!host::known_box_layout(h, host::KnownBox::B0xxFirmware4, &out) && same(out, generic));
+  host::HidBindings changed = generic;
+  changed.mask[(size_t)BindAction::A] = 1u << 6;
+  CHECK(!host::known_box_layout(changed, host::KnownBox::B0xxFirmware4, &out));
+  CHECK(!host::known_box_layout(b, host::KnownBox::HayBoxDinput, &out));
+  // The other known boxes follow the same rule; a slot with none and the old defaults gets today's.
+  CHECK(host::known_box_layout(generic, host::KnownBox::HayBoxDinput, &out) && same(out, h));
+  CHECK(host::known_box_layout(before_hat, host::KnownBox::None, &out) && same(out, generic));
+  CHECK(!host::known_box_layout(generic, host::KnownBox::None, &out));
+}
+
 // A Frame1 in DInput mode sends each stick as a GameCube value 0..255 (centre 128) times 257, the Y
 // axes inverted (255 - y). Every value a box sends must come out as the same GameCube value, with
 // nothing rounded toward the centre: walk, slow walk, the wavedash, shield-drop and up-B angles all
@@ -672,7 +742,7 @@ void check_frame1_xinput() {
 static void check_stick_encodings() {
   using namespace host;
   // Signed range declared, offset-binary data (0x80 at rest): the declared reading is a corner.
-  CHECK(hid_stick_value(-127, 127, 8, 0x80, kStickDeclared) == 127);
+  CHECK(hid_stick_value(-127, 127, 8, 0x80, kStickDeclared) <= -127);
   CHECK(hid_stick_encoding(-127, 127, 8, 0x80) == kStickOffset);
   CHECK(hid_stick_value(-127, 127, 8, 0x80, kStickOffset) == 0);
   CHECK(hid_stick_value(-127, 127, 8, 0xFF, kStickOffset) == 127);   // full right
@@ -685,6 +755,14 @@ static void check_stick_encodings() {
   CHECK(hid_stick_value(0, 255, 8, 0x81, kStickTwos) <= -126);
   // 16-bit signed declared range with two's-complement data reads as declared once sign-extended.
   CHECK(hid_stick_value(-32768, 32767, 16, 0xFFFF, kStickTwos) == 0 || hid_stick_value(-32768, 32767, 16, 0xFFFF, kStickTwos) == -1);
+  // A signed range declared, and signed data: left is left (it was read as a large positive number, so
+  // left and right both read right; B0XX r2 DInput).
+  CHECK(hid_stick_value(-32768, 32767, 16, 0x0000, kStickDeclared) == 0);
+  CHECK(hid_stick_value(-32768, 32767, 16, 0x50D0, kStickDeclared) >= 79);                 // +20688: right
+  CHECK(hid_stick_value(-32768, 32767, 16, 0xB030, kStickDeclared) <= -79);                // -20432: left
+  CHECK(hid_stick_value(-32768, 32767, 16, 0xB030, kStickDeclared, true) >= 79);           // Y: down -> flipped
+  CHECK(hid_stick_value(-127, 127, 8, 0xFF, kStickDeclared) == -1);                         // -1, not full right
+  CHECK(hid_stick_encoding(-32768, 32767, 16, 0) == kStickDeclared);
   // Normal pads at rest: as declared.
   CHECK(hid_stick_encoding(0, 255, 8, 128) == kStickDeclared);
   CHECK(hid_stick_encoding(0, 65535, 16, 32768) == kStickDeclared);
@@ -695,12 +773,69 @@ static void check_stick_encodings() {
   CHECK(hid_stick_encoding(0, 255, 8, 200) == kStickDeclared);   // part-way: no other reading is centred
 }
 
+// A signed 16-bit field carries the GameCube byte in its top bits: rest is exactly 0 either way up.
+static void check_signed_field_byte() {
+  using namespace host;
+  for (const bool flip : {false, true}) {
+    CHECK(hid_stick_value(-32768, 32767, 16, 0, kStickDeclared, flip) == 0);
+    CHECK(hid_stick_value(-32768, 32767, 16, 127, kStickDeclared, flip) == 0);
+  }
+  // Declared -32767..32767, resting on 127 (a B0XX): scaled from the middle it read 0 on X and, flipped, -1 on Y.
+  for (const bool flip : {false, true}) {
+    CHECK(hid_stick_value(-32767, 32767, 16, 127, kStickDeclared, flip) == 0);
+    CHECK(hid_stick_value(-32767, 32767, 16, 48, kStickDeclared, flip) == 0);
+  }
+  CHECK(hid_stick_value(-32767, 32767, 16, 20688, kStickDeclared, true) == -80);
+  CHECK(hid_stick_value(-32767, 32767, 16, (unsigned long)(65536 - 20432), kStickDeclared, true) == 80);
+  CHECK(hid_stick_value(-32768, 32767, 16, 20688, kStickDeclared) == 80);
+  CHECK(hid_stick_value(-32768, 32767, 16, (unsigned long)(65536 - 20432), kStickDeclared) == -80);
+  CHECK(hid_stick_value(-32768, 32767, 16, 20688, kStickDeclared, true) == -80);
+  CHECK(hid_stick_value(-32768, 32767, 16, (unsigned long)(65536 - 20432), kStickDeclared, true) == 80);
+  CHECK(hid_stick_value(0, 65535, 16, 20688, kStickTwos) == 80);                       // the same data in a field declared unsigned
+  CHECK(hid_stick_value(0, 65535, 16, (unsigned long)(65536 - 20432), kStickTwos) == -80);
+  CHECK(hid_stick_value(-128, 127, 8, 0x80, kStickDeclared) == -128);
+  CHECK(hid_stick_value(-128, 127, 8, 0x80, kStickDeclared, true) == 127);
+}
+
+// Choosing an axis by moving it, and which axis each role then reads.
+static void check_axis_roles() {
+  using namespace host;
+  int8_t base[8] = {0, 0, -128, 0, 0, -128, 0, 0}, now[8];
+  std::memcpy(now, base, sizeof base);
+  const unsigned all = 0x7F;
+  CHECK(hid_moved_axis(base, now, all) == -1);
+  now[0] = 6; now[1] = -9;                       // a resting stick's jitter
+  CHECK(hid_moved_axis(base, now, all) == -1);
+  now[5] = -128 + 49;                            // a light shield button on the Rz trigger axis
+  CHECK(hid_moved_axis(base, now, all) == 5);
+  now[3] = 127;                                  // the furthest mover wins
+  CHECK(hid_moved_axis(base, now, all) == 3);
+  CHECK(hid_moved_axis(base, now, all & ~(1u << 3)) == 5);   // an axis the pad does not have is never chosen
+  now[7] = 100;                                  // the hat is not an axis to choose
+  now[3] = 0; now[5] = -128;
+  CHECK(hid_moved_axis(base, now, 0xFF) == -1);
+
+  auto roles = kHidAutomaticAxes;
+  CHECK(hid_role_axis(roles, HID_ROLE_CSTICK_X, 3, all) == 3);        // nothing chosen: the reader's own
+  CHECK(hid_role_axis(roles, HID_ROLE_TRIGGER_L, -1, all) == -1);
+  roles[HID_ROLE_TRIGGER_L] = 2; roles[HID_ROLE_TRIGGER_R] = 5;       // triggers on Z and Rz
+  CHECK(hid_role_axis(roles, HID_ROLE_TRIGGER_L, 6, all) == 2);
+  CHECK(hid_role_axis(roles, HID_ROLE_TRIGGER_R, 2, all) == 5);
+  CHECK(hid_role_axis(roles, HID_ROLE_CSTICK_X, 2, all) == -1);       // Z was given away: not also the C-stick
+  CHECK(hid_role_axis(roles, HID_ROLE_CSTICK_X, 3, all) == 3);
+  roles[HID_ROLE_TRIGGER_L] = 6;                                      // chosen on another pad: this one has no slider
+  CHECK(hid_role_axis(roles, HID_ROLE_TRIGGER_L, -1, 0x3F) == -1);
+}
+
 int main() {
+  check_axis_roles();
+  check_signed_field_byte();
   check_stick_encodings();
   check_frame1_dinput_axes();
   check_frame1_own_dinput();
   check_frame1_xinput();
   check_haybox_shape();
+  check_b0xx_firmware4();
   check_trigger_cap();
   check_binding_levels();
   check_trigger_split();

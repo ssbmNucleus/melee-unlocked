@@ -1,4 +1,5 @@
 #include "frame_queue.h"
+#include "pipeline_wait.h"
 #include <cstdio>
 #include <cstdlib>
 #include <future>
@@ -81,6 +82,45 @@ int main() {
     check(host::perf::active == nullptr); // consumer scopes stay inactive
     check(!host::perf::sim_timer.running && host::perf::sim_timer.work.count == 1); // survives producer exit
     check(queue.size() == 32);
+  }
+  // A pending exact shader cannot keep a full queue from making progress indefinitely.
+  {
+    using namespace std::chrono_literals;
+    gx::FrameQueue queue;
+    for (uint64_t i = 1; i <= 32; ++i) check(queue.push(frame(i)));
+    auto blocked = std::async(std::launch::async, [&] { return queue.push(frame(33)); });
+    check(blocked.wait_for(20ms) == std::future_status::timeout);
+
+    gx::PipelineWait wait;
+    const auto start = gx::PipelineWait::Clock::time_point{};
+    const auto deadline = start + 2s;
+    check(gx::kShaderWaitBudget == 12ms);
+    check(!wait.next_poll(false, 0, false, start).until);
+    check(wait.next_poll(false, 500, false, start).until == start + 500us);
+    check(wait.next_poll(true, 0, false, start).until == start + 2ms);
+    auto now = start + 12ms;
+    check(wait.next_poll(true, 0, false, now).until == now + 2ms);
+    // The worker stays pending. Time spent integrating other completions counts too.
+    for (;;) {
+      const auto poll = wait.next_poll(true, 0, false, now);
+      if (!poll.until) {
+        check(now >= deadline && poll.exact_timeout == 2s);
+        break;
+      }
+      check(*poll.until <= deadline && *poll.until > now && !poll.exact_timeout);
+      now = *poll.until + 150us;
+    }
+    gx::Frame out;
+    check(queue.pop(out) && out.sequence == 1);
+    check(blocked.wait_for(200ms) == std::future_status::ready && blocked.get());
+    const auto later_draw = wait.next_poll(true, 0, false, now);
+    check(!later_draw.until && !later_draw.exact_timeout); // one timeout report per frame
+    wait.begin_frame();
+    check(wait.next_poll(true, 0, false, now).until == now + 2ms);
+    const auto exiting = wait.next_poll(true, 0, true, now + 1ms);
+    check(!exiting.until && !exiting.exact_timeout);
+    const auto next_timeout = wait.next_poll(true, 0, false, now + 2017ms);
+    check(!next_timeout.until && next_timeout.exact_timeout == 2017ms);
   }
   // finish() stops new frames but still hands over what is already queued, in order.
   {

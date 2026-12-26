@@ -6,17 +6,10 @@
  * What the playback also needs from the replay's own Gecko list (NeutralSpawn, UCF 0.84, the online
  * gameplay codes) is carried by the host's MU_REPLAY_CODE_* mask; each native code checks it.
  */
-#if MU_SQUAD
 /* Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026) */
 #include "mu_squad.h"
 void mu_replay_apply_game_info(StartMeleeData* data, const unsigned char* info);
-#endif
-#if MU_MAKER
-#include <mu_bm.h>
-#endif
 #include <string.h>
-#include "mu_tourney_game.h"
-#include "mu_doubles_game.h"
 #include <melee/cm/camera.h>
 #include <melee/cm/types.h>
 #include <melee/ft/fighter.h>
@@ -44,14 +37,17 @@ void mu_replay_apply_game_info(StartMeleeData* data, const unsigned char* info);
 #include <sysdolphin/baselib/jobj.h>
 #include <sysdolphin/baselib/gobjproc.h>
 #include <sysdolphin/baselib/random.h>
+#include <mu_wire.gen.h>
+#include "mu_match_content.h"
 
 int mu_replay_abi_active(void);
 unsigned int mu_replay_abi_codes(void);
 const unsigned char* mu_replay_abi_game_info(unsigned int* seed);
 int mu_replay_abi_resync(void);
 int mu_replay_abi_live(int port);
+unsigned int mu_replay_abi_live_ports(void);
 void mu_framedata_frame(Fighter* fp);
-int mu_replay_defend(Fighter* fp, const float* f, unsigned int action);
+int mu_replay_defend(Fighter* fp, const float* f, unsigned int action, int recorded);
 void mu_framedata_landing(Fighter* fp, int status);
 int mu_replay_abi_ps_frozen_toggle(void);
 int mu_replay_abi_fetch(int frame);
@@ -62,8 +58,14 @@ int mu_replay_abi_character(int port, int follower, float* f, unsigned int* butt
 int mu_replay_abi_stock_steal(int frame, int port);
 void mu_replay_abi_event(unsigned int command, const unsigned char* payload, unsigned int size);
 void mu_replay_abi_finished(void);
+void mu_replay_abi_refuse(void);
+int mu_replay_abi_plugins_match(void);
 void mu_replay_abi_log(const char* text);
 int snprintf(char* buffer, __SIZE_TYPE__ size, const char* format, ...);
+int mu_match_block_problem(const unsigned char* info, char* why, unsigned int size);
+int mu_match_block_replay_problem(const unsigned char* info, const int* recorded, char* why, unsigned int size);
+int mu_match_recorded_kind(int kind);
+void mu_replay_abi_first_kinds(int out[4]);
 
 enum { REPLAY_CONTINUE = 1, REPLAY_TERMINATE = 2 };
 #define FIRST_FRAME (-123)
@@ -73,17 +75,19 @@ static int frame_index = FIRST_FRAME;
 static int finished;
 static int emitted_frame = FIRST_FRAME - 1;
 static int recording_active;
+static int replay_has_cpu;
 /* The native recording (Slippi's Recording codes): recording_online when the match is online.
  * frame_has_events is Slippi's frame buffer being non-empty (FlushFrameBuffer only then writes a
  * bookend). lcancel_status is the byte ExtendPlayerBlock adds to each fighter (fp+0x25FF), kept
  * per port and follower. All of it is game state for rollbacks, as on the console. */
 static int recording_online;
+static u32 offline_recording_seed;
 static int frame_has_events;
 static u8 lcancel_status[4][2];
 static void (*chained_frame_end)(void);
 static void emit_frame_start(void);
 static void emit_frame_bookend(void);
-static void emit_game_start(const StartMeleeData* data, const u8* msrb);
+static void emit_game_start(const StartMeleeData* data, const u8* msrb, const u8* forms, u32 seed);
 static void start_recording(StartMeleeData* data, const u8* msrb);
 char* getenv(const char* name);
 
@@ -96,8 +100,7 @@ int mu_replay_on(void)
  * Dolphin always runs the sections these codes come from). */
 int mu_replay_code(unsigned int code)
 {
-    return (mu_replay_abi_codes() & code) != 0 || (mu_online_codes() & code) != 0 ||
-           (mu_console_rollback_codes() & code) != 0;
+    return (mu_replay_abi_codes() & code) != 0 || (mu_online_codes() & code) != 0;
 }
 
 /* A code the native game runs as part of the General Codes: during playback it runs only when the
@@ -119,6 +122,29 @@ static void logf_(const char* fmt, int a, int b)
     mu_replay_abi_log(line);
 }
 
+/* A game info block from outside the game (the replay, the online match state) holds only values
+ * the game has tables for (mu_match_check.c); one that does not is said and not started. A replay's
+ * block is also held against the fighters its first frame recorded, which say whether its
+ * characters are the same fighters in this game. */
+static int game_info_ok(const u8* info, const char* source, int replay)
+{
+    char why[192], line[256];
+    int problem;
+    if (replay) {
+        int recorded[4];
+        mu_replay_abi_first_kinds(recorded);
+        problem = mu_match_block_replay_problem(info, recorded, why, sizeof why);
+    } else {
+        problem = mu_match_block_problem(info, why, sizeof why);
+    }
+    if (!problem) {
+        return 1;
+    }
+    snprintf(line, sizeof line, "%s: %s; the match is not started", source, why);
+    mu_replay_abi_log(line);
+    return 0;
+}
+
 /* ---- boot (Boot to Playback Scene, 801a45a0) ---- */
 
 /* gm_801A4510: the first game mode. Slippi boots into major 0x0E (GM_DEBUG_VS). An online test
@@ -126,26 +152,14 @@ static void logf_(const char* fmt, int a, int b)
 int mu_online_is_test_run(void);
 int mu_online_test_wait(void);
 const unsigned char* mu_online_pending_game_info(void);
-
-int mu_console_active(void);
-void mu_console_load_save(void);
+void mu_boot_match_startup(u8* mode);
 
 void mu_replay_boot_mode(u8* mode)
 {
-    /* Frozen session state only: every seat takes retail VS on the same first
-     * scene boundary, before any body or frame-zero digest. No local input. */
-    if (mu_console_active()) {
-        mu_console_load_save();
-#ifdef MELEE_DOUBLES
-        mu_doubles_boot();
-#endif
-        *mode = GM_VS;
-        return;
-    }
     if (mu_replay_on() || mu_online_is_test_run()) {
         *mode = GM_DEBUG_VS;
-    } else if (mu_tourney_boot()) {
-        *mode = GM_VS;
+    } else {
+        mu_boot_match_startup(mode);
     }
 }
 
@@ -165,17 +179,30 @@ void mu_replay_prepare_scene(void)
     u64 mask = 0;
     int i;
 
+    if (info != NULL && (!mu_replay_abi_plugins_match() || !game_info_ok(info, "replay", 1))) {
+        /* The replay is not played: the run stops instead of starting a match from it. */
+        mu_replay_abi_refuse();
+        return;
+    }
     if (info == NULL && mu_online_test_wait()) {
         info = mu_online_pending_game_info();
+        /* mu_online_start_melee refuses the same block; nothing is preloaded for it. */
+        if (info != NULL && !game_info_ok(info, "online", 0)) {
+            return;
+        }
     }
     if (info == NULL) {
+        return;
+    }
+    if (mu_replay_on() && !mu_match_content_begin(be16(info + 0xE))) {
+        mu_replay_abi_refuse();
         return;
     }
     scene = lbDvd_GetPreloadCacheScene();
     for (i = 0; i < 4; i++) {
         const u8* p = info + 0x60 + 0x24 * i;
         scene->game_cache.entries[i].char_id = (s8) p[0];
-#ifdef MU_AKANEIA_FIGHTERS
+#ifdef MU_FIGHTER_PLUGINS
         {
             const int ckind = mu_ak_ckind_from_mex((s8) p[0]);
             scene->game_cache.entries[i].char_id = ckind >= 0 ? (s8) ckind : ChKind_None;
@@ -183,23 +210,25 @@ void mu_replay_prepare_scene(void)
 #endif
         scene->game_cache.entries[i].color = p[3];
     }
-#if MU_SQUAD
     /* Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026)
-     * The harness skips SplashSceneInit; import the same exchanged setup before any preload. */
-    if (mu_online_pending() && mu_online_harness() && gmSquad_OnlineChosen()) {
+     * The harness skips SplashSceneInit; import the same exchanged setup before any preload. A replay
+     * of Squad Strike in Direct does the same with the setup it recorded (the host's "muSquad"). */
+    if ((mu_online_pending() && mu_online_harness()) || mu_replay_on()) {
         StartMeleeData start;
         mu_replay_apply_game_info(&start, info);
-        gmSquad_OnlineSetup(&start);
-        for (i = 0; i < 4; ++i) {
-            scene->game_cache.entries[i].char_id = start.players[i].ckind;
-            scene->game_cache.entries[i].color = start.players[i].color;
+        if (gmSquad_OnlineChosen() && !mu_replay_on()) gmSquad_OnlineSetup(&start);
+        else gmSquad_DirectSetup(&start);   /* Squad Strike in Direct, when the host agreed (or recorded) one */
+        if (gmSquad_OnlineChosen() || gmSquad_DirectLive()) {
+            for (i = 0; i < 4; ++i) {
+                scene->game_cache.entries[i].char_id = start.players[i].ckind;
+                scene->game_cache.entries[i].color = start.players[i].color;
+            }
+            /* No direct gmSquad_AddPreloads here: lbDvd_80018254 below reaches the lbDvd_80017960 hook once the
+             * scene's heaps exist. Queuing earlier asked for heap 4 while it was destroyed (Linux test PC, 11-04: lbdvd.c
+             * assert "4, 762", PlPp.dat). */
+            mask |= gmSquad_SoundMask();
         }
-        /* No direct gmSquad_AddPreloads here: lbDvd_80018254 below reaches the lbDvd_80017960 hook once the
-         * scene's heaps exist. Queuing earlier asked for heap 4 while it was destroyed (Linux test PC, 11-04: lbdvd.c
-         * assert "4, 762", PlPp.dat). */
-        mask |= gmSquad_SoundMask();
     }
-#endif
     lbDvd_80018254();
     lbDvd_80018C2C(199);
     lbDvd_80017700(4);
@@ -208,7 +237,7 @@ void mu_replay_prepare_scene(void)
         const u8* p = info + 0x60 + 0x24 * i;
         if ((s8) p[0] != 33) {   /* FN_GetFighterNum: 33 is "no fighter" */
             int ckind = (s8) p[0];
-#ifdef MU_AKANEIA_FIGHTERS
+#ifdef MU_FIGHTER_PLUGINS
             ckind = mu_ak_ckind_from_mex(ckind);
             if (ckind < 0) continue;
 #endif
@@ -280,7 +309,7 @@ static void convert_rules(StartMeleeRules* r, const u8* g)
 static void convert_player(PlayerInitData* p, const u8* g)
 {
     p->ckind = (s8) g[0];
-#ifdef MU_AKANEIA_FIGHTERS
+#ifdef MU_FIGHTER_PLUGINS
     if ((s8) g[0] != ChKind_None) {
         const int ckind = mu_ak_ckind_from_mex((s8) g[0]);
         p->ckind = ckind >= 0 ? (s8) ckind : ChKind_None;
@@ -339,6 +368,20 @@ static void restore_rng_proc(HSD_GObj* gobj)
     }
 }
 
+/* Slippi Recording/ShouldRecord, plus retail Training. Its drills in Training
+ * Mode CE run in GM_EVENT and can reset or replace the match at any time. */
+static int offline_match(int mode, int scene)
+{
+    switch (mode) {
+    case GM_VS: return scene == 2 || scene == 3; /* match or sudden death */
+    case GM_TRAINING: return scene == 2;
+    case GM_TARGET_TEST:
+    case GM_HOME_RUN_CONTEST:
+    case GM_DEBUG_VS: return scene == 1;
+    default: return 0;
+    }
+}
+
 void mu_replay_start_melee(StartMeleeData* data)
 {
     unsigned int seed;
@@ -351,27 +394,33 @@ void mu_replay_start_melee(StartMeleeData* data)
     if (info == NULL) {
         const char* record = getenv("MELEE_SOURCE_RECORD");
         /* An online match is recorded once InitOnlinePlay has set it up (mu_replay_online_start).
-         * "1": recorded to a .slp (--record-native); "2": recorded for the spectator server only,
+         * "1": save a .slp; "2": recorded for the spectator server only,
          * the host writes no file (an offline match broadcast, as Slippi Dolphin sends one). */
         if (mu_online_pending() || !record || (record[0] != '1' && record[0] != '2') || record[1] != '\0' ||
-            (gm_GetCurrentGameMode() != GM_VS && gm_GetCurrentGameMode() != GM_DEBUG_VS)) return;
+            !offline_match(gm_GetCurrentGameMode(), gm_GetCurrentSceneIndex())) return;
         finished = 0;
         emitted_frame = FIRST_FRAME - 1;
+        offline_recording_seed = *HSD_RandSeedPtr;
         start_recording(data, NULL);
         return;
     } else {
+        if (!game_info_ok(info, "replay", 1)) {
+            mu_replay_abi_refuse();
+            return;
+        }
         *HSD_RandSeedPtr = seed;
         convert_rules(&data->rules, info);
+        replay_has_cpu = 0;
         for (i = 0; i < 6; i++) {
             convert_player(&data->players[i], info + 0x60 + 0x24 * i);
+            if (data->players[i].slot_type == Gm_PKind_Cpu) replay_has_cpu = 1;
         }
-#if MU_MAKER
-        /* Melee Maker: the builds the replay carries (maker/platform/replay_builds.c). */
-        if (mu_bm_maker()) {
-            extern void BAM_ReplayBuildsLoad(const u8* info);
-            BAM_ReplayBuildsLoad(info);
+        /* A replay of Squad Strike in Direct: the squads of its recorded setup (read by
+         * mu_replay_prepare_scene), entered as mu_online_start_melee enters them for the match itself. */
+        if (gm_GetCurrentGameMode() == GM_DEBUG_VS && gmSquad_DirectLive()) {
+            gmSquad_OnEnterVs(data);
+            if (gmSquad_OnlineReady()) gmSquad_ApplyLiveStart(data);
         }
-#endif
     }
     frame_index = FIRST_FRAME;
     finished = 0;
@@ -382,9 +431,20 @@ void mu_replay_start_melee(StartMeleeData* data)
     logf_("replay: match starts, stage %d, seed %08X", data->rules.stkind, (int) *HSD_RandSeedPtr);
 }
 
+/* Player initialization has resolved hold-A and the CSS choice. Keep the
+ * entry seed and write the form that fighter creation will actually use. */
+void mu_replay_record_offline_start(const StartMeleeData* data)
+{
+    u8 forms[4];
+    int i;
+    if (!recording_active || recording_online) return;
+    for (i = 0; i < 4; i++) forms[i] = Player_GetPlayerCharacter(i);
+    emit_game_start(data, NULL, forms, offline_recording_seed);
+}
+
 /* ---- IncrementFrameIndex (8016d294) and FetchGameFrame (8016d298), fn_8016CFE0 ---- */
 /* The Slippi frame number and the Fountain of Dreams platform heights, kept whether or not a replay
- * records: the pro AI (mu_practice_cpu.c) hands them to Phillip's policies, which saw them in replays. */
+ * records (the snapshots read them too, mu_snapshot.c). */
 static int match_frame = FIRST_FRAME;
 static float fountain_height[2] = {28.0f, 20.0f};   /* right, left: their heights when a match starts */
 int mu_replay_match_frame(void) { return match_frame; }
@@ -396,8 +456,6 @@ void mu_replay_fountain_heights(float* left, float* right)
 
 void mu_replay_scene_think(int match_result)
 {
-    mu_tourney_tick();
-    mu_tourney_report(match_result);
     if (gm_801A4BA8() == 0) {
         match_frame = FIRST_FRAME;
         fountain_height[0] = 28.0f;
@@ -474,6 +532,11 @@ static int is_follower(const Fighter* fp)
     return fp->is_sub_fighter && fp->kind == Ft_Kind_Nana;
 }
 
+int mu_replay_uses_live_pad(const Fighter* fp)
+{
+    return mu_replay_abi_live(fp->player_idx) && !is_follower(fp) && fp->pad_port < 4;
+}
+
 static void emit_pre_frame(Fighter* fp)
 {
     u8 b[0x43];
@@ -513,8 +576,9 @@ static void emit_pre_frame(Fighter* fp)
 /* Diagnostic, off unless MELEE_DUMP_FIGHTERS=<first>:<last> (replay frame numbers) and
  * MELEE_DUMP_FIGHTERS_OUT=<file>: the raw native Fighter at the post-frame point, one record per
  * fighter per frame ([s32 frame][u8 port][u8 follower][u16 size][bytes]). The Legacy host writes the
- * console-layout Fighter at the same point; tools/fieldmap/field_diff.py compares them field by field. */
-char* getenv(const char* name);
+ * console-layout Fighter at the same point; tools/fieldmap/field_diff.py compares them field by field.
+ * Test switches (mu_test_getenv): a public build never dumps. */
+const char* mu_test_getenv(const char* name);   /* mu_test_env.h */
 /* The CRT's stdio under other names: the decomp declares its own FILE. */
 void* mu_crt_fopen(const char* path, const char* mode) __asm__("fopen");
 __SIZE_TYPE__ mu_crt_fwrite(const void* p, __SIZE_TYPE__ size, __SIZE_TYPE__ n, void* f) __asm__("fwrite");
@@ -527,8 +591,8 @@ static void dump_fighter(Fighter* fp)
     static int init, first, last;
     static void* out;
     if (!init) {
-        const char* range = getenv("MELEE_DUMP_FIGHTERS");
-        const char* path = getenv("MELEE_DUMP_FIGHTERS_OUT");
+        const char* range = mu_test_getenv("MELEE_DUMP_FIGHTERS");
+        const char* path = mu_test_getenv("MELEE_DUMP_FIGHTERS_OUT");
         init = 1;
         if (range && path) {
             int sign = 1, v = 0, which = 0;
@@ -567,7 +631,7 @@ static void dump_fighter(Fighter* fp)
         static void* flags_out;
         static int flags_init;
         if (!flags_init) {
-            const char* flags_path = getenv("MELEE_DUMP_BONE_FLAGS_OUT");
+            const char* flags_path = mu_test_getenv("MELEE_DUMP_BONE_FLAGS_OUT");
             flags_init = 1;
             if (flags_path) flags_out = fopen(flags_path, "wb");
         }
@@ -621,7 +685,7 @@ void mu_refresh_part_matrices(Fighter* fp)
     }
 }
 
-/* The five state-flag bytes of a post-frame event (0x26..0x2A); also what the pro AI sees. */
+/* The five state-flag bytes of a post-frame event (0x26..0x2A). */
 void mu_replay_fighter_flags(const Fighter* fp, unsigned char out[5])
 {
     out[0] = FLAG(fp->allow_interrupt, 0) | FLAG(fp->x2218_b1, 1) | FLAG(fp->x2218_b2, 2) |
@@ -640,8 +704,6 @@ void mu_replay_fighter_flags(const Fighter* fp, unsigned char out[5])
               FLAG(fp->is_sleeping, 3) | FLAG(fp->is_sub_fighter, 4) | FLAG(fp->x221F_b5, 5) |
               FLAG(fp->x221F_b6, 6) | FLAG(fp->x221F_b7, 7);
 }
-
-void mu_ghost_post_frame(Fighter* fp);   /* mu_practice_cpu.c: the pro AI's end-of-frame view */
 
 /* Replay 3.20.0 (Slippi 3.7.0, SendGamePostFrame): the state a character keeps from one move to the
  * next. 0x55 stored charge, 0x56 spent bitflags (what can only be done once until the game resets
@@ -762,7 +824,6 @@ void mu_replay_post_frame(Fighter* fp)
     u8 b[0x5D];   /* the command byte and 92 payload bytes (replay 3.20.0) */
     u32 misc;
 
-    mu_ghost_post_frame(fp);
     if (mu_replay_on() && !fp->is_sleeping) {
         dump_fighter(fp);
     }
@@ -774,13 +835,7 @@ void mu_replay_post_frame(Fighter* fp)
     put32(b, 0x1, (u32) frame_index);
     b[0x5] = fp->player_idx;
     b[0x6] = (u8) is_follower(fp);
-    b[0x7] = (u8) fp->kind;
-#ifdef MU_AKANEIA_FIGHTERS
-    if (mu_mex_active()) {
-        const int kind = mu_ak_mex_internal(fp->kind);
-        if (kind >= 0) b[0x7] = (u8) kind;
-    }
-#endif
+    b[0x7] = (u8) mu_match_recorded_kind(fp->kind);   /* what a replay's check holds its block against */
     put16(b, 0x8, (u16) fp->motion_id);
     putf(b, 0xA, fp->cur_pos.x);
     putf(b, 0xE, fp->cur_pos.y);
@@ -819,7 +874,7 @@ void mu_replay_input(Fighter* fp)
     float f[9];
     unsigned int buttons, action, seed;
     unsigned char raw[4];
-    int follower, resync, qread;
+    int follower, resync, qread, recorded;
     PADStatus* pad;
 
     if (!mu_replay_on()) {
@@ -833,17 +888,24 @@ void mu_replay_input(Fighter* fp)
     if (!follower) mu_framedata_frame(fp);   /* frame data for the coach (mu_framedata.c) */
     /* Replay takeover: this player plays the port live, from its own controller. */
     if (mu_replay_abi_live(fp->player_idx)) {
+        /* A fresh airborne Z press can dodge. Save the effective shoulder press
+         * with the other processed inputs so a replay of the attempt can dodge too. */
+        if (!follower && fp->ground_or_air == GA_Air &&
+            (fp->input.held_buttons[0] & HSD_PAD_Z) && !(fp->input.held_buttons[1] & HSD_PAD_Z)) {
+            fp->input.held_buttons[0] |= HSD_PAD_R;
+        }
         emit_pre_frame(fp);
         return;
     }
-    resync = mu_replay_abi_resync();
+    resync = mu_replay_abi_resync() && !mu_replay_abi_live_ports();
     if (follower && !resync) {
         emit_pre_frame(fp);
         return;
     }
-    mu_replay_abi_character(fp->player_idx, follower, f, &buttons, &action, &seed, raw);
+    recorded = mu_replay_abi_character(fp->player_idx, follower, f, &buttons, &action, &seed, raw);
+    resync = resync && recorded;
     /* Takeover: past where the live game left the recording, this player defends on its own. */
-    if (!follower && !resync && mu_replay_defend(fp, f, action)) {
+    if (!follower && !resync && mu_replay_defend(fp, f, action, recorded)) {
         emit_pre_frame(fp);
         return;
     }
@@ -853,8 +915,12 @@ void mu_replay_input(Fighter* fp)
     fp->input.cstick[0].y = f[3];
     fp->input.triggers[0] = f[4];
     fp->input.held_buttons[0] = buttons;
-    if (resync) {
+    /* CPU decisions can consume RNG between Frame Start and fighter input.
+     * Restore the pre-frame seed with the inputs, never during a takeover. */
+    if (resync || (replay_has_cpu && recorded && !mu_replay_abi_live_ports())) {
         *HSD_RandSeedPtr = seed;
+    }
+    if (resync) {
         fp->cur_pos.x = f[5];
         fp->cur_pos.y = f[6];
         fp->facing_dir = f[7];
@@ -900,16 +966,6 @@ static void emit_game_end(int end_method);
 
 void mu_replay_match_exit(void)
 {
-    mu_tourney_report(gmVs_GetSceneState()->match_result);
-#ifdef MELEE_DOUBLES
-    /* Doubles reports its result from the Game End record. Without a recording (no spectator
-     * server, no --record-native) nothing sends one, so send it at the scene's exit, when the
-     * last frame can no longer be rolled back. */
-    if (!recording_active && !mu_replay_on() && mu_doubles_active()) {
-        emit_game_end(gmVs_GetSceneState()->match_result);
-        return;
-    }
-#endif
     if (recording_active) {
         /* The scene ends without the game end having been sent (a reset, a disconnect): end the
          * recording here with what the scene knows. */
@@ -924,6 +980,7 @@ void mu_replay_match_exit(void)
     if (mu_replay_on() && !finished) {
         finished = 1;
         emit_frame_bookend();
+        if (mu_replay_abi_live_ports()) emit_game_end(gmVs_GetSceneState()->match_result);
         logf_("replay: match scene ends at frame %d (%d)", frame_index, 0);
         mu_replay_abi_finished();
     }
@@ -972,6 +1029,9 @@ static void record_frame_start_proc(HSD_GObj* gobj)
     u8 b[12];
     (void) gobj;
     if (!recording_active) return;
+    /* Training has its own OnFrame without the VS scene_think hook. Count
+     * only its simulated frames, before any fighter emits input. */
+    if (gm_GetCurrentGameMode() == GM_TRAINING) ++frame_index;
     put32(b, 0, (u32) frame_index);
     put32(b, 4, *HSD_RandSeedPtr);
     put32(b, 8, mu_gm_engine_state()->unk_8);
@@ -1104,7 +1164,7 @@ static void start_recording(StartMeleeData* data, const u8* msrb)
     recording_online = msrb != NULL;
     frame_has_events = 0;
     memset(lcancel_status, 0, sizeof lcancel_status);
-    emit_game_start(data, msrb);
+    if (msrb != NULL) emit_game_start(data, msrb, NULL, *HSD_RandSeedPtr);
     gobj = GObj_Create(4, 7, 0);
     HSD_GObj_SetupProc(gobj, record_frame_start_proc, 0);
     gobj = GObj_Create(4, 7, 0);
@@ -1133,7 +1193,7 @@ void mu_replay_game_info_block(unsigned char* out, const StartMeleeData* data)
     int i;
     record_rules(out, &data->rules);
     for (i = 0; i < 6; ++i) record_player(out + 0x60 + 0x24 * i, &data->players[i]);
-#ifdef MU_AKANEIA_FIGHTERS
+#ifdef MU_FIGHTER_PLUGINS
     /* The disc's external ids, as in the recorded copy (emit_game_start). */
     for (i = 0; i < 6; ++i) {
         u8* p = out + 0x60 + 0x24 * i;
@@ -1213,6 +1273,9 @@ void mu_replay_record_stadium(int state, int kind)
     if (frame_index == -39) stadium_last = 5;
     if (stadium_last == value) return;
     stadium_last = value;
+    if (state == 6 && mu_test_getenv("MELEE_TEST_RECIPE_STADIUM")) {
+        OSReport("recipe stadium form=%d\n", kind);
+    }
     put32(b, 1, (u32) frame_index);
     put32(b, 5, value);
     mu_replay_abi_event(0x41, b + 1, sizeof b - 1);
@@ -1227,42 +1290,45 @@ void mu_replay_record_stadium(int state, int kind)
  * When the viewer jumps back the host answers 1, and a second call restores one of those states,
  * here, where a frame starts and no game code is in the middle of anything (as a rollback load
  * does). Nothing of this changes what a frame computes: the frames come from the replay as before. */
-#define CMD_REPLAY_GATE 0xFA   /* payload: s32 next replay frame (BE), u8 0 ask / 1 restore now */
+/* MU_CMD_REPLAY_GATE (mu_commands.h): payload: s32 next replay frame (BE), u8 0 ask / 1 restore now */
 
 int mu_online_abi_command(unsigned int command, const unsigned char* payload, unsigned int size,
                           unsigned char* response, unsigned int capacity, unsigned int* response_size);
 void mu_alarms_hold(void);
 void mu_alarms_release(void);
 
-void mu_replay_frame_begin(void)
+void mu_replay_frame_begin(void (*draw_scene)(void))
 {
     static unsigned char response[4096];   /* the host's minimum response capacity */
-    unsigned char payload[5];
+    unsigned char payload[MUW_REPLAY_GATE_TX_SIZE];
     unsigned int got = 0;
 
     if (!mu_replay_on() || finished || mu_replay_abi_last_result() != REPLAY_CONTINUE) {
         return;
     }
-    put32(payload, 0, (u32) (frame_index + 1));
-    payload[4] = 0;
-    if (mu_online_abi_command(CMD_REPLAY_GATE, payload, sizeof payload, response, sizeof response, &got) != 0 ||
-        got < 1 || response[0] != 1) {
-        return;
-    }
-    {
+    for (;;) {
+        muw_replay_gate_tx_set_frame(payload, frame_index + 1);
+        muw_replay_gate_tx_set_phase(payload, 0);
+        if (mu_online_abi_command(MU_CMD_REPLAY_GATE, payload, sizeof payload, response, sizeof response, &got) != 0 ||
+            got < MUW_REPLAY_GATE_RX_SIZE || muw_replay_gate_rx_go_back(response) != MU_REPLAY_GATE_GO_BACK) {
+            return;
+        }
         /* On the stack, where the load does not reach. The pad queue belongs to the engine loop
          * this call sits in (it runs one frame per queued sample): it keeps its present counts
          * through the load, or the loop and the queue would disagree about the samples left.
          * Playback takes no input from it. */
         PadLibData pads = HSD_PadLibData;
         mu_alarms_hold();   /* timers are hardware: they keep their schedule through a load */
-        payload[4] = 1;
-        mu_online_abi_command(CMD_REPLAY_GATE, payload, sizeof payload, response, sizeof response, &got);
+        muw_replay_gate_tx_set_phase(payload, 1);
+        const int result = mu_online_abi_command(MU_CMD_REPLAY_GATE, payload, sizeof payload, response, sizeof response, &got);
         mu_alarms_release();
         HSD_PadLibData = pads;
+        if (result != 0 || got < MUW_REPLAY_GATE_RX_SIZE) return;
+        const unsigned int reply = muw_replay_gate_rx_go_back(response);
+        if (reply != MU_REPLAY_GATE_RESTORED && reply != MU_REPLAY_GATE_RESTORED_PAUSED) return;
+        /* The last fetch is excluded from snapshots. Refill it, then let the gate
+         * handle any controls on the exact frame restored. */
+        mu_replay_abi_fetch(frame_index);
+        if (reply == MU_REPLAY_GATE_RESTORED_PAUSED) draw_scene();
     }
-    /* frame_index is the restored state's now. The last fetched frame is host plumbing, outside the
-     * state (mu_replay_abi.c): fetch it again, so what reads it before this frame's own fetch sees
-     * what it saw the first time. */
-    mu_replay_abi_fetch(frame_index);
 }

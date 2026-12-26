@@ -8,6 +8,19 @@
  */
 #include "mu_host.h"
 #include "mu_shim.h"
+#include <mu_wire.gen.h>
+
+int mu_online_abi_command(unsigned int command, const unsigned char* payload, unsigned int size,
+                          unsigned char* response, unsigned int response_capacity, unsigned int* response_size);
+
+int mu_replay_abi_plugins_match(void)
+{
+    const unsigned char request[] = { MUW_MOD_BROWSER_OP_ROSTER_PLUGIN, MU_ROSTER_PLUGIN_CHECK_REPLAY };
+    static unsigned char reply[MU_SLIPPI_RESPONSE_CAPACITY];
+    unsigned int size = 0;
+    return mu_online_abi_command(MU_CMD_MOD_BROWSER, request, sizeof request, reply, sizeof reply, &size) == 0 &&
+           size == 1 && reply[0] == 1;
+}
 
 static const MuReplayStart* start_info;
 static int start_checked;
@@ -18,7 +31,7 @@ int mu_replay_abi_active(void)
 {
     if (!start_checked) {
         start_checked = 1;
-        if (mu_host->version >= 9 && mu_host->replay_start != NULL) {
+        if (mu_host->replay_start != NULL) {
             start_info = mu_host->replay_start();
         }
     }
@@ -38,6 +51,26 @@ const unsigned char* mu_replay_abi_game_info(unsigned int* seed)
     }
     *seed = start_info->random_seed;
     return start_info->game_info;
+}
+
+/* The fighter each port had on the replay's first frame, as the recording has it (the internal
+ * character id of its first post-frame event): -1 for a port the replay has none for. */
+void mu_replay_abi_first_kinds(int out[4])
+{
+    int i;
+    for (i = 0; i < 4; i++) {
+        out[i] = mu_replay_abi_active() && start_info->first_kind[i] != 0xFF
+                     ? (int) start_info->first_kind[i]
+                     : -1;
+    }
+}
+
+/* A replay whose game info block the game cannot start (mu_replay.c says why): nothing is played
+ * back from here on, and the run stops with the host's refused-replay exit code. */
+void mu_replay_abi_refuse(void)
+{
+    start_info = NULL;
+    mu_host->stop(MU_STOP_EXIT, MU_STOP_REPLAY_REFUSED);
 }
 
 int mu_replay_abi_resync(void)

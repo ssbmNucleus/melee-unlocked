@@ -1,4 +1,4 @@
-// The settings search's matching (pc_settings_visuals.inl): forgiving, so a setting is found the way
+// The settings search's matching (pc_settings_search.cpp): forgiving, so a setting is found the way
 // people type. Every word of the query must match some word of the setting's name (or its page), by
 // any of: a part of the word ("hit" in "hitbox"); a typo of it (a letter wrong, missing, extra or two
 // swapped: one for words up to six letters, two for longer); its letters in order inside one word
@@ -58,7 +58,7 @@ inline const std::vector<std::vector<const char*>>& synonyms() {
       {"colour", "color", "colours", "colors", "tint"},
       {"lag", "delay", "latency", "input"},
       {"fps", "framerate", "frame", "frames", "cap", "vsync"},
-      {"res", "resolution", "scale", "scaling", "upscale", "internal"},
+      {"res", "resolution", "scale", "scaling", "internal"},
       {"pad", "controller", "gamepad", "joystick", "adapter"},
       {"skin", "skins", "costume", "costumes", "outfit"},
       {"ui", "menu", "menus", "interface", "hud", "overlay", "overlays"},
@@ -67,7 +67,6 @@ inline const std::vector<std::vector<const char*>>& synonyms() {
       {"graphics", "video", "display", "picture", "visual", "visuals"},
       {"online", "netplay", "slippi", "internet", "multiplayer"},
       {"fullscreen", "window", "windowed", "borderless"},
-      {"rtx", "raytracing", "ray", "tracing", "pathtracing"},
       {"code", "codes", "gecko", "cheat", "cheats"},
       {"mod", "mods", "pack", "packs", "disc", "iso"},
   };

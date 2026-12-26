@@ -65,13 +65,14 @@ struct Stats {
 // page chunks (4 KB, clipped to the span). A shadow holds every chunk as of the last capture or
 // load. A capture finds the chunks written since then (GetWriteWatch where the memory was
 // allocated with MEM_WRITE_WATCH, detected per span at begin(); memcmp against the shadow
-// elsewhere), moves their old shadow pages into the new checkpoint's undo list and copies the live
+// elsewhere). The draw sidecar supplies write flags for its own chunks. A capture
+// moves old shadow pages into the new checkpoint's undo list and copies the live
 // bytes into fresh shadow pages. Checkpoints form a timeline; undo lists of dropped checkpoints are
 // merged into their successor, so memory stays bounded by live slots times dirty chunks. A load
 // walks undo lists back to the target and copies each touched chunk once.
 class Engine {
  public:
-  void begin(std::vector<Span> spans, int slots);
+  void begin(std::vector<Span> spans, int slots, MuSnapshotSidecar sidecar = {});
   void end();
   bool active() const { return !spans_.empty(); }
   void capture(int32_t frame);
@@ -113,7 +114,7 @@ class Engine {
   ~Engine() { end(); }
 
  private:
-  static constexpr uint32_t kPage = 4096;
+  static constexpr uint32_t kPage = MU_SNAPSHOT_PAGE_SIZE;
   struct Chunk {
     uint8_t* address;
     uint32_t size;
@@ -148,6 +149,8 @@ class Engine {
   std::vector<WatchRange> watches_;
   std::vector<uint32_t> unwatched_;          // chunk indices diffed against the shadow
   std::vector<uint8_t> unwatched_diff_;
+  unsigned char* sidecar_dirty_ = nullptr;
+  uint32_t sidecar_first_ = 0;                // chunks at and above this index are draw-only
   std::vector<uint8_t*> shadow_;             // per chunk, a kPage pool page
   std::vector<uint32_t> stamp_;              // per chunk dedupe stamps
   uint32_t stamp_gen_ = 0;

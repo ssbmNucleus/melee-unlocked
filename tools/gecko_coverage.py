@@ -51,7 +51,6 @@ SOURCES = [
     "run-source/rel0871a/pkg/*/Sys*/Slippi/InjectionLists/*.json",
     "run-source/m-ex-official/asm/codes.ini",
     "run-source/rel0871a/gk/codes.ini",
-    "run-source/rel09-b4-ace/*.ini",
     "run-source/*/GeckoCodes.ini",
     "run-source/*/*/GeckoCodes.ini",
     "run-source/*/*/*/GeckoCodes.ini",
@@ -469,34 +468,43 @@ def read_gct(data):
     return lines
 
 
+def listed_sources():
+    """(rel, bytes, suffix) in SOURCES order. The General INI is derived, not a second copy."""
+    import general_ini
+    general = "port/slippi_sys_general/GameSettings/GALE01r2.ini"
+    for pattern in SOURCES:
+        if pattern == general:
+            yield general, general_ini.general_ini_bytes(), ".ini"
+            continue
+        for name in sorted(glob.glob(str(REPO / pattern))):
+            path = Path(name)
+            yield path.relative_to(REPO).as_posix(), path.read_bytes(), path.suffix
+
+
 def collect():
     """[(path, kind, payload)] for every distinct code list: kind "codes" with [(name, lines)], or
     "sites" with [(name, address, code type)] for a list that names injection addresses only."""
     seen, out = {}, []
-    for pattern in SOURCES:
-        for name in sorted(glob.glob(str(REPO / pattern))):
-            path = Path(name)
-            rel = path.relative_to(REPO).as_posix()
-            data = path.read_bytes()
-            digest = hashlib.sha1(data).hexdigest()
-            if rel in seen.values():
-                continue
-            if digest in seen:
-                out.append((rel, "same", seen[digest]))
-                continue
-            seen[digest] = rel
-            if path.suffix == ".gct":
-                out.append((rel, "codes", [(path.name, read_gct(data))]))
-            elif path.suffix == ".json":
-                try:
-                    details = json.loads(data.decode("utf-8", errors="replace")).get("Details", [])
-                except ValueError:
-                    details = []
-                out.append((rel, "sites", [(d.get("Name", "").split("[")[0].strip(),
-                                            int(d.get("InjectionAddress", "0"), 16), d.get("Codetype", ""))
-                                           for d in details]))
-            else:
-                out.append((rel, "codes", gecko_targets.read_code_list(data.decode("utf-8", errors="replace"))))
+    for rel, data, suffix in listed_sources():
+        digest = hashlib.sha1(data).hexdigest()
+        if rel in seen.values():
+            continue
+        if digest in seen:
+            out.append((rel, "same", seen[digest]))
+            continue
+        seen[digest] = rel
+        if suffix == ".gct":
+            out.append((rel, "codes", [(Path(rel).name, read_gct(data))]))
+        elif suffix == ".json":
+            try:
+                details = json.loads(data.decode("utf-8", errors="replace")).get("Details", [])
+            except ValueError:
+                details = []
+            out.append((rel, "sites", [(d.get("Name", "").split("[")[0].strip(),
+                                        int(d.get("InjectionAddress", "0"), 16), d.get("Codetype", ""))
+                                       for d in details]))
+        else:
+            out.append((rel, "codes", gecko_targets.read_code_list(data.decode("utf-8", errors="replace"))))
     return out
 
 

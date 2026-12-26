@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "host_services.h"
 #include "platform_paths.h"
+#include "test_env.h"
+#include "user_data.h"
 #include <exception>
 #include <filesystem>
 #ifdef MELEE_LINUX_GRAPHICS
@@ -9,6 +11,8 @@
 #include "gx_host_compat.h"
 #include "renderer_presenter.h"
 #include <SDL.h>
+#include <future>
+#include <CoreFoundation/CoreFoundation.h>
 #endif
 #include <cerrno>
 #include <chrono>
@@ -33,10 +37,11 @@ void crash_trace(int signal) {
   _Exit(128 + signal);
 }
 #ifdef MELEE_LINUX_GRAPHICS
-std::filesystem::path shader_cache_override;   // --shader-cache, from the YouGame launch spec
+std::filesystem::path shader_cache_override;   // --shader-cache
 constexpr bool threaded_presenter = false;   // see the presentation.open call in main
 std::filesystem::path shader_cache() {
   if (!shader_cache_override.empty()) return shader_cache_override;
+  if (host::test_env::agent_copy()) return host::user_data::agent_dir() / "shadercache";
   if (const char* cache = std::getenv("XDG_CACHE_HOME"); cache && *cache && std::filesystem::path(cache).is_absolute())
     return std::filesystem::path(cache) / "melee-unlocked/shaders";
   if (const char* home = std::getenv("HOME"); home && *home)
@@ -62,7 +67,7 @@ struct Presentation {
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG);
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
-    window = SDL_CreateWindow("Melee Unlocked " MELEE_PORT_VERSION " - Experimental, not tested yet",
+    window = SDL_CreateWindow("SSBM Nucleus Unlocked " MELEE_PORT_VERSION " - Experimental, not tested yet",
        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 960, 720,
        SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | (hidden ? SDL_WINDOW_HIDDEN : 0));
     if (!window) throw std::runtime_error(SDL_GetError());
@@ -113,6 +118,7 @@ void observe(const MuStatePod& state,const linux_host::Counters& counts,void* us
       state.scene_major == 2 && state.match_frame >= frames[observation.capture_index]) {
     try {
       const auto path = observation.capture_dir / ("match-" + std::to_string(state.match_frame) + ".ppm");
+      host::user_data::require_agent_path(path, "--capture-frames");
       linux_renderer::capture_efb(*observation.backend, path);
       std::fprintf(stderr, "Mac capture: match %u, retrace %u: %s\n", state.match_frame, counts.retraces, path.c_str());
       ++observation.capture_index;
@@ -135,22 +141,30 @@ int main(int argc,char** argv) {
   }
   std::signal(SIGABRT, crash_trace);
   try {
+    using host::user_data::require_agent_path;
     if (!cpu_ok()) throw std::runtime_error("Requires Rosetta on macOS 15+, or an Intel Mac with AVX2/FMA and OS AVX support");
+    if (host::test_env::agent_copy()) {
+      require_agent_path(std::filesystem::current_path(), "the launch directory");
+      host::user_data::check_agent_environment_paths();
+      host::user_data::clean_stale_agent_dirs();
+    }
     linux_host::Config cfg;
     const auto resources = mac_host::resources();
     cfg.game_path = (resources / "melee_game.so").string();
     const auto coefficients = resources / "Sys/GC/dsp_coef.bin";
-    if (!std::getenv("MELEE_DSP_COEF") && std::filesystem::is_regular_file(coefficients))
-      setenv("MELEE_DSP_COEF", coefficients.c_str(), 0);
+    if (!std::getenv("MELEE_DSP_COEF")) {
+      require_agent_path(coefficients, "the DSP coefficient file");
+      if (std::filesystem::is_regular_file(coefficients)) setenv("MELEE_DSP_COEF", coefficients.c_str(), 0);
+    }
     cfg.no_gc_adapter=true;
     std::string digest_path, graphics_capture, capture_path, capture_dir;
     bool presenter_test = false, hidden = false;
-    double display_fps = 60;
+    double display_fps = 0;  // 0 leaves each entry point at its default.
     for (int i=1;i<argc;++i) {
       const std::string arg=argv[i];
       auto next=[&]() { if (++i>=argc) throw std::runtime_error("missing value after "+arg); return argv[i]; };
       if (arg=="--help" || arg=="-h") {
-        std::puts("Melee Unlocked - Experimental, not tested yet\n"
+        std::puts("Nucleus Unlocked - Experimental, not tested yet\n"
           "MeleeUnlocked --iso <disc> [--hidden] [--headless] [--frames N] [--fast]\n"
           "  [--script file] [--card-dir path] [--log-file path] [--state-digest path]\n"
           "  [--capture file.ppm] [--capture-frames directory] [--fps 60..1000]\n"
@@ -158,7 +172,7 @@ int main(int argc,char** argv) {
           "SDL game controllers: first connected controller is port 1. Close the window to exit.");
         return 0;
       }
-      if (arg=="--version") { std::puts("Melee Unlocked " MELEE_PORT_VERSION " macOS x86-64 - Experimental, not tested yet"); return 0; }
+      if (arg=="--version") { std::puts("Nucleus Unlocked " MELEE_PORT_VERSION " macOS x86-64 - Experimental, not tested yet"); return 0; }
       if (arg=="--memory-self-test") {
         std::string error;
         if (!linux_host::reserve_memory(&error)) throw std::runtime_error(error);
@@ -169,7 +183,9 @@ int main(int argc,char** argv) {
       }
       if (arg=="--host-self-test") {
         std::string error;
-        if (!linux_host::service_self_test(next(),&error)) throw std::runtime_error(error);
+        const auto folder = next();
+        require_agent_path(folder, "--host-self-test");
+        if (!linux_host::service_self_test(folder,&error)) throw std::runtime_error(error);
         return 0;
       }
       if (arg=="--iso") cfg.iso_path=next();
@@ -193,7 +209,7 @@ int main(int argc,char** argv) {
 #ifdef MELEE_LINUX_GRAPHICS
       else if (arg=="--shader-cache") shader_cache_override=next();
 #endif
-      // The YouGame launch spec is shared with the Windows build. This offline Mac host has no settings
+      // The launch options are shared with the full Windows host. This offline Mac host has no settings
       // panel, Slippi, replays or mods yet, so it accepts those options and ignores them.
       else if (arg=="--threaded-renderer") {}
       else if (arg=="--settings-path" || arg=="--sys-dir" || arg=="--user-dir" || arg=="--replay-dir") next();
@@ -206,11 +222,25 @@ int main(int argc,char** argv) {
       } else if (arg=="--time-base") { cfg.has_time_base=true; cfg.time_base=number(next()); }
       else throw std::runtime_error("unknown option: "+arg);
     }
+    require_agent_path(capture_path, "--capture");
+    require_agent_path(capture_dir, "--capture-frames");
+    require_agent_path(digest_path, "--state-digest");
+    require_agent_path(graphics_capture, "--graphics-self-test");
 #ifdef MELEE_LINUX_GRAPHICS
+    require_agent_path(shader_cache_override, "--shader-cache");
     if (presenter_test) {
+      const auto cache = shader_cache() / "presenter-test";
       Presentation presentation;
       presentation.open_window(true);
-      if (!linux_renderer::presenter_self_test(presentation.window, shader_cache() / "presenter-test"))
+      // SDL creates the render thread's OpenGL context on the main dispatch queue.
+      // Keep AppKit processing that queue until the independent presenter test finishes.
+      auto test = std::async(std::launch::async, [&] {
+        return linux_renderer::presenter_self_test(presentation.window, cache, display_fps ? display_fps : 240);
+      });
+      while (test.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.005, false);
+      }
+      if (!test.get())
         throw std::runtime_error("Mac presenter self-test failed");
       std::puts("Mac presenter: PASS"); return 0;
     }
@@ -239,7 +269,7 @@ int main(int argc,char** argv) {
     if (!cfg.headless) {
       // The threaded presenter creates its GL context on a render thread, which deadlocks against
       // AppKit on macOS; the experimental build presents from the main thread at 60 Hz.
-      presentation.open(hidden, threaded_presenter, display_fps);
+      presentation.open(hidden, threaded_presenter, display_fps ? display_fps : 60);
       linux_host::set_video_sinks(fifo, nullptr, nullptr);
     }
 #endif
@@ -275,6 +305,10 @@ int main(int argc,char** argv) {
     linux_host::set_frame_observer(nullptr,nullptr);
     linux_host::shutdown();
     return result;
+  } catch (const host::user_data::AgentPathError& error) {
+    std::fprintf(stderr, "%s\n", error.what());
+    linux_host::shutdown();
+    return 2;
   } catch (const std::exception& e) {
     std::fprintf(stderr,"Mac host: %s\n",e.what()); linux_host::shutdown(); return 1;
   }

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <utility>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -238,15 +239,15 @@ void Engine::collect_dirty() {
     if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, (void*)w.base, w.pages * kPage, ww_buf_.data(), &count,
                       &gran) != 0) {
       // Cannot happen for a range that passed detection; stay exact anyway.
-      for (uint32_t c = w.first_chunk; c < chunks_.size() && (uintptr_t)chunks_[c].address < w_end; ++c)
+      for (uint32_t c = w.first_chunk; c < sidecar_first_ && (uintptr_t)chunks_[c].address < w_end; ++c)
         mark(c);
       continue;
     }
     uint32_t c = w.first_chunk;
     for (ULONG_PTR i = 0; i < count; ++i) {   // addresses come back ascending
       const uintptr_t page = (uintptr_t)ww_buf_[i];
-      while (c < chunks_.size() && (uintptr_t)chunks_[c].address < page) ++c;
-      for (uint32_t k = c; k < chunks_.size() && (uintptr_t)chunks_[k].address < page + kPage; ++k) mark(k);
+      while (c < sidecar_first_ && (uintptr_t)chunks_[c].address < page) ++c;
+      for (uint32_t k = c; k < sidecar_first_ && (uintptr_t)chunks_[k].address < page + kPage; ++k) mark(k);
     }
   }
 #endif
@@ -258,9 +259,11 @@ void Engine::collect_dirty() {
   });
   for (size_t i = 0; i < unwatched_.size(); ++i)
     if (unwatched_diff_[i]) mark(unwatched_[i]);
+  for (uint32_t c = sidecar_first_; c < chunks_.size(); ++c)
+    if (std::exchange(sidecar_dirty_[c - sidecar_first_], 0)) mark(c);
 }
 
-void Engine::begin(std::vector<Span> spans, int slots) {
+void Engine::begin(std::vector<Span> spans, int slots, MuSnapshotSidecar sidecar) {
   end();
   spans_ = std::move(spans);
   slots_ = slots;
@@ -305,10 +308,16 @@ void Engine::begin(std::vector<Span> spans, int slots) {
 #endif
   for (uint32_t c = 0; c < chunks_.size(); ++c)
     if (!chunks_[c].watched) unwatched_.push_back(c);
+  sidecar_first_ = (uint32_t)chunks_.size();
+  sidecar_dirty_ = sidecar.dirty;
+  for (uint32_t offset = 0; offset < sidecar.size; offset += kPage)
+    chunks_.push_back({static_cast<uint8_t*>(sidecar.address) + offset,
+                       std::min(kPage, sidecar.size - offset), false});
+  if (sidecar_dirty_) std::fill_n(sidecar_dirty_, chunks_.size() - sidecar_first_, 0);
   reset_watches();
   // Prefault a spare page pool (half the snapshot) so match-time captures do not take first-touch
   // page faults; the pool grows past it only for unusually large dirty sets.
-  for (size_t spare = bytes_ / 2 / kPage; spare-- > 0;) std::memset(alloc_page(), 0, kPage);
+  for (size_t spare = (bytes_ + sidecar.size) / 2 / kPage; spare-- > 0;) std::memset(alloc_page(), 0, kPage);
   pool_.clear();
   for (auto& b : pool_blocks_)
     for (size_t i = 256; i-- > 0;) pool_.push_back(b.get() + i * kPage);
@@ -332,6 +341,8 @@ void Engine::end() {
   watches_.clear();
   unwatched_.clear();
   unwatched_diff_.clear();
+  sidecar_first_ = 0;
+  sidecar_dirty_ = nullptr;
   shadow_.clear();
   stamp_.clear();
   dirty_.clear();

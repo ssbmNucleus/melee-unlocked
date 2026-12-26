@@ -1,9 +1,11 @@
 // .slpz replays (port/app/replay_slpz.cpp).
 //   replay_slpz_test            a built replay: the format's own reordering example, header layout,
-//                               round trip, damaged and unfinished files refused
+//                               round trip, damaged and unfinished files refused, a .slp still open
+//                               for writing kept
 //   replay_slpz_test <folder>   every .slp under it must come back byte for byte, with the sizes
 #include "replay_slpz.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -18,6 +20,7 @@ using Bytes = std::vector<uint8_t>;
 static int g_failures = 0;
 static void check(bool ok, const std::string& what) {
   std::printf("%s %s\n", ok ? "PASS" : "FAIL", what.c_str());
+  std::fflush(stdout);
   if (!ok) ++g_failures;
 }
 static uint32_t be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
@@ -91,9 +94,25 @@ int main(int argc, char** argv) {
   check(!slpz::compress(live, z), "an unfinished recording is not compressed");
 
   const fs::path dir = fs::temp_directory_path() / "mu_slpz_test";
+  fs::remove_all(dir);   // whatever a run that stopped early left
   fs::create_directories(dir);
   const fs::path file = dir / "Game_test.slp";
   { std::ofstream f(file, std::ios::binary); f.write((const char*)slp.data(), (std::streamsize)slp.size()); }
+  // A complete .slp that another program still has open for writing (Dolphin or the Slippi Launcher
+  // between matches, a broadcast's saver) is left alone: no .slpz, the .slp kept.
+  fs::path z_path = file;
+  z_path.replace_extension(".slpz");
+#if defined(_WIN32) || defined(__linux__)
+  {
+    std::ofstream writer(file, std::ios::binary | std::ios::app);
+    const std::string busy = slpz::compress_file(file.u8string());
+    check(busy.empty() && fs::exists(file) && !fs::exists(z_path) && fs::file_size(file) == slp.size(),
+          "compress_file keeps a .slp still open for writing and leaves no .slpz");
+  }
+#endif
+  // Old enough for where no writer can be seen (the Mac, a filesystem without leases).
+  std::error_code aged;
+  fs::last_write_time(file, fs::file_time_type::clock::now() - std::chrono::minutes(2), aged);
   const std::string out = slpz::compress_file(file.u8string());
   check(!out.empty() && !fs::exists(file) && fs::exists(fs::u8path(out)), "compress_file swaps the .slp for a .slpz");
   Bytes read;

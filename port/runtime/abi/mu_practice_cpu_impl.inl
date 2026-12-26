@@ -81,6 +81,7 @@ enum {
     PC_P_TURN,
     PC_P_THROW,
     PC_P_RUN_SHINE,
+    PC_P_RECOVER,
     PC_P_COUNT
 };
 
@@ -88,7 +89,7 @@ static const char* const pc_plan_names[PC_P_COUNT] = {
     "ready", "standing", "walk", "dash dance", "approach", "run away", "hop", "wavedash", "crouch",
     "ground attack", "aerial", "special", "shield", "spot dodge", "roll", "jump away",
     "out of shield", "getup", "ledge", "after hitstun", "waveland", "shield drop", "dash jump", "run past",
-    "turn around", "throw"};
+    "turn around", "throw", "run shine", "recover"};
 
 const char* mu_pc_plan_name(int plan)
 {
@@ -190,12 +191,14 @@ static int pc_drift(const MuPcConfig* c, MuPcState* s, int toward, int hop)
     }
 }
 
-/* Fast fall once it has been falling for the set delay; counts the falling frames. */
-static int pc_fast_fall_due(const MuPcConfig* c, MuPcState* s, const MuPcFighter* f)
+/* Fast fall once it has been falling for the set delay; counts the falling frames. Only over the stage:
+ * Captain Falcon's forward air fast fallen at the edge took him 80 units under it, too low to come back. */
+static int pc_fast_fall_due(const MuPcConfig* c, MuPcState* s, const MuPcView* v)
 {
+    const MuPcFighter* f = &v->cpu;
     if (f->vy >= 0.0f) return 0;
     s->fall_t++;
-    return s->fall_t > (int) c->fast_fall_delay;
+    return s->fall_t > (int) c->fast_fall_delay && pc_abs(f->x) < v->ledge_x - 10.0f;
 }
 
 /* Toward the opponent (+1 right, -1 left); facing when they overlap. */
@@ -298,7 +301,7 @@ static int pc_run_plan(const MuPcConfig* c, MuPcState* s, const MuPcView* v, MuP
                 o->buttons |= MU_PC_X;   /* the double jump at the peak */
                 s->plan_len |= 128;
                 s->fall_t = 0;
-            } else if ((s->plan_len & 2) && !(s->plan_len & 16) && pc_fast_fall_due(c, s, f)) {
+            } else if ((s->plan_len & 2) && !(s->plan_len & 16) && pc_fast_fall_due(c, s, v)) {
                 o->lx = 0.0f;
                 o->ly = -1.0f;
                 s->plan_len |= 16;
@@ -400,7 +403,7 @@ static int pc_run_plan(const MuPcConfig* c, MuPcState* s, const MuPcView* v, MuP
         }
         if (f->airborne) {
             o->lx = 0.5f * (float) dir;
-            if ((s->plan_len & 2) && !(s->plan_len & 16) && pc_fast_fall_due(c, s, f)) {
+            if ((s->plan_len & 2) && !(s->plan_len & 16) && pc_fast_fall_due(c, s, v)) {
                 o->lx = 0.0f;
                 o->ly = -1.0f;   /* fast fall */
                 s->plan_len |= 16;
@@ -587,7 +590,12 @@ static int pc_recover(const MuPcConfig* c, MuPcState* s, const MuPcView* v, MuPc
     float ax = (f->x > 0.0f ? v->ledge_x - 6.0f : 6.0f - v->ledge_x) - f->x;   /* a point inside and above the ledge */
     float ay = v->ledge_y + 14.0f - f->y;
     float len;
-    if (under) ax = -in * 0.4f * pc_abs(ay);   /* up and out, around the lip */
+    /* Under the lip: straight up, past the ledge, to come down onto it facing the stage. The game reads a
+     * stick less than 0.2875 to the side as straight up, and any more turns Fox and Falco (past 0.125)
+     * away from the stage, where no ledge is caught: up and out at 22 degrees also sent Fox's long up
+     * special 30 units out. Straight up against the stage's side slides up it, which turns him away too,
+     * so the up special waits until it has drifted clear (below). */
+    if (under) ax = 0.0f;
     len = ax * ax + ay * ay;
     if (len > 0.0f) {
         float n = pc_abs(ax) + pc_abs(ay);   /* normalize: Newton steps from the L1 length (no sqrt here) */
@@ -615,10 +623,13 @@ static int pc_recover(const MuPcConfig* c, MuPcState* s, const MuPcView* v, MuPc
         return 1;
     }
     /* Jigglypuff's up special (Sing) and Yoshi's (the egg throw) bring nobody back: their jumps are their
-     * recovery. And never during a jump: Yoshi's double jump falls for its first frames, and an egg throw
-     * pressed then stopped it. */
-    if (f->kind == MU_PC_KIND_PURIN || f->kind == MU_PC_KIND_YOSHI || pc_is_jumping(f->motion)) return 1;
+     * recovery. And not while a jump still rises or has only just turned: Yoshi's double jump falls for
+     * its first frames, and an egg throw pressed then stopped it. Waiting for the jump's whole animation
+     * instead left Captain Falcon 40 units lower when his up special came, too low to reach the ledge. */
+    if (f->kind == MU_PC_KIND_PURIN || f->kind == MU_PC_KIND_YOSHI || (pc_is_jumping(f->motion) && f->vy > -1.0f))
+        return 1;
     if (f->jumps_left == 0 && f->vy < 0.0f && f->y < v->ledge_y + (high ? 25.0f : -15.0f)) {
+        if (under && pc_abs(f->x) < v->ledge_x + 3.0f && f->y > v->ledge_y - 40.0f) return 1;   /* drifting clear */
         o->buttons |= MU_PC_B;
         o->lx = 0.0f;   /* straight up as B goes in: the up special, never the side one; aimed after */
         o->ly = 1.0f;
@@ -782,9 +793,12 @@ int mu_pc_frame(const MuPcConfig* c, MuPcState* s, const MuPcView* v, MuPcInput*
     /* ---- recovery ---- */
     if (pc_offstage(v) && s->plan != PC_P_LEDGE && s->plan != PC_P_AFTER) {
         if (c->recovery == MU_PC_RECOVER_GAME) return 0;
-        if (s->plan != PC_P_NONE) {
-            s->plan = PC_P_NONE;
-            s->plan_arg = (int) pc_rand(s, 2);   /* high or low, for "mix" */
+        /* High or low ("mix") is drawn each time it goes off the stage. It was drawn only when a plan was
+         * running, and a hit ends the plan first, so a CPU knocked off kept the last draw: Fox came back
+         * low 11 times in 12. Back on the stage the recover plan ends (pc_run_plan). */
+        if (s->plan != PC_P_RECOVER) {
+            s->plan = PC_P_RECOVER;
+            s->plan_arg = (int) pc_rand(s, 2);
             s->plan_t = 0;
         }
         pc_recover(c, s, v, o);
@@ -884,6 +898,10 @@ int mu_pc_frame(const MuPcConfig* c, MuPcState* s, const MuPcView* v, MuPcInput*
                     return 1;
                 }
                 pc_start(s, PC_P_AERIAL, pc_drift(c, s, toward, 0), atk, flags);
+                /* Near a ledge the aerial drifts back in, never out after an opponent past the edge: a
+                 * forward air from the edge took Fox and Captain Falcon 90 units under it, turned away
+                 * from the stage, and neither came back. */
+                if (pc_abs(f->x) > v->ledge_x - 30.0f && (float) s->plan_dir == pc_sign(f->x)) s->plan_dir = -s->plan_dir;
                 break;
             }
             case MU_PC_ATK_NEUTRAL_B: case MU_PC_ATK_SIDE_B: case MU_PC_ATK_UP_B: case MU_PC_ATK_DOWN_B:
@@ -1046,6 +1064,13 @@ int mu_pc_load(const unsigned char* bytes, unsigned int size, MuPcConfig* c)
     mu_pc_defaults(&out);
     for (i = 0; i < size; i++) p[i] = bytes[i];
     out.version = (mu_pc_u8) MU_PC_CONFIG_VERSION;
+    if (out.preset & 0x80u) {
+        /* Saved while the named-player AI played (0x80 | its pro, or 0xFF), which is gone: the default
+         * preset instead, keeping whether the Practice CPU is on and the Training tools. */
+        const mu_pc_u8 tools = out.tools;
+        mu_pc_preset(0, &out);
+        out.tools = tools;
+    }
     *c = out;
     return 1;
 }

@@ -9,10 +9,10 @@ static void check(bool ok, const char* what) { std::printf("%s  %s\n", ok ? "ok 
 using settings_search::matches;
 
 int main() {
-  check(matches("hitbox", "Hitbox colours by ID Game"), "a whole word");
-  check(matches("hit", "Hitbox colours by ID Game"), "a part of a word");
-  check(matches("hitbx", "Hitbox colours by ID Game"), "a letter missing");
-  check(matches("hitbxo", "Hitbox colours by ID Game"), "two letters swapped");
+  check(matches("hitbox", "Hitbox colors by ID Game"), "a whole word");
+  check(matches("hit", "Hitbox colors by ID Game"), "a part of a word");
+  check(matches("hitbx", "Hitbox colors by ID Game"), "a letter missing");
+  check(matches("hitbxo", "Hitbox colors by ID Game"), "two letters swapped");
   check(matches("shadwo", "Hide fighter shadows Game"), "a typo near the end");
   check(matches("volumne", "Volume Audio"), "an extra letter");
   check(matches("hbx", "Show attack hitboxes Overlays"), "letters in order (an abbreviation)");

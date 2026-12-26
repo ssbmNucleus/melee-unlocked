@@ -1,4 +1,6 @@
 /* Read-only fighter geometry for the Source Port's low-detail views. */
+/* DORMANT: its only reader, the host's Lab view, was removed; the game still exports
+ * mu_look_snapshot_v1 / mu_look_items_v1 / mu_look_extras_v1 (shim/mu_snapshot.c), left in place. */
 #pragma once
 #include <math.h>
 

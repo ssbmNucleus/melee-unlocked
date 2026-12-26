@@ -1,60 +1,113 @@
-// The Vulkan renderer's pipeline recipes (gx_vulkan.cpp prewarm_pipelines): which pipelines to build
-// before the first frame, as the two shader keys, the hashes naming their SPIR-V files in the cache and
-// the packed blend/depth/cull/sample state. The player's own file and the one a release ships
-// (vk_recipes.shipped.bin) are read together, each pipeline once. Header-only and free of Vulkan, so
-// it is unit-tested (tests/vulkan_recipes_test.cpp).
+// Bounded Vulkan startup recipes. Each entry describes the exact GX pipeline to build.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
-#include <cstddef>
-#include <cstdint>
+#include "gx_texture.h"
+#include "../../third_party/zstd/zstd.h"
+#include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <unordered_set>
-#include <vector>
+#include <unordered_map>
 
 namespace gx::vk_recipes {
 
 struct Recipe { uint64_t vs, ps, vs_spv, ps_spv; uint32_t state, pad; };
-static_assert(sizeof(Recipe) == 40, "the file layout is the struct's");
-
+static_assert(sizeof(Recipe) == 40);
 constexpr size_t kMax = 16384;
-constexpr uint32_t kMagic = 0x564B5231u;   // "VKR1"
+constexpr size_t kMaxSeedBytes = 4 * 1024 * 1024;
+constexpr size_t kMaxDecodedSeedBytes = 24 * 1024 * 1024;
+constexpr uint32_t kMagic = 0x564B5232u, kSeedMagic = 0x564B5331u, kPackedSeedMagic = 0x564B5332u;
+struct Header { uint32_t magic, count; uint64_t identity, checksum; };
+static_assert(sizeof(Header) == 24);
 
-// A file's recipes; empty when it is missing, has another magic, claims too many, or is cut short.
-inline std::vector<Recipe> read(const std::filesystem::path& path) {
-  std::ifstream f(path, std::ios::binary);
+inline Header header(uint32_t magic, uint32_t count, uint64_t identity, const void* data, size_t bytes) {
+  return {magic, count, identity, hash_bytes(data, bytes)};
+}
+
+inline std::vector<uint8_t> read_payload(const std::filesystem::path& path, Header& head,
+                                         uint32_t magic, uint64_t identity, size_t limit,
+                                         uint32_t packed_magic = 0) {
+  std::ifstream file(path, std::ios::binary | std::ios::ate);
+  if (!file) return {};
+  const auto bytes = file.tellg() - static_cast<std::streamoff>(sizeof head);
+  if (bytes <= 0 || static_cast<uint64_t>(bytes) > limit) return {};
+  file.seekg(0);
+  if (!file.read(reinterpret_cast<char*>(&head), sizeof head) ||
+      (head.magic != magic && (!packed_magic || head.magic != packed_magic)) ||
+      head.identity != identity || head.count > kMax) return {};
+  std::vector<uint8_t> data(static_cast<size_t>(bytes));
+  if (!file.read(reinterpret_cast<char*>(data.data()), bytes) || hash_bytes(data.data(), data.size()) != head.checksum) return {};
+  return data;
+}
+
+inline std::vector<Recipe> read(const std::filesystem::path& path, uint64_t identity) {
+  Header head{};
+  const auto data = read_payload(path, head, kMagic, identity, kMax * sizeof(Recipe));
+  if (data.empty() || data.size() != head.count * sizeof(Recipe)) return {};
+  std::vector<Recipe> recipes(head.count);
+  std::memcpy(recipes.data(), data.data(), data.size());
+  return recipes;
+}
+
+// V1 releases could bundle recipes in the cache folder. Keep that separate from the versioned
+// writable cache so an old writable cache cannot be mistaken for recipes from this build.
+inline std::vector<Recipe> read_legacy_seed(const std::filesystem::path& path) {
+  std::ifstream file(path, std::ios::binary | std::ios::ate);
+  if (!file) return {};
+  const auto bytes = file.tellg();
+  file.seekg(0);
   uint32_t head[2]{};
-  if (!f.read(reinterpret_cast<char*>(head), sizeof head) || head[0] != kMagic || head[1] > kMax) return {};
-  std::vector<Recipe> out(head[1]);
-  if (!out.empty() && !f.read(reinterpret_cast<char*>(out.data()), (std::streamsize)(out.size() * sizeof(Recipe)))) return {};
-  return out;
+  if (!file.read(reinterpret_cast<char*>(head), sizeof head) || head[0] != 0x564B5231u || head[1] > kMax ||
+      bytes != static_cast<std::streamoff>(sizeof head + head[1] * sizeof(Recipe))) return {};
+  std::vector<Recipe> recipes(head[1]);
+  if (!recipes.empty() && !file.read(reinterpret_cast<char*>(recipes.data()), recipes.size() * sizeof(Recipe))) return {};
+  return recipes;
 }
 
-// Writes at most kMax recipes. False when the file could not be written.
-inline bool write(const std::filesystem::path& path, const std::vector<Recipe>& recipes) {
-  std::ofstream f(path, std::ios::binary | std::ios::trunc);
-  if (!f) return false;
-  const uint32_t head[2] = {kMagic, (uint32_t)(recipes.size() < kMax ? recipes.size() : kMax)};
-  f.write(reinterpret_cast<const char*>(head), sizeof head);
-  f.write(reinterpret_cast<const char*>(recipes.data()), (std::streamsize)(head[1] * sizeof(Recipe)));
-  return (bool)f;
+struct Seed {
+  std::vector<Recipe> recipes;
+  std::unordered_map<uint64_t, std::vector<uint32_t>> shaders;
+};
+
+// The seed is a recipe array followed by length-prefixed SPIR-V modules. The whole file is
+// validated before producing any driver inputs. Shader names include their stage in the hash.
+inline Seed read_seed(const std::filesystem::path& path, uint64_t identity) {
+  Header head{};
+  auto data = read_payload(path, head, kSeedMagic, identity, kMaxSeedBytes, kPackedSeedMagic);
+  if (data.empty() || !head.count) return {};
+  if (head.magic == kPackedSeedMagic) {
+    const auto size = ZSTD_getFrameContentSize(data.data(), data.size());
+    if (size > kMaxDecodedSeedBytes || size < head.count * sizeof(Recipe)) return {};
+    std::vector<uint8_t> decoded(static_cast<size_t>(size));
+    if (ZSTD_findFrameCompressedSize(data.data(), data.size()) != data.size() ||
+        ZSTD_decompress(decoded.data(), decoded.size(), data.data(), data.size()) != decoded.size()) return {};
+    data = std::move(decoded);
+  }
+  if (data.size() < head.count * sizeof(Recipe)) return {};
+  Seed seed;
+  seed.recipes.resize(head.count);
+  size_t at = seed.recipes.size() * sizeof(Recipe);
+  std::memcpy(seed.recipes.data(), data.data(), at);
+  while (at < data.size()) {
+    uint64_t entry[2]{};  // hash, byte count
+    if (data.size() - at < sizeof entry) return {};
+    std::memcpy(entry, data.data() + at, sizeof entry);
+    at += sizeof entry;
+    if (entry[1] < 20 || entry[1] % 4 || entry[1] > data.size() - at) return {};
+    auto [shader, added] = seed.shaders.try_emplace(entry[0], static_cast<size_t>(entry[1] / 4));
+    if (!added) return {};
+    std::memcpy(shader->second.data(), data.data() + at, static_cast<size_t>(entry[1]));
+    if (shader->second[0] != 0x07230203u) return {};
+    at += static_cast<size_t>(entry[1]);
+  }
+  for (const auto& r : seed.recipes)
+    if (!seed.shaders.count(r.vs_spv) || !seed.shaders.count(r.ps_spv)) return {};
+  return seed;
 }
 
-// One pipeline: its two shaders and its state (the SPIR-V hashes follow from the shaders).
 struct Key {
   uint64_t vs, ps; uint32_t state;
   bool operator==(const Key& o) const { return vs == o.vs && ps == o.ps && state == o.state; }
 };
 struct KeyHash { size_t operator()(const Key& k) const { return size_t(k.vs ^ (k.ps * 31) ^ (uint64_t(k.state) << 7)); } };
-
-// The files in order, each pipeline once (the first file's copy of it), at most kMax.
-inline std::vector<Recipe> merge(const std::vector<std::filesystem::path>& files) {
-  std::vector<Recipe> out;
-  std::unordered_set<Key, KeyHash> seen;
-  for (const auto& file : files)
-    for (const Recipe& r : read(file))
-      if (out.size() < kMax && seen.insert({r.vs, r.ps, r.state}).second) out.push_back(r);
-  return out;
-}
 
 }  // namespace gx::vk_recipes

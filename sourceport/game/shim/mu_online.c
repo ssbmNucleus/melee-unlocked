@@ -1,35 +1,28 @@
-#if MU_SQUAD
 /* Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026) */
+#include "mu_slippi_splash.h"
 #include "mu_squad.h"
 #include <melee/gm/gm_1A3F.h>
-#endif
 /* Native Slippi online play.
  *
  * The console game gets online play from Slippi's patches: it exchanges pads with the host's Slippi
  * device every frame, saves and loads its state around rollbacks, and re-simulates the frames a
  * late remote input changed, all inside the engine loop (gm_801A4D34). This file is the native
- * equivalent, called from the same sites; each function names the patch it stands for. Nothing
- * Slippi's original paths run only for its online matches. An explicit console-only backend reuses
- * the predictor and runner, with its own lifecycle and input adapter (mu_console_rollback.inc).
+ * equivalent, called from the same sites; each function names the patch it stands for.
  *
  * Frame numbers: the online pad frame N (the number sent with each pad) is consumed by the engine
  * body whose unpaused-frame counter (gm_80479D58.unk_8) is N at its start; savestates and
  * checksums are keyed by that counter. Measured on the console code: 4746 of 4746 samples.
- * Console rollback instead keys each body by unk_0, including paused bodies.
  *
  * All of this bookkeeping is excluded from snapshots: a rollback load restores the game, never the
  * record of which frames were predicted or confirmed.
  */
 #include <string.h>
-#ifndef MU_NO_SLIPPI
-#include "mu_tourney_game.h"
-#endif
 #include <math.h>
-char* getenv(const char* name);
 #include <dolphin/pad.h>
 #include <melee/cm/camera.h>
 #include <melee/ft/forward.h>
 #include <melee/ft/ftlib.h>
+#include <melee/ft/fighter.h>
 #include <melee/ft/types.h>
 #include <melee/gm/gmvs.h>
 #include <melee/gm/gmscene.h>
@@ -44,27 +37,31 @@ char* getenv(const char* name);
 #include <sysdolphin/baselib/gobjproc.h>
 #include <sysdolphin/baselib/aobj.h>
 #include <sysdolphin/baselib/jobj.h>
+#include <sysdolphin/baselib/wobj.h>
 #include <sysdolphin/baselib/random.h>
 #include <mu_native.h>
-#ifndef MU_NO_SLIPPI
+#include "mu_test_env.h"   /* mu_test_getenv: the online test hooks */
 #include <mu_ranked_setup_online.h>
-#endif
 #include <sysdolphin/baselib/sislib.h>
+#include <mu_commands.h>
+#include <mu_wire_calls.h>
+#include <mu_css_skin_slots.h>
 
-int mu_online_abi_command(unsigned int command, const unsigned char* payload, unsigned int size,
-                          unsigned char* response, unsigned int capacity, unsigned int* response_size);
 void mu_online_abi_resim_phase(int entering);
 int mu_online_abi_test_match(int* mode, int* input_port);
 unsigned int mu_online_abi_retrace_count(void);
 void mu_online_abi_log(const char* text);
 int snprintf(char* buffer, __SIZE_TYPE__ size, const char* format, ...);
 void mu_replay_apply_game_info(StartMeleeData* data, const unsigned char* info);
+int mu_match_block_problem(const unsigned char* info, char* why, unsigned int size);
 struct gm_80479D58_t* mu_gm_engine_state(void);
 void mu_gmvs_request_online_end(int pauser);
 void mu_gmvs_online_end_time(int frames);
 void mu_alarms_hold(void);
 void mu_alarms_release(void);
 void mu_replay_game_info_block(unsigned char* out, const StartMeleeData* data);
+int mu_css_skins_cycle(int port, int ckind, int team_color, int online,
+                       const unsigned char* candidates, int count, int* selected);
 u32 gm_801A4BA8(void);    /* MenuController_LoadTimer1: engine bodies run this match */
 u32 pl_80040AF0(int slot);   /* PlayerBlock_GetCliffhangerStat: ledge grabs */
 extern StaticPlayer player_slots[];
@@ -87,15 +84,7 @@ enum {
     RESP_SKIP = 2,
     RESP_DISCONNECTED = 3,
     RESP_ADVANCE = 4,
-    CMD_ONLINE_INPUTS = 0xB0,
-    CMD_CAPTURE_SAVESTATE = 0xB1,
-    CMD_LOAD_SAVESTATE = 0xB2,
-    CMD_GET_MATCH_STATE = 0xB3,
-    CMD_REPORT_GAME = 0xBD,
-    CMD_REPORT_MATCH_STATUS = 0xC4,
-    CMD_SELFTEST_KEEP = 0xF0,     /* native test only: keep the state as a reference */
-    CMD_SELFTEST_COMPARE = 0xF1,   /* native test only: compare the state with the reference */
-    RESPONSE_CAPACITY = 4096,
+    RESPONSE_CAPACITY = MUW_CALL_REPLY_CAPACITY,
     /* Slippi 3.7.0 (Online.s): the frame-indexed RNG history (a power of 2 reaching further back
      * than the longest rollback) and the two extra bytes of a pad report. Byte 8 goes over the
      * network with the inputs and the game never sees it; byte 11 marks a kept prediction only. */
@@ -104,77 +93,21 @@ enum {
     PAD_RNG_ROLLBACK_MARKER = 11,
     SIDE_B_MIN_STICK_X = 48,
     DOWN_B_MAX_STICK_Y = -44,
-    /* The inputs command payload (Slippi's TXB without its command byte), byte offsets. */
-    TXB_FRAME = 0,
-    TXB_FINALIZED_FRAME = 4,
-    TXB_FINALIZED_FRAME_CHECKSUM = 8,
-    TXB_DELAY = 12,
-    TXB_PAD = 13,
-    TXB_INPUT_SOURCE_INDEX = TXB_PAD + PAD_SIZE,   /* controller port the local inputs come from */
-    TXB_IS_LEAVING = TXB_INPUT_SOURCE_INDEX + 1,    /* the local player chose to leave the game */
-    TXB_SIZE = TXB_IS_LEAVING + 1,                  /* 27 */
-    /* YouGame local partners: the partner's pad after Slippi's payload (8 input bytes and a zero RNG
-     * bits byte, the host's PAD_WIRE_SIZE); always sent, zero without a partner. */
-    TXB_PARTNER_PAD_SIZE = PAD_RNG_BITS + 1,
-    /* The match state response (Slippi's MSRB), byte offsets. */
-    MSRB_CONNECTION_STATE = 0,
-    MSRB_LOCAL_READY = 1,
-    MSRB_REMOTE_READY = 2,
-    MSRB_LOCAL_PLAYER_INDEX = 3,
-    MSRB_REMOTE_PLAYER_INDEX = 4,
-    MSRB_RNG_OFFSET = 5,
-    MSRB_DELAY_FRAMES = 9,
-    MSRB_ERROR_MSG = 357,
-    MSRB_GAME_INFO_BLOCK = 598,
-    MSRB_ALT_STAGE_MODE = 961,
-    /* Slippi 3.7.0: per port the ranked info (rating f32, update count u32, global and regional
-     * placement u16, mmr f32; RPI_SIZE bytes, recorded as is) and then a bot flag per port. */
-    MSRB_RANKED_PLAYER_INFO = MSRB_ALT_STAGE_MODE + 1,
-    RPI_SIZE = 16,
-    MSRB_IS_BOT = MSRB_RANKED_PLAYER_INFO + RPI_SIZE * 4,
-    MSRB_SIZE = MSRB_IS_BOT + 4,   /* 1030 */
-    /* The 3.6.4 reply ends where the ranked info starts. The peer-to-peer host still answers that
-     * one; the fields past it only go into the recording, which then gets zeroes. */
-    MSRB_MIN_SIZE = MSRB_RANKED_PLAYER_INFO,
+    /* Matchmaking states in the match-state reply. */
     MM_CONNECTION_SUCCESS = 4,
     MM_ERROR_ENCOUNTERED = 5,
-    /* The inputs response (Slippi's RXB), byte offsets. */
-    RXB_RESULT = 0,
-    RXB_OPNT_COUNT = 1,
-    RXB_OPNT_DESYNC = 2,
-    RXB_OPNT_FRAME_NUMS = RXB_OPNT_DESYNC + 8 * REMOTES,
-    RXB_SMALLEST_LATEST = RXB_OPNT_FRAME_NUMS + 4 * REMOTES,
-    RXB_OPNT_INPUTS = RXB_SMALLEST_LATEST + 4,
-    /* Slippi 3.7.0: per remote player the frame its fighter despawns on (s32, 0 if it does not),
-     * then per remote player the pads to predict each of the RXB_INPUTS_COUNT frames after its
-     * latest frame with (entry 0 is latest + 1), then the random bits to send with the next pad. */
-    RXB_DESPAWN_FRAMES = RXB_OPNT_INPUTS + PAD_SIZE * RXB_INPUTS_COUNT * REMOTES,
-    RXB_OPNT_PREDICTED_INPUTS = RXB_DESPAWN_FRAMES + 4 * REMOTES,
-    RXB_NEXT_PAD_RNG_BITS = RXB_OPNT_PREDICTED_INPUTS + PAD_SIZE * RXB_INPUTS_COUNT * REMOTES,
-    RXB_SIZE = RXB_NEXT_PAD_RNG_BITS + 1,   /* 559 */
     /* Early inputs, after Slippi's reply (the host appends them for this engine only): per remote
      * a count, then entries of a target pad frame (big-endian) and a 12-byte pad. Each is a
      * controller change the other player sent the moment it happened, before the pad of the frame
      * it lands in. Used for prediction only: the confirmed pad for a frame always decides. */
     EARLY_MAX = 8,
     EARLY_ENTRY = 4 + PAD_SIZE,
-    RXB_EARLY = RXB_SIZE,
+    RXB_EARLY = MUW_ONLINE_INPUTS_RX_SIZE,
     RXB_EARLY_BYTES = REMOTES * (1 + EARLY_MAX * EARLY_ENTRY),
-    /* The game report (Slippi's RGB without its command byte), byte offsets. */
-    RGB_ONLINE_MODE = 0,
-    RGB_FRAME_LENGTH = 1,
-    RGB_GAME_INDEX = 5,
-    RGB_TIEBREAKER_INDEX = 9,
-    RGB_WINNER_IDX = 13,
-    RGB_GAME_END_METHOD = 14,
-    RGB_LRAS_INITIATOR = 15,
-    RGB_SYNCED_TIMER = 16,
-    RGB_P1_RGPB = 20,
-    RGPB_SIZE = 9,   /* slot type, stocks, damage done (float), synced stocks, synced damage (u16) */
-    RGB_GAME_INFO_BLOCK = RGB_P1_RGPB + 4 * RGPB_SIZE,
-    MATCH_STRUCT_LEN = 0x138,
-    RGB_SIZE = RGB_GAME_INFO_BLOCK + MATCH_STRUCT_LEN,   /* 368, the bridge's CMD_REPORT_GAME size */
+    RXB_OLDEST_BYTES = 1 + REMOTES * PAD_SIZE,   /* presence bits and offset-seven pads */
     ONLINE_MODE_RANKED = 0,
+    ONLINE_MODE_DIRECT = 2,
+    ONLINE_MODE_TEAMS = 3,
     ONLINE_MODE_PARTY = 4,
     LGL_LIMIT = 45,   /* ledge grabs past this lose a timeout */
     END_TIME = 1,
@@ -183,8 +116,11 @@ enum {
     LEAVING_GAME_END_FRAMES = 0x1E,   /* StartEngineLoop: GAME! for someone who chose to leave */
 };
 
-/* Slippi 3.7.0's sizes (Output/Netplay InitOnlinePlay: TXB 0x1C with the command byte, RXB 0x22F). */
-_Static_assert(TXB_SIZE == 27 && RXB_SIZE == 559 && MSRB_SIZE == 1030, "Slippi 3.7.0 buffer layouts");
+_Static_assert(PAD_SIZE == MUW_ONLINE_INPUTS_TX_PAD_BYTES &&
+               PAD_SIZE == MUW_ONLINE_INPUTS_RX_PADS_STRIDE &&
+               REMOTES == MUW_ONLINE_INPUTS_RX_CHECKSUMS_COUNT &&
+               RXB_INPUTS_COUNT == MUW_ONLINE_INPUTS_RX_PADS_COUNT2,
+               "The input state must fit the Slippi wire layout");
 
 enum { ENGINE_CONTINUE = 0, ENGINE_RESIM = 1, ENGINE_ROLLBACK_DONE = 2 };
 
@@ -208,11 +144,10 @@ typedef struct MuOnlineState {
     u8 delay;
     int frame;                /* next online pad frame to fetch */
     unsigned int rng_offset;
-    u8 last_partner[PAD_SIZE];
     u8 last_local[PAD_SIZE];
     u8 delay_index;
     u8 delay_buffer[MAX_DELAY][PAD_SIZE];
-    u8 rxb[RXB_SIZE + RXB_EARLY_BYTES];
+    u8 rxb[MUW_ONLINE_INPUTS_RX_SIZE + RXB_EARLY_BYTES + RXB_OLDEST_BYTES];
     unsigned int rxb_size;    /* bytes the host answered the last inputs command with */
     int rollback_active, rollback_should_load, rollback_end_frame;
     u8 local_inputs_idx;
@@ -228,8 +163,9 @@ typedef struct MuOnlineState {
     int stable_finalized, finalized;
     int force_pad_renew;
     int frame_advance;
-    int disconnected, disconnect_displayed, game_over, game_end_frame;
-    int desync_displayed, desync_risk_displayed;
+    int disconnected, disconnect_displayed, game_over, game_end_frame, start_refused;
+    int desync_displayed, desync_risk_displayed, room_expired;
+    int rollback_load_failed;
     int desync_last_frame;
     u8 desync_write_idx;
     DesyncLocal desync_local[DESYNC_ENTRIES];
@@ -267,6 +203,9 @@ typedef struct MuOnlineState {
     /* Frames whose seed took players' RNG bits, and rollbacks a prediction marked for them forced. */
     unsigned int rng_bit_frames, rng_rollbacks;
     unsigned int despawns;    /* remote fighters removed after a disconnect */
+    /* Fighter model draws per port (ftDrawCommon_800805C8): the pair test fails a match whose
+     * window did not draw a fighter (tools/p2p_pair.py). Drawing only, never game state. */
+    unsigned int fighter_draws[4];
     /* Correction size: fighter positions when a rollback loaded, compared with the re-simulated
      * state at the same frame (the visible snap). */
     float corr_pos[4][2];
@@ -288,25 +227,10 @@ typedef struct MuOnlineState {
     unsigned int wait_retrace;
     int loop_entered;         /* the scene's engine loop has reached its pad wait */
     int engine_started;       /* the engine body of frame 0 has begun */
-    u8 match_state[RESPONSE_CAPACITY];
-    int console_setup, console_active, console_injecting;
-    unsigned int console_epoch;
+    u8 match_state[MUW_MATCH_STATE_RX_SIZE];   /* Setup belongs to the excluded online state. */
 } MuOnlineState;
 
 static MuOnlineState mu_online;
-
-/* These operations are the version-26 host ABI, private to console sessions. */
-enum { CONSOLE_QUERY, CONSOLE_MATCH_BEGIN, CONSOLE_FORWARD, CONSOLE_INPUTS,
-       CONSOLE_REPLAY, CONSOLE_MATCH_END, CONSOLE_FAIL,
-       CONSOLE_BOUNDARY, CONSOLE_BODY_END, CONSOLE_CONFIRM, CONSOLE_COMMIT, CONSOLE_SERVICE,
-       CONSOLE_VALIDATED };
-int mu_console_abi(int operation, unsigned int body, u8* local, u8* rxb,
-                   unsigned int* epoch, int* local_port);
-static void console_frame_begin(void);
-static int console_frame_end(void);
-static int console_pad_renew(PADStatus* stat);
-static void console_match_exit(void);
-
 
 /* GPDO_CUR_GAME of Slippi's game prep data: the online games since the player last searched for an
  * opponent, 1 for the first. It outlives each match (arming clears mu_online) and only changes
@@ -331,6 +255,18 @@ static void put32(u8* p, u32 v) { p[0] = (u8) (v >> 24); p[1] = (u8) (v >> 16); 
 int mu_online_active(void)
 {
     return mu_online.active;
+}
+
+unsigned int mu_online_effect_trace_loads(void)
+{
+    return mu_online.active ? mu_online.loads : 0;
+}
+
+void mu_online_count_fighter_draw(int port)
+{
+    if (mu_online.active && (unsigned int) port < 4) {
+        mu_online.fighter_draws[port]++;
+    }
 }
 
 int mu_online_resim_active(void)
@@ -363,9 +299,7 @@ void mu_online_leave(void)
 unsigned int mu_online_codes(void)
 {
     if (!mu_online.active && !mu_online.pending
-#ifndef MU_NO_SLIPPI
-        && !mu_tourney_playing()
-#endif
+
     ) {
         return 0;
     }
@@ -378,12 +312,12 @@ unsigned int mu_online_codes(void)
 /* The patches' short-circuit: an online match is running and the scene is not being left. */
 static int hooks_on(void)
 {
-    return (mu_online.active || mu_online.console_active) && mu_gm_engine_state()->unk_C == 0;
+    return mu_online.active && mu_gm_engine_state()->unk_C == 0;
 }
 
 static int global_frame(void)
 {
-    return (int) (mu_online.console_active ? mu_gm_engine_state()->unk_0 : mu_gm_engine_state()->unk_8);
+    return (int) mu_gm_engine_state()->unk_8;
 }
 
 /* The whole bookkeeping block, for the snapshot exclusion list (mu_online_abi.c). */
@@ -468,6 +402,52 @@ static u32 float_bits(float f)
     return v;
 }
 
+/* Opt-in regression check for presentation differences between local peers.
+ * Leave the standard Slippi checksum unchanged, including for older clients. */
+static u32 camera_checksum(void)
+{
+    static int enabled = -1;
+    static int quake_logged;
+    const HSD_GObj* camera = Camera_80030A50();
+    u32 hash = 2166136261u;
+    int i, k, r, c;
+    if (enabled < 0) {
+        const char* value = mu_test_getenv("MELEE_TEST_CAMERA_CHECKSUM");
+        enabled = value != NULL && value[0] == '1';
+    }
+    if (!enabled || camera == NULL) return 0;
+    extern int mu_camera_quaking(void);
+    if (!quake_logged && mu_camera_quaking()) {
+        quake_logged = 1;
+        mu_online_abi_log("camera checksum: active quake in checked match");
+    }
+    const HSD_CObj* view = camera->hsd_obj;
+    const Vec3 eye = view->eyepos->pos;
+    const Vec3 interest = view->interest->pos;
+    const float lens[] = {eye.x, eye.y, eye.z, interest.x, interest.y, interest.z,
+                          view->near, view->far, view->projection_param.perspective.fov};
+    for (unsigned j = 0; j < sizeof lens / sizeof *lens; ++j)
+        hash = (hash ^ float_bits(lens[j])) * 16777619u;
+    for (i = 0; i < 4; ++i) {
+        for (k = 0; k < 2; ++k) {
+            const HSD_GObj* gobj = player_slots[i].player_entity[k];
+            const Fighter* fp = gobj != NULL ? gobj->user_data : NULL;
+            if (fp == NULL || fp->parts == NULL || (unsigned) fp->kind >= FT_KIND_TABLE_MAX ||
+                DP(ftPartsTable[fp->kind]) == NULL) continue;
+            hash = (hash ^ fp->x221F_b0) * 16777619u;
+            const unsigned count = DP(ftPartsTable[fp->kind])->parts_num;
+            for (unsigned j = 0; j < count; ++j) {
+                const HSD_JObj* joint = fp->parts[j].joint;
+                if (joint == NULL) continue;
+                for (r = 0; r < 3; ++r)
+                    for (c = 0; c < 4; ++c)
+                        hash = (hash ^ float_bits(joint->mtx[r][c])) * 16777619u;
+            }
+        }
+    }
+    return (hash ^ *HSD_RandSeedPtr) * 16777619u;
+}
+
 static u32 compute_checksum(void)
 {
     u32 acc = 0;
@@ -481,9 +461,17 @@ static u32 compute_checksum(void)
                 continue;
             }
             fp = gobj->user_data;
-#if MU_SQUAD
             /* Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026) */
             if (gmSquad_Live()) acc ^= (u32) fp->kind;
+#ifdef MU_FIGHTER_PLUGINS
+            /* A fighter whose code is a plugin (mexft/mexft_plugins.c): the two games must run
+             * the same file, and one that differs shows as a mismatch on the first frame compared
+             * instead of as a slow drift. 0 for every other fighter. */
+            if (MU_AK_KIND(fp->kind)) {
+                unsigned int mexft_plugin_digest(const void* descriptor);
+                const struct MuAkFighter* mu_ak_fighter(int kind);
+                acc ^= mexft_plugin_digest(mu_ak_fighter(fp->kind));
+            }
 #endif
             acc ^= (u32) fp->motion_id;
             acc ^= float_bits(fp->cur_pos.x);
@@ -496,16 +484,17 @@ static u32 compute_checksum(void)
         }
         acc ^= (u8) player_slots[i].stocks;
     }
-    return (((acc >> 16) ^ (acc & 0xFFFF)) << 16) | ((u32) (s32) sum & 0xFFFF);
+    const u32 slippi = (((acc >> 16) ^ (acc & 0xFFFF)) << 16) | ((u32) (s32) sum & 0xFFFF);
+    return slippi ^ camera_checksum();
 }
 
 /* ---- host commands ---- */
 
-static int command_into(unsigned int cmd, const u8* payload, unsigned int size, u8* response,
-                        unsigned int capacity, unsigned int* response_size)
+static int command(unsigned int cmd, const u8* payload, unsigned int size, u8* response,
+                   unsigned int* response_size)
 {
     unsigned int got = 0;
-    int result = mu_online_abi_command(cmd, payload, size, response, capacity, &got);
+    int result = mu_online_abi_command(cmd, payload, size, response, RESPONSE_CAPACITY, &got);
     if (response_size != NULL) {
         *response_size = got;
     }
@@ -515,19 +504,17 @@ static int command_into(unsigned int cmd, const u8* payload, unsigned int size, 
     return result;
 }
 
-static int command(unsigned int cmd, const u8* payload, unsigned int size, u8* response,
-                   unsigned int* response_size)
+static int command_no_reply(unsigned int cmd, const u8* payload, unsigned int size)
 {
-    return command_into(cmd, payload, size, response, RESPONSE_CAPACITY, response_size);
+    u8 response[RESPONSE_CAPACITY];
+    return command(cmd, payload, size, response, NULL);
 }
 
-static int capture_state(int frame)
+static int muw_call_capture_savestate(int frame)
 {
-    u8 payload[32];
-    memset(payload, 0, sizeof payload);
-    put32(payload, (u32) frame);
-    int result;
-    result = command(CMD_CAPTURE_SAVESTATE, payload, sizeof payload, mu_online.match_state, NULL);
+    u8 payload[MUW_CAPTURE_SAVESTATE_TX_SIZE] = {0};
+    muw_capture_savestate_tx_set_frame(payload, frame);
+    const int result = command_no_reply(MU_CMD_CAPTURE_SAVESTATE, payload, sizeof payload);
     mu_online.captures++;
     return result == 0;
 }
@@ -581,17 +568,23 @@ static void correction_measure(void)
     }
 }
 
-static int load_state(int frame)
+static void rng_note_reset(int loaded);
+
+static int muw_call_load_savestate(int frame)
 {
-    u8 payload[32];
-    memset(payload, 0, sizeof payload);   /* no preserve blocks: the bookkeeping is excluded */
-    put32(payload, (u32) frame);
-    int result;
+    u8 payload[MUW_LOAD_SAVESTATE_TX_SIZE] = {0};   /* bookkeeping is excluded */
+    u8 response[RESPONSE_CAPACITY];
+    unsigned int got;
+    muw_load_savestate_tx_set_frame(payload, frame);
     mu_alarms_hold();   /* timers are hardware: they keep their schedule through a load */
-    result = command(CMD_LOAD_SAVESTATE, payload, sizeof payload, mu_online.match_state, NULL);
+    const int result = command(MU_CMD_LOAD_SAVESTATE, payload, sizeof payload, response, &got);
     mu_alarms_release();
+    if (result != 0 || got != MUW_LOAD_SAVESTATE_RX_SIZE || muw_load_savestate_rx_restored(response) != 1) {
+        return 0;
+    }
     mu_online.loads++;
-    return result == 0;
+    rng_note_reset(1);
+    return 1;
 }
 
 /* ---- self-test attribution: what lives at each range the re-simulation changed ---- */
@@ -711,8 +704,7 @@ static int trace_renew(void)
 {
     static int on = -1;
     if (on < 0) {
-        char* getenv(const char* name);
-        const char* v = getenv("MELEE_TRACE_RENEW");
+        const char* v = mu_test_getenv("MELEE_TRACE_RENEW");
         on = v != NULL && v[0] == '1';
     }
     return on;
@@ -726,8 +718,7 @@ static int trace_pads(void)
 {
     static int on = -1;
     if (on < 0) {
-        char* getenv(const char* name);
-        const char* v = getenv("MELEE_TRACE_P2P_PADS");
+        const char* v = mu_test_getenv("MELEE_TRACE_P2P_PADS");
         on = v != NULL && v[0] == '1';
     }
     return on;
@@ -743,8 +734,7 @@ static int early_checksums(void)
 {
     static int on = -1;
     if (on < 0) {
-        char* getenv(const char* name);
-        const char* v = getenv("MELEE_ONLINE_EARLY_CHECKSUMS");
+        const char* v = mu_test_getenv("MELEE_ONLINE_EARLY_CHECKSUMS");
         on = v != NULL && v[0] == '1';
     }
     return on && mu_online.test;
@@ -771,15 +761,152 @@ static void trace_pads_line(const PADStatus* stat, int frame, const char* kind, 
     mu_online_abi_log(line);
 }
 
-static void trace_state_line(int frame, u32 checksum)
+/* Diagnostic, with the state lines: the items alive on a frame (common items and their shots,
+ * Pokemon, the fighters' own articles), as a count and a hash of each one's kind, position and
+ * whether someone holds it, so two games' lines name the first frame their items differ; and a
+ * census over the match (frames each kind was alive, and held), logged when the match is over. The
+ * census is game memory on purpose, not part of mu_online: a rollback load takes it back to the
+ * loaded frame with everything else, so the final counts are those of the confirmed frames. */
+static u32 item_frames[256], item_held[256];
+static int item_census_frame = -1;
+
+static u32 items_digest(int frame, int* count)
 {
-    char line[240];
-    int i, at;
+    HSD_GObj* gobj;
+    u32 hash = 0x811C9DC5u;
+    const int census = frame > item_census_frame;
+    *count = 0;
+    for (gobj = HSD_GObjPLinkHead[HSD_GOBJ_PLINK_ITEM]; gobj != NULL; gobj = gobj->next) {
+        const Item* ip = gobj->user_data;
+        u32 v[4];
+        int k;
+        if (ip == NULL || gobj->classifier != HSD_GOBJ_CLASS_ITEM) {
+            continue;
+        }
+        v[0] = (u32) ip->kind;
+        v[1] = float_bits(ip->pos.x);
+        v[2] = float_bits(ip->pos.y);
+        v[3] = ip->owner != NULL;
+        for (k = 0; k < 4; k++) {
+            hash = (hash ^ v[k]) * 0x01000193u;
+        }
+        ++*count;
+        if (census) {
+            ++item_frames[(u32) ip->kind & 0xFF];
+            item_held[(u32) ip->kind & 0xFF] += ip->owner != NULL;
+        }
+    }
+    if (census) {
+        item_census_frame = frame;
+    }
+    return hash;
+}
+
+static void items_census_reset(void)
+{
+    memset(item_frames, 0, sizeof item_frames);
+    memset(item_held, 0, sizeof item_held);
+    item_census_frame = -1;
+}
+
+static void items_census_log(void)
+{
+    char line[300];
+    int at = 0, kind, listed = 0;
     if (!trace_pads()) {
         return;
     }
-    at = snprintf(line, sizeof line, "state f %d sum %08X seed %08X:", frame, (unsigned int) checksum,
-                  (unsigned int) *HSD_RandSeedPtr);
+    for (kind = 0; kind < 256; kind++) {
+        if (item_frames[kind] == 0) {
+            continue;
+        }
+        at += snprintf(line + at, sizeof line - (unsigned int) at, " %02X:%u/%u", kind,
+                       (unsigned int) item_frames[kind], (unsigned int) item_held[kind]);
+        if (++listed % 12 == 0) {
+            logf_("online: items census (kind:frames alive/held)%s", line);
+            at = 0;
+        }
+    }
+    if (at > 0 || listed == 0) {
+        logf_("online: items census (kind:frames alive/held)%s", listed ? line : " none");
+    }
+}
+
+/* Diagnostic with the state trace (MELEE_TRACE_P2P_PADS=1): the RNG calls since the last state line
+ * (random.c's hook through shim/mu_rng_trace.c), how many and from where (offsets in this DLL), as an
+ * "rng f N" line beside "state f N": what the run of the frame before N drew, each caller once with
+ * its count ("offset*count", first draw first). Two machines' lines for a frame then name a draw
+ * one made and the other did not. A load starts the count afresh (the line says "loaded"). */
+enum { RNG_CALLERS = 48 };
+static struct {
+    int count, listed, loaded;
+    u32 hash;
+    u32 callers[RNG_CALLERS];
+    u16 counts[RNG_CALLERS];
+} rng_note;
+#ifdef _WIN32
+extern char __ImageBase;
+#define MU_IMAGE_BASE (&__ImageBase)
+#else
+/* GNU ld's first byte of the loaded ELF image, the counterpart of PE's __ImageBase. */
+extern char __ehdr_start __attribute__((visibility("hidden")));
+#define MU_IMAGE_BASE (&__ehdr_start)
+#endif
+
+static void rng_note_reset(int loaded)
+{
+    rng_note.count = 0;
+    rng_note.listed = 0;
+    rng_note.loaded = loaded;
+    rng_note.hash = 0x811C9DC5u;
+}
+
+void mu_online_rng_note(void* caller)
+{
+    u32 rva;
+    if (!trace_pads() || !hooks_on()) {
+        return;
+    }
+    rva = (u32) ((uintptr_t) caller - (uintptr_t) MU_IMAGE_BASE);
+    rng_note.count++;
+    rng_note.hash = (rng_note.hash ^ rva) * 0x01000193u;
+    for (int i = 0; i < rng_note.listed; i++) {
+        if (rng_note.callers[i] == rva) {
+            rng_note.counts[i]++;
+            return;
+        }
+    }
+    if (rng_note.listed < RNG_CALLERS) {
+        rng_note.callers[rng_note.listed] = rva;
+        rng_note.counts[rng_note.listed++] = 1;
+    }
+}
+
+static void trace_rng_line(int frame)
+{
+    char line[900];
+    int i, at;
+    at = snprintf(line, sizeof line, "rng f %d calls %d hash %08X%s:", frame, rng_note.count, (unsigned int) rng_note.hash,
+                  rng_note.loaded ? " loaded" : "");
+    for (i = 0; i < rng_note.listed && at > 0 && at < (int) sizeof line - 18; i++) {
+        at += snprintf(line + at, sizeof line - (unsigned int) at, " %X*%u", (unsigned int) rng_note.callers[i],
+                       (unsigned int) rng_note.counts[i]);
+    }
+    mu_online_abi_log(line);
+    rng_note_reset(0);
+}
+
+static void trace_state_line(int frame, u32 checksum)
+{
+    char line[320];
+    int i, at, items;
+    u32 items_hash;
+    if (!trace_pads()) {
+        return;
+    }
+    items_hash = items_digest(frame, &items);
+    at = snprintf(line, sizeof line, "state f %d sum %08X seed %08X: items %d ih %08X", frame,
+                  (unsigned int) checksum, (unsigned int) *HSD_RandSeedPtr, items, (unsigned int) items_hash);
     for (i = 0; i < 4; i++) {
         HSD_GObj* gobj = player_slots[i].player_entity[0];
         Fighter* fp;
@@ -793,6 +920,7 @@ static void trace_state_line(int frame, u32 checksum)
                        (int) (u8) player_slots[i].stocks);
     }
     mu_online_abi_log(line);
+    trace_rng_line(frame);
 }
 
 static void selftest_command(unsigned int cmd, int frame)
@@ -800,9 +928,10 @@ static void selftest_command(unsigned int cmd, int frame)
     u8 payload[4];
     unsigned int got = 0;
     put32(payload, (u32) frame);
-    command(cmd, payload, sizeof payload, mu_online.match_state, &got);
-    if (cmd == CMD_SELFTEST_COMPARE) {
-        selftest_attribute(mu_online.match_state, got);
+    u8 response[RESPONSE_CAPACITY];
+    command(cmd, payload, sizeof payload, response, &got);
+    if (cmd == MU_CMD_SELFTEST_COMPARE) {
+        selftest_attribute(response, got);
     }
 }
 
@@ -827,7 +956,6 @@ int mu_online_pad_alarm_gate(void)
     if (!hooks_on()) {
         return 0;
     }
-    if (mu_online.console_active) return 1; /* body hook owns console queue injection */
     mu_online.frame_advance = 0;
     if (mu_online.direct_renew != 0) {
         return 0;   /* the rollback logic asked for these pads */
@@ -849,7 +977,9 @@ int mu_online_pad_alarm_gate(void)
 /* ForceInputRefetchOnAdvance (80019614), at the end of fn_800195FC. */
 void mu_online_after_pad_renew(void)
 {
-    if (hooks_on() && mu_online.frame_advance) {
+    /* A pad reply can ask for an advance and invalidate a prediction in the same call.
+     * Finish restoring and replaying the queued frames before fetching another live pad. */
+    if (hooks_on() && mu_online.frame_advance && !mu_online.rollback_active) {
         direct_renew();
     }
 }
@@ -857,7 +987,6 @@ void mu_online_after_pad_renew(void)
 /* SkipNewInputFetchOnRollback (80376A20): nonzero skips PADRead during a rollback. */
 int mu_online_skip_pad_read(void)
 {
-    if (mu_online.console_active) return mu_online.console_injecting;
     return hooks_on() && mu_online.rollback_active && !mu_online.rollback_should_load;
 }
 
@@ -915,16 +1044,38 @@ static void clamp_stick_at_rest(PADStatus* pad)
     }
 }
 
+static unsigned int muw_call_online_inputs(const u8 tx[MUW_ONLINE_INPUTS_TX_SIZE])
+{
+    u8 response[RESPONSE_CAPACITY];
+    unsigned int got;
+    if (command(MU_CMD_ONLINE_INPUTS, tx, MUW_ONLINE_INPUTS_TX_SIZE, response, &got) != 0) {
+        return 0;
+    }
+    if (got >= MUW_ONLINE_INPUTS_RX_MIN_SIZE) {
+        if (got > sizeof mu_online.rxb) {
+            got = sizeof mu_online.rxb;
+        }
+        memcpy(mu_online.rxb, response, got);
+    } else if (got > MUW_ONLINE_INPUTS_RX_RESULT) {
+        muw_online_inputs_rx_set_result(mu_online.rxb, muw_online_inputs_rx_result(response));
+    }
+    return got;
+}
+
 int mu_online_pad_renew(PADStatus* stat)
 {
     int frame, i;
-    u8 tx[TXB_SIZE + TXB_PARTNER_PAD_SIZE];
+    u8 tx[MUW_ONLINE_INPUTS_TX_SIZE];
     u8 local[PAD_SIZE];
     unsigned int got = 0;
     PADStatus* source;
 
-    if (mu_online.console_active) return console_pad_renew(stat);
     if (!hooks_on()) {
+        return 0;
+    }
+    if (mu_online.rollback_load_failed) {
+        /* Keep the no-contest scene ticking with neutral pads. */
+        memset(stat, 0, 4 * sizeof *stat);
         return 0;
     }
     frame = mu_online.frame;
@@ -955,7 +1106,7 @@ int mu_online_pad_renew(PADStatus* stat)
         }
         if (frame == mu_online.selftest_ref_frame) {
             /* Back at the frame the self-test kept: the state must be byte for byte the same. */
-            selftest_command(CMD_SELFTEST_COMPARE, frame);
+            selftest_command(MU_CMD_SELFTEST_COMPARE, frame);
             mu_online.selftest_ref_frame = -1;
         }
         if (trace_renew()) {
@@ -1025,8 +1176,8 @@ int mu_online_pad_renew(PADStatus* stat)
               global_frame());
     }
     /* Section 4: send this frame's pad. */
-    put32(tx + TXB_FRAME, (u32) frame);
-    put32(tx + TXB_FINALIZED_FRAME, (u32) mu_online.stable_finalized);
+    muw_online_inputs_tx_set_frame(tx, frame);
+    muw_online_inputs_tx_set_finalized_frame(tx, mu_online.stable_finalized);
     /* The finalized frame's checksum; when it is not in the ring the previous value goes out
      * again, as the console's reused transfer buffer does. A zero would read as a desync. */
     for (i = 0; i < DESYNC_ENTRIES; i++) {
@@ -1035,62 +1186,36 @@ int mu_online_pad_renew(PADStatus* stat)
             break;
         }
     }
-    put32(tx + TXB_FINALIZED_FRAME_CHECKSUM, mu_online.tx_checksum);
-    tx[TXB_DELAY] = mu_online.delay;
+    muw_online_inputs_tx_set_finalized_checksum(tx, mu_online.tx_checksum);
+    muw_online_inputs_tx_set_delay(tx, mu_online.delay);
     /* Slippi 3.7.0: the controller port the local inputs come from (the host watches it for input
      * suggestions) and whether the local player chose to leave (the host then disconnects). */
-    tx[TXB_INPUT_SOURCE_INDEX] = mu_online.input_source;
-    tx[TXB_IS_LEAVING] = mu_online.is_leaving;
-    memcpy(tx + TXB_PAD, mu_online.last_local, PAD_SIZE);
+    muw_online_inputs_tx_set_input_source(tx, mu_online.input_source);
+    muw_online_inputs_tx_set_is_leaving(tx, mu_online.is_leaving);
+    memcpy(muw_online_inputs_tx_pad_mut(tx), mu_online.last_local, PAD_SIZE);
     /* Slippi 3.7.0: the random bits the last reply gave go out with this pad. They reach the delay
      * buffer with it (section 8) and section 11 takes them out again before the game sees them. */
-    tx[TXB_PAD + PAD_RNG_BITS] = mu_online.rxb[RXB_NEXT_PAD_RNG_BITS];
-    /* A local partner's pad follows Slippi's payload: its inputs and an RNG bits byte that is always
-     * zero (one machine's random bits go out once, with the main pad). */
-    memset(tx + TXB_SIZE, 0, TXB_PARTNER_PAD_SIZE);
-    {
-        const int partner_source = mu_lobby_partner_source();
-        if (partner_source >= 0 && partner_source < 4) {
-            PADStatus* second = &stat[partner_source];
-            clamp_stick_at_rest(second);
-            if (second->err == -3) wire_to_pad(second, mu_online.last_partner);
-            pad_to_wire(mu_online.last_partner, second);
-            memcpy(tx + TXB_SIZE, mu_online.last_partner, PAD_RNG_BITS);
-        }
-    }
-    /* The second pad is sampled only on a new frame. Its delayed confirmed queue comes back as
-     * a virtual remote port: the existing remote_inputs history saves and replays it on rollback.
-     * Early input/ring samples remain main-port only; this pad never needs an early prediction. */
-    /* The host asks for its full reply capacity; the answer lands in the command buffer and the
-     * part this code reads (Slippi's reply and the early inputs after it) is copied out. */
+    muw_online_inputs_tx_pad_mut(tx)[PAD_RNG_BITS] = muw_online_inputs_rx_next_pad_rng_bits(mu_online.rxb);
     mu_online.rxb_size = 0;
-    if (command(CMD_ONLINE_INPUTS, tx, sizeof tx, mu_online.match_state, &got) == 0 && got >= RXB_SIZE) {
-        if (got > sizeof mu_online.rxb) {
-            got = sizeof mu_online.rxb;
-        }
-        memcpy(mu_online.rxb, mu_online.match_state, got);
-    }
-    if (got < RXB_SIZE) {
-        if (got > 0) {
-            mu_online.rxb[RXB_RESULT] = mu_online.match_state[0];
-        }
+    got = muw_call_online_inputs(tx);
+    if (got < MUW_ONLINE_INPUTS_RX_MIN_SIZE) {
         /* No answer, or the host's one-byte "disconnected" answer, means no match. This used to
          * return here with no pad sample, on every retrace: the engine then never ran again, so the
          * frame that shows DISCONNECTED and ends the game was never reached and the match stood
          * frozen until the player quit. The frame runs with the last pads the buffer holds. */
         if (!mu_online.disconnected) {
             logf_("online: host reply %d bytes (first byte %d) at frame %d, treating as disconnect", (int) got,
-                  got > 0 ? (int) mu_online.rxb[RXB_RESULT] : -1, (int) mu_online.frame);
+                  got > 0 ? (int) muw_online_inputs_rx_result(mu_online.rxb) : -1, (int) mu_online.frame);
         }
         mu_online.disconnected = 1;
-        mu_online.rxb[RXB_RESULT] = RESP_DISCONNECTED;
+        muw_online_inputs_rx_set_result(mu_online.rxb, RESP_DISCONNECTED);
     } else {
         mu_online.rxb_size = got;
     }
 
     /* Section 5: skip (both games wait for each other), disconnect, or advance. */
     mu_online.frame_advance = 0;
-    switch (mu_online.rxb[RXB_RESULT]) {
+    switch (muw_online_inputs_rx_result(mu_online.rxb)) {
     case RESP_SKIP:
         if (!mu_online.game_over) {
             /* The start and the end of each run of skipped frames, so a report of a stalled match
@@ -1124,18 +1249,19 @@ int mu_online_pad_renew(PADStatus* stat)
            PAD_SIZE);
     mu_online.local_inputs_idx = (u8) ((mu_online.local_inputs_idx + 1) % LOCAL_INPUTS_COUNT);
     /* Section 8: this frame's pad goes into the delay buffer. */
-    memcpy(mu_online.delay_buffer[mu_online.delay_index], tx + TXB_PAD, PAD_SIZE);
+    memcpy(mu_online.delay_buffer[mu_online.delay_index], muw_online_inputs_tx_pad(tx), PAD_SIZE);
     mu_online.delay_index = (u8) ((mu_online.delay_index + 1) % mu_online.delay);
 
     /* Section 9: rollback decision. */
-    if (check_predictions(frame)) {
+    if (!mu_online.disconnect_displayed && check_predictions(frame)) {
         return 1;
     }
     /* Self-test: roll back `depth` frames with the inputs already confirmed, so the re-simulated
      * state can be compared byte for byte with the state the game has now. */
     if (mu_online.selftest_every && frame % mu_online.selftest_every == 0 &&
-        frame >= START_SYNC_FRAME + 20 && !mu_online.game_over && !mu_online.savestate_predicting &&
-        (int) be32(mu_online.rxb + RXB_SMALLEST_LATEST) >= frame)
+        frame >= START_SYNC_FRAME + 20 && !mu_online.game_over && !mu_online.disconnected &&
+        !mu_online.savestate_predicting &&
+        muw_online_inputs_rx_smallest_latest(mu_online.rxb) >= frame)
     {
         static int fighters_logged;
         if (!fighters_logged) {
@@ -1149,7 +1275,7 @@ int mu_online_pad_renew(PADStatus* stat)
                 }
             }
         }
-        selftest_command(CMD_SELFTEST_KEEP, frame);
+        selftest_command(MU_CMD_SELFTEST_KEEP, frame);
         mu_online.selftest_ref_frame = frame;
         mu_online.selftest_rollback = 1;
         mu_online.rollback_active = 1;
@@ -1175,15 +1301,11 @@ int mu_online_pad_renew(PADStatus* stat)
 
 /* ---- ForceEngineOnRollback (801A4DB4), the pad wait of gm_801A4D34 ----
  * Nonzero: run the engine now (with *count samples). */
+void mu_boot_match_start_input(int* count);
 int mu_online_engine_gate(int* count)
 {
-    int mu_console_engine_gate(int* count);
-    /* Match bodies own their stable rollback fields at frame_begin, before TE. */
-    if (mu_online.console_active) return mu_console_engine_gate(count);
-    if (mu_console_engine_gate(count)) {
-        return 1;
-    }
     if (!hooks_on()) {
+        mu_boot_match_start_input(count);
         return *count != 0;
     }
     mu_online.loop_entered = 1;
@@ -1228,6 +1350,13 @@ static void hud_message(float x, float y, float size, u32 rgba, const char* text
 static void end_game(void)
 {
     mu_gmvs_request_online_end((int) mu_online.remote_index);
+}
+
+static void end_desynced_game(void)
+{
+    mu_online.desync_displayed = 1;
+    hud_message(9.0F, -140.0F, 0.5F, 0xFFB800FFu, "DESYNC DETECTED");
+    end_game();
 }
 
 /* StartEngineLoop's desync recovery values for a checksum entry: the seconds left on the timer and
@@ -1284,58 +1413,92 @@ static int singles_winner(int end_method)
 /* The tournament uses the exact existing singles winner, without changing online reports. */
 int mu_online_singles_winner(int end_method) { return singles_winner(end_method); }
 
+/* Only the room menu arms a round. It stays fixed across every rollback in this match. */
+#include "mu_rotation.h"
+unsigned int mu_rotation_round;
+int mu_rotation_hosted;
+static int room_update(unsigned op, int winner, const DesyncLocal* score)
+{
+    u8 b[MUW_ROTATION_TX_SIZE] = {0};
+    muw_rotation_tx_set_round(b, mu_rotation_round);
+    muw_rotation_tx_set_op(b, op);
+    muw_rotation_tx_set_value(b, winner);
+    if (score) {
+        for (int i=0; i<2; ++i) {
+            muw_rotation_tx_set_stocks(b, i, score->recovery_stocks[i]);
+            muw_rotation_tx_set_percent(b, i, score->recovery_percent[i]);
+        }
+    }
+    u8 reply[RESPONSE_CAPACITY];
+    unsigned got;
+    command(MU_CMD_ROTATION, b, sizeof b, reply, &got);
+    return got == MUW_ROTATION_RX_SIZE && !muw_rotation_rx_error(reply) &&
+           muw_rotation_rx_round(reply) == mu_rotation_round;
+}
+
+/* A desync also ends via LRAS. Only an identified quitter forfeits. */
+static void room_result(int winner, const VsSceneState* st)
+{
+    int result = -2; /* no contest */
+    if (mu_online.disconnect_displayed || mu_online.room_expired) {
+        room_update(MU_ROT_CANCEL, 0, NULL);
+        return;
+    }
+    if (st->match_result == END_LRAS && !mu_online.desync_displayed) {
+        int leaver = mu_online.is_leaving ? mu_online.local_index : st->pauser;
+        if ((unsigned) leaver < 2) result = 2 + leaver;
+        logf_("rotation: LRAS port %d", leaver, 0, 0);
+    } else if (st->match_result == END_TIME || st->match_result == END_GAME) {
+        result = winner; /* 0/1 win, -1 tie */
+    }
+    room_update(MU_ROT_RESULT, result, NULL);
+}
+
 /* InitOnlinePlay's FN_HandleGameCompleted, called once the game can no longer be rolled back: the
- * game report (CMD_REPORT_GAME). Slippi runs CreateMatchEndData first only for the winner callback,
+ * game report (MU_CMD_REPORT_GAME). Slippi runs CreateMatchEndData first only for the winner callback,
  * which reads nothing from it but the end method, so that is read from the scene state directly
  * and the match end data is left alone. Everything here is read only. */
 static void report_game(void)
 {
-    u8 b[RGB_SIZE];
+    u8 b[MUW_REPORT_GAME_TX_SIZE];
     VsSceneState* st = gmVs_GetSceneState();
     int end_method = st->match_result;
     int winner, i;
 
     memset(b, 0, sizeof b);
-    b[RGB_ONLINE_MODE] = (u8) mu_online.mode;
-    put32(b + RGB_FRAME_LENGTH, gm_801A4BA8());
-    put32(b + RGB_GAME_INDEX, online_game_index);
-#ifndef MU_NO_SLIPPI
+    muw_report_game_tx_set_online_mode(b, mu_online.mode);
+    muw_report_game_tx_set_frame_length(b, gm_801A4BA8());
+    muw_report_game_tx_set_game_index(b, online_game_index);
     /* asm Online/Core/InitOnlinePlay.asm:320-400. */
-    put32(b + RGB_TIEBREAKER_INDEX, mu_online.mode == ONLINE_MODE_RANKED ? mu_ranked_set()->tiebreak_num : 0);
-#else
-    put32(b + RGB_TIEBREAKER_INDEX, 0);
-#endif
+    muw_report_game_tx_set_tiebreak_index(b, mu_online.mode == ONLINE_MODE_RANKED ? mu_ranked_set()->tiebreak_num : 0);
     winner = singles_winner(end_method);
-#ifndef MU_NO_SLIPPI
     /* VSSceneDecide calls SinglesDetermineWinner independently of the report's
      * special -2/-3 winner codes (asm main.asm:628-655). Desync exits replay;
      * only a disconnect aborts the set. Preserve that result before encoding. */
     if (mu_online.mode == ONLINE_MODE_RANKED)
         mu_ranked_setup_game_result(winner, end_method, mu_online.disconnect_displayed);
-#endif
     if (mu_online.disconnect_displayed) {
         winner = -3;
     } else if (mu_online.desync_displayed) {
         winner = -2;
     }
-    b[RGB_WINNER_IDX] = (u8) winner;
-    b[RGB_GAME_END_METHOD] = (u8) end_method;
-    b[RGB_LRAS_INITIATOR] = (u8) (end_method == END_LRAS ? st->pauser : -1);
-    put32(b + RGB_SYNCED_TIMER, mu_online.recovery_timer);
+    muw_report_game_tx_set_winner(b, winner);
+    muw_report_game_tx_set_end_method(b, end_method);
+    muw_report_game_tx_set_lras_initiator(b, end_method == END_LRAS ? st->pauser : -1);
+    muw_report_game_tx_set_synced_timer(b, mu_online.recovery_timer);
     for (i = 0; i < 4; i++) {
-        u8* p = b + RGB_P1_RGPB + RGPB_SIZE * i;
         const StaticPlayer* sp = &player_slots[i];
-        p[0] = (u8) sp->pkind;                                /* static block +0x8 */
-        p[1] = (u8) sp->stocks;                               /* +0x8E */
-        put32(p + 2, float_bits(sp->stale_moves.xC6C));       /* +0xC6C+188: damage done */
-        p[6] = mu_online.recovery_stocks[i];
-        p[7] = (u8) (mu_online.recovery_percent[i] >> 8);
-        p[8] = (u8) mu_online.recovery_percent[i];
+        muw_report_game_tx_set_players_slot_type(b, i, sp->pkind);
+        muw_report_game_tx_set_players_stocks(b, i, sp->stocks);
+        muw_report_game_tx_set_players_damage_done(b, i, float_bits(sp->stale_moves.xC6C));
+        muw_report_game_tx_set_players_synced_stocks(b, i, mu_online.recovery_stocks[i]);
+        muw_report_game_tx_set_players_synced_percent(b, i, mu_online.recovery_percent[i]);
     }
     if (mu_online.start_data != NULL) {
-        mu_replay_game_info_block(b + RGB_GAME_INFO_BLOCK, mu_online.start_data);
+        mu_replay_game_info_block(muw_report_game_tx_game_info_mut(b), mu_online.start_data);
     }
-    command(CMD_REPORT_GAME, b, sizeof b, mu_online.match_state, NULL);
+    command_no_reply(MU_CMD_REPORT_GAME, b, sizeof b);
+    if (mu_rotation_round) room_result(winner, st);
     logf_("online: game report sent: game %d, winner %d, end method %d", (int) online_game_index, winner,
           end_method);
 }
@@ -1348,8 +1511,12 @@ void mu_online_frame_begin(void)
     DesyncLocal* written;
     DesyncLocal* confirmed;
 
-    if (mu_online.console_setup || mu_online.console_active) {
-        console_frame_begin();
+    if (mu_online.start_refused) {
+        /* The VS controller is initialized after mu_online_start_melee. End the
+         * scene before its first frame can run with local pads. */
+        mu_online.start_refused = 0;
+        if (mu_rotation_round) room_update(MU_ROT_CANCEL, 0, NULL);
+        mu_gmvs_request_online_end(mu_online.remote_index);
         return;
     }
     if (!hooks_on()) {
@@ -1361,18 +1528,8 @@ void mu_online_frame_begin(void)
     frame = (int) engine->unk_8;
     rxb = mu_online.rxb;
 
-    if (!mu_online.disconnect_displayed && mu_online.disconnected && !mu_online.game_over) {
-        mu_online.disconnect_displayed = 1;
-        logf_("online: disconnected at frame %d%s", frame, mu_online.is_leaving ? " (the local player left)" : "", 0);
-        /* No message when the local player chose to leave (Slippi 3.7.0). */
-        if (!mu_online.is_leaving) {
-            hud_message(9.0F, -162.0F, 0.7F, 0xFF0000FFu, "DISCONNECTED");
-        }
-        end_game();
-        /* Someone who chose to leave is not kept around as long (Slippi 3.7.0). */
-        if (mu_online.is_leaving) {
-            mu_gmvs_online_end_time(LEAVING_GAME_END_FRAMES);
-        }
+    if (mu_online.rollback_load_failed) {
+        goto track_game_end;
     }
 
     if (mu_online.stable_rollback_active) {
@@ -1383,7 +1540,17 @@ void mu_online_frame_begin(void)
             }
             if (frame > ss) {
                 correction_capture();
-                load_state(ss);
+                if (!muw_call_load_savestate(ss)) {
+                    logf_("online: rollback load failed for frame %d at frame %d", ss, frame);
+                    mu_online.rollback_load_failed = 1;
+                    mu_online.rollback_active = mu_online.stable_rollback_active = 0;
+                    mu_online.rollback_should_load = mu_online.stable_should_load = 0;
+                    mu_online.selftest_rollback = 0;
+                    end_desynced_game();
+                    /* Apply the normal GAME! pause before the engine can run gameplay procs. */
+                    gm_SetDbPauseFlag(4);
+                    goto track_game_end;
+                }
                 mu_online.resim = 1;
                 mu_online_abi_resim_phase(1);
             }
@@ -1409,6 +1576,34 @@ void mu_online_frame_begin(void)
         direct_renew();   /* the next pads of the rollback */
     }
 rollback_inputs_done:
+    /* Drain ROT2 for both fighters. After reporting, leave Direct alone
+     * for the final checksums until the menu takes over the new lineup. */
+    if (mu_rotation_round && !mu_online.game_over && !room_update(MU_ROT_POLL, 0, NULL) &&
+        !mu_online.stable_rollback_active && gm_GetDbPauseFlag(1) && !mu_online.room_expired) {
+        mu_online.room_expired = 1;
+        gm_ClearDbPauseFlag(1);
+        hud_message(9.0F, -162.0F, 0.7F, 0xFFB800FFu, "NO CONTEST");
+        mu_online_abi_log("rotation: paused round expired");
+        end_game();
+    }
+
+    /* Finish any rollback triggered by the last reply before writing the scene's end request.
+     * The checkpoint includes the scene state and can restore its older match result. */
+    if (mu_online.disconnected && !mu_online.room_expired && !mu_online.stable_rollback_active &&
+        !mu_online.disconnect_displayed && !mu_online.game_over)
+    {
+        mu_online.disconnect_displayed = 1;
+        logf_("online: disconnected at frame %d%s", frame, mu_online.is_leaving ? " (the local player left)" : "", 0);
+        /* No message when the local player chose to leave (Slippi 3.7.0). */
+        if (!mu_online.is_leaving) {
+            hud_message(9.0F, -162.0F, 0.7F, 0xFF0000FFu, "DISCONNECTED");
+        }
+        end_game();
+        /* Someone who chose to leave is not kept around as long (Slippi 3.7.0). */
+        if (mu_online.is_leaving) {
+            mu_gmvs_online_end_time(LEAVING_GAME_END_FRAMES);
+        }
+    }
 
     /* The stable finalized frame never runs ahead of the frame being processed. */
     {
@@ -1442,15 +1637,15 @@ rollback_inputs_done:
      * that never hears from the opponent still recovers to something that is not all zeroes. */
     confirmed = frame == 0 ? written : NULL;
     if (frame != 0 && !mu_online.desync_displayed) {
-        int remote_count = rxb[RXB_OPNT_COUNT];
+        int remote_count = muw_online_inputs_rx_remote_count(rxb);
         /* The first frame compared: after the freeze (Slippi's rule), or frame 1 in a test. */
         const int first_compared = early_checksums() ? 1 : UNFREEZE_FRAME + 1;
         if (frame == 1 && first_compared == 1) {
             logf_("online: checksums compared from frame 1 (MELEE_ONLINE_EARLY_CHECKSUMS)");
         }
         for (i = 0; i < remote_count && i < REMOTES; i++) {
-            int cf = (int) be32(rxb + RXB_OPNT_DESYNC + 8 * i);
-            u32 remote = be32(rxb + RXB_OPNT_DESYNC + 8 * i + 4);
+            int cf = muw_online_inputs_rx_checksums_frame(rxb, i);
+            u32 remote = muw_online_inputs_rx_checksums_value(rxb, i);
             int k;
             if (cf > mu_online.stable_finalized || cf < first_compared) {
                 continue;
@@ -1467,11 +1662,9 @@ rollback_inputs_done:
                 local = mu_online.desync_local[k].checksum;
                 diff = (int) (s16) (local & 0xFFFF) - (int) (s16) (remote & 0xFFFF);
                 if (diff < -1 || diff > 1) {
-                    mu_online.desync_displayed = 1;
                     logf_("online: DESYNC at frame %d (ours %08X, theirs %08X)", cf, (int) local,
                           (int) remote);
-                    hud_message(9.0F, -140.0F, 0.5F, 0xFFB800FFu, "DESYNC DETECTED");
-                    end_game();
+                    end_desynced_game();
                     goto desync_done;
                 } else if (!mu_online.desync_risk_displayed && (local >> 16) != (remote >> 16)) {
                     mu_online.desync_risk_displayed = 1;
@@ -1485,6 +1678,8 @@ rollback_inputs_done:
     }
     /* Not desynced (a hard desync skips this): keep the agreed values for the game report. */
     if (confirmed != NULL) {
+        if (mu_rotation_round && !mu_rotation_hosted && mu_online.local_index == 0 && frame % 15 == 0)
+            room_update(MU_ROT_SCORE, 0, confirmed);
         mu_online.recovery_timer = confirmed->recovery_timer;
         memcpy(mu_online.recovery_stocks, confirmed->recovery_stocks, sizeof mu_online.recovery_stocks);
         memcpy(mu_online.recovery_percent, confirmed->recovery_percent, sizeof mu_online.recovery_percent);
@@ -1493,7 +1688,7 @@ rollback_inputs_done:
 desync_done:
     /* Keep this frame while any remote input in it is predicted (the self-test keeps every frame). */
     if ((mu_online.savestate_predicting && frame > mu_online.stable_finalized) || mu_online.selftest_every) {
-        capture_state(frame);
+        muw_call_capture_savestate(frame);
     }
 
     /* Despawn disconnected remote fighters (Slippi 3.7.0). The reply gives, per remote index, the
@@ -1508,7 +1703,7 @@ desync_done:
             if (port == mu_online.local_index) {
                 port++;
             }
-            despawn_frame = (int) be32(rxb + RXB_DESPAWN_FRAMES + 4 * remote);
+            despawn_frame = muw_online_inputs_rx_despawn_frame(rxb, remote);
             if (despawn_frame == 0 || frame < despawn_frame) {
                 continue;
             }
@@ -1524,6 +1719,7 @@ desync_done:
         }
     }
 
+track_game_end:
     /* The match is over once it has stayed over past the rollback window. */
     if (!mu_online.game_over) {
         if (gmVs_GetSceneState()->match_result == 0) {
@@ -1535,6 +1731,10 @@ desync_done:
             if (frame - mu_online.game_end_frame > ROLLBACK_MAX) {
                 mu_online.game_over = 1;
                 logf_("online: match over at frame %d", frame, 0, 0);
+                logf_("online: fighter model draws by port: %u %u %u %u",
+                      mu_online.fighter_draws[0], mu_online.fighter_draws[1],
+                      mu_online.fighter_draws[2], mu_online.fighter_draws[3]);
+                items_census_log();
                 /* HANDLE_GAME_CONFIRMED_OVER: the game end handler InitOnlinePlay installed. */
                 report_game();
             }
@@ -1544,17 +1744,22 @@ desync_done:
 
 /* ---- LoopEngineForRollback (801A5014), end of each engine body ---- */
 
-/* What the render pass would have done between two re-simulated frames that gameplay depends on:
+/* What the render pass would have done between two online frames:
  * Slippi's ExecCameraTasks (the camera values behind tag and offscreen positions, and each awake
  * fighter's offscreen state), plus the fighter draw's bone matrix setup, which gameplay reads raw
- * on the next frame (ftDrawCommon_80080E18 refreshes them under the same condition). Without it a
- * re-simulated frame reads the previous frame's matrices and the rollback lands one rounding step
- * away from the state the game reaches without one. */
-static void camera_tasks(void)
+ * on the next frame (ftDrawCommon_80080E18 refreshes them under the same condition). */
+void mu_online_camera_tasks(void)
 {
+    if (!hooks_on()) {
+        return;
+    }
+    HSD_GObj* camera = Camera_80030A50();
+    if (camera == NULL) {
+        return;
+    }
     HSD_GObj* gobj;
-    Camera_8002A4AC(Camera_80030A50());
-    HSD_CObjSetCurrent(Camera_80030A50()->hsd_obj);
+    Camera_8002A4AC(camera);
+    HSD_CObjSetCurrent(camera->hsd_obj);
     for (gobj = HSD_GObjPLinkHead[HSD_GOBJ_PLINK_FIGHTER]; gobj != NULL; gobj = gobj->next) {
         Fighter* fp = gobj->user_data;
         if (!fp->is_sleeping && ftLib_80086A8C(gobj)) {
@@ -1563,40 +1768,30 @@ static void camera_tasks(void)
     }
 }
 
-#include "mu_console_rollback.inc"
 
-#if MU_SQUAD
 /* Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026)
  * Read-only observation AFTER a body, including every resimulation. The reply's
  * minimum remote latest input is the same frontier check_predictions uses.
- * Do not use command(): its shared response buffer is synchronized game memory. */
+ * The host intercepts this observation before processing Slippi reply buffers. */
 static void squad_digest_observe(int ending)
 {
     u8 payload[9];
-    if (!mu_online.test || !gmSquad_OnlineChosen() || !mu_online.active) return;
+    if (!mu_online.test || !(gmSquad_OnlineChosen() || gmSquad_DirectLive()) || !mu_online.active) return;
     payload[0] = ending ? MU_SQUAD_OP_DIGEST_END : MU_SQUAD_OP_DIGEST_FRAME;
     put32(payload + 1, (u32) (global_frame() - 1));
-    put32(payload + 5, mu_online.disconnected ? (u32) -1 : be32(mu_online.rxb + RXB_SMALLEST_LATEST));
+    put32(payload + 5, mu_online.disconnected ? (u32) -1 : (u32) muw_online_inputs_rx_smallest_latest(mu_online.rxb));
     mu_online_abi_command(MU_SQUAD_COMMAND, payload, sizeof payload, NULL, 0, NULL);
 }
-#else
-#line 1409 /* Preserve ee1088f OFF debug declaration locations. */
-#endif
 
 int mu_online_frame_end(void)
 {
     int current;
-    if (mu_online.console_active) return console_frame_end();
     if (!hooks_on()) {
         return ENGINE_CONTINUE;
     }
     mu_online_audio_frame_end();
-#if MU_SQUAD
     /* Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026) */
     squad_digest_observe(0);
-#else
-#line 1418 /* Preserve ee1088f OFF debug declaration locations. */
-#endif
     current = global_frame() - 1;
     if (current > mu_online.latest_frame) {
         mu_online.latest_frame = current;
@@ -1605,7 +1800,7 @@ int mu_online_frame_end(void)
         return ENGINE_CONTINUE;
     }
     if (current < mu_online.stable_rollback_end_frame) {
-        camera_tasks();
+        mu_online_camera_tasks();
         return ENGINE_RESIM;
     }
     mu_online.rollback_active = 0;
@@ -1656,11 +1851,6 @@ static void sync_rng_proc(HSD_GObj* gobj)
     *HSD_RandSeedPtr = seed;
 }
 
-static int fetch_match_state(unsigned int* size)
-{
-    return command(CMD_GET_MATCH_STATE, NULL, 0, mu_online.match_state, size);
-}
-
 /* The host's answer to "is a match requested" (online_test_match): 0 none, 1 the diagnostic
  * harness, 2 a lobby or peer-to-peer match without menus, 3 a peer-to-peer session that uses the
  * online menus. Kinds 1 and 2 boot straight into the match scene; kind 3 boots through the main
@@ -1673,7 +1863,6 @@ static int fetch_match_state(unsigned int* size)
 static int p2p_menus = -1;   /* -1 not asked yet, else whether the kind is 3 */
 static u8 p2p_port;          /* the pad port the host named for the local player */
 
-#if MU_SQUAD
 /* Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026)
  * Nonzero only while the host answers the launch question. Its diagnostic harness prepares the
  * squad lineup from inside that answer (h_online_test_match), and nothing else may. */
@@ -1682,19 +1871,14 @@ int mu_online_launch_query(void)
 {
     return launch_query;
 }
-#endif
 
 static int launch_kind(int* mode, int* input_port)
 {
-#if MU_SQUAD
     /* Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026) */
     int kind;
     launch_query = 1;
     kind = mu_online_abi_test_match(mode, input_port);
     launch_query = 0;
-#else
-    int kind = mu_online_abi_test_match(mode, input_port);
-#endif
     if (p2p_menus < 0) {
         p2p_menus = kind == 3;
         p2p_port = kind == 3 ? (u8) (*input_port & 3) : 0;
@@ -1732,7 +1916,8 @@ int mu_online_test_wait(void)
 {
     int mode = 0, input_port = 0;
     int kind;
-    unsigned int last = 0xFFFFFFFFu, size = 0;
+    unsigned int last = 0xFFFFFFFFu;
+    unsigned int skin_slot = 0;
     kind = launch_kind(&mode, &input_port);
     if (kind != 1 && kind != 2) {
         return 0;   /* no request, or a session with menus (the character select waits instead) */
@@ -1742,8 +1927,20 @@ int mu_online_test_wait(void)
     mu_online.mode = mode;
     mu_online.input_source = (u8) (input_port & 3);
     {
-        char* getenv(const char* name);
-        const char* seed = getenv("MELEE_ONLINE_TEST_INPUTS");
+        const char* css_skin = mu_test_getenv("MELEE_TEST_P2P_CSS_SKIN");
+        if (css_skin && *css_skin) {
+            while (*css_skin >= '0' && *css_skin <= '9' && skin_slot <= MU_CSS_MAX_SKINS)
+                skin_slot = skin_slot * 10 + (unsigned int) (*css_skin++ - '0');
+            if (*css_skin || skin_slot == 0 || skin_slot > MU_CSS_MAX_SKINS) {
+                mu_online_abi_log("p2p: CSS skin must be between 1 and 255");
+                return 0;
+            }
+            mu_css_skins_screen();
+        }
+    }
+    {
+        /* Test hooks: through the host's test environment, which a public build leaves empty. */
+        const char* seed = mu_test_getenv("MELEE_ONLINE_TEST_INPUTS");
         if (mu_online.test && seed != NULL && seed[0] != '\0') {
             unsigned int v = 0;
             while (*seed >= '0' && *seed <= '9') {
@@ -1753,9 +1950,9 @@ int mu_online_test_wait(void)
         }
     }
     mu_online.selftest_ref_frame = -1;
+#ifndef NUCLEUS_PUBLIC_BUILD   /* the rollback self-test: not in a public build (docs/client-release.md) */
     {
-        char* getenv(const char* name);
-        const char* spec = getenv("MELEE_ONLINE_SELFTEST");   /* every:depth, e.g. 60:5 */
+        const char* spec = mu_test_getenv("MELEE_ONLINE_SELFTEST");   /* every:depth, e.g. 60:5 */
         int every = 0, depth = 0;
         while (spec != NULL && *spec >= '0' && *spec <= '9') {
             every = every * 10 + (*spec++ - '0');
@@ -1772,24 +1969,43 @@ int mu_online_test_wait(void)
             logf_("online selftest: rolling back %d frames every %d frames", depth, every, 0);
         }
     }
+#endif
     logf_("online test: waiting for the match (mode %d, input port %d)", mode, input_port, 0);
     for (;;) {
         unsigned int now = mu_online_abi_retrace_count();
         if (now != last) {
             last = now;
-            if (fetch_match_state(&size) != 0 || size < MSRB_MIN_SIZE) {
+            if (muw_call_match_state(mu_online.match_state) != 0) {
                 return 0;
             }
-            if (mu_online.match_state[MSRB_CONNECTION_STATE] == MM_ERROR_ENCOUNTERED) {
+            if (muw_match_state_rx_connection_state(mu_online.match_state) == MM_ERROR_ENCOUNTERED) {
                 char line[260];
                 snprintf(line, sizeof line, "online test: matchmaking failed: %.120s",
-                         (const char*) mu_online.match_state + MSRB_ERROR_MSG);
+                         (const char*) muw_match_state_rx_error_text(mu_online.match_state));
                 mu_online_abi_log(line);
                 return 0;
             }
-            if (mu_online.match_state[MSRB_CONNECTION_STATE] == MM_CONNECTION_SUCCESS &&
-                mu_online.match_state[MSRB_LOCAL_READY] && mu_online.match_state[MSRB_REMOTE_READY])
+            if (muw_match_state_rx_connection_state(mu_online.match_state) == MM_CONNECTION_SUCCESS &&
+                muw_match_state_rx_local_ready(mu_online.match_state) &&
+                muw_match_state_rx_remote_ready(mu_online.match_state))
             {
+                if (skin_slot != 0) {
+                    const int port = muw_match_state_rx_local_player_index(mu_online.match_state) & 3;
+                    const u8* player = muw_match_state_rx_game_info(mu_online.match_state) + 0x60 + 0x24 * port;
+                    const unsigned char candidate = (unsigned char) skin_slot;
+                    int selected = 0, status = 0;
+                    if (mu_css_skins_costume(player[0], (int) skin_slot) == player[3])
+                        status = mu_css_skins_cycle(port, player[0], -1, 1, &candidate, 1, &selected);
+                    if (status == 2 || status == -1) {
+                        HOST_POLL();
+                        continue;
+                    }
+                    if (status != 1 || selected != (int) skin_slot) {
+                        mu_online_abi_log("p2p: CSS skin refused (pick must match the agreed fighter and retail color)");
+                        return 0;
+                    }
+                    logf_("p2p: CSS picked installed skin %d for fighter %d, port %d", selected, player[0], port);
+                }
                 mu_online.pending = 1;
                 mu_online.wait_retrace = now;
                 logf_("online test: match ready at retrace %d", (int) now, 0, 0);
@@ -1803,7 +2019,7 @@ int mu_online_test_wait(void)
 /* The negotiated match's game info block (console layout), for the scene's preloads. */
 const unsigned char* mu_online_pending_game_info(void)
 {
-    return mu_online.pending ? mu_online.match_state + MSRB_GAME_INFO_BLOCK : NULL;
+    return mu_online.pending ? muw_match_state_rx_game_info(mu_online.match_state) : NULL;
 }
 
 int mu_online_pending(void)
@@ -1811,18 +2027,15 @@ int mu_online_pending(void)
     return mu_online.pending;
 }
 
-#if MU_SQUAD
 /* Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026)
  * The menu-free diagnostic harness (launch kind 1), never a user-approved lobby match. */
 int mu_online_harness(void)
 {
     return mu_online.test;
 }
-#endif
 
 void mu_online_start_melee(StartMeleeData* data)
 {
-    unsigned int size = 0;
     HSD_GObj* gobj;
     int i, delay;
 
@@ -1831,49 +2044,60 @@ void mu_online_start_melee(StartMeleeData* data)
     }
     mu_online.pending = 0;
     mu_online_rules_clear();
-    /* asm InitOnlinePlay.asm:38-50: Ranked indices belong to the set. */
-#ifndef MU_NO_SLIPPI
-    if (mu_online.mode == ONLINE_MODE_RANKED) online_game_index = mu_ranked_set()->cur_game;
-    else
-#endif
-        online_game_index++;
-    /* FN_LoadMatchState: the match as the host negotiated it. */
-    if (fetch_match_state(&size) != 0 || size < MSRB_MIN_SIZE) {
-        mu_online_abi_log("online: no match state at match start; playing offline");
+    /* Direct and Teams still need every lock and setup approval at match start. */
+    const int check_ready = mu_online.mode == ONLINE_MODE_DIRECT || mu_online.mode == ONLINE_MODE_TEAMS;
+    if (muw_call_match_state(mu_online.match_state) != 0) {
+        mu_online_abi_log("online: no match state at match start");
+        mu_online.start_refused = check_ready;
         return;
     }
-    /* A 3.6.4-sized reply (the peer-to-peer host's) has no ranked info or bot flags: the recording
-     * gets zeroes there, not what an earlier reply left in this buffer. */
-    if (size < MSRB_SIZE) {
-        memset(mu_online.match_state + size, 0, MSRB_SIZE - size);
+    if (check_ready &&
+        (muw_match_state_rx_connection_state(mu_online.match_state) != MM_CONNECTION_SUCCESS ||
+         !muw_match_state_rx_local_ready(mu_online.match_state) ||
+         !muw_match_state_rx_remote_ready(mu_online.match_state))) {
+        mu_online_abi_log("online: setup is not ready at match start");
+        mu_online.remote_index = muw_match_state_rx_remote_player_index(mu_online.match_state) & 3;
+        mu_online.start_refused = 1;
+        return;
+    }
+    /* asm InitOnlinePlay.asm:38-50: Ranked indices belong to the set. */
+    if (mu_online.mode == ONLINE_MODE_RANKED) online_game_index = mu_ranked_set()->cur_game;
+    else
+        online_game_index++;
+    /* The block holds the other players' picks as their games sent them: one with a value this
+     * game has no table for (mu_match_check.c) is not started, as a missing match state is not. */
+    {
+        char why[96], line[200];
+        if (mu_match_block_problem(muw_match_state_rx_game_info(mu_online.match_state), why, sizeof why)) {
+            snprintf(line, sizeof line, "online: match state refused (%s); playing offline", why);
+            mu_online_abi_log(line);
+            return;
+        }
     }
     mu_online.frame = 1;
+    items_census_reset();
     for (i = 0; i < USED_PADS_COUNT; i++) {
         mu_online.used_frame[i] = -1;
     }
-    mu_online.local_index = mu_online.match_state[MSRB_LOCAL_PLAYER_INDEX] & 3;
-    mu_online.remote_index = mu_online.match_state[MSRB_REMOTE_PLAYER_INDEX] & 3;
-    mu_online.rng_offset = be32(mu_online.match_state + MSRB_RNG_OFFSET);
+    mu_online.local_index = muw_match_state_rx_local_player_index(mu_online.match_state) & 3;
+    mu_online.remote_index = muw_match_state_rx_remote_player_index(mu_online.match_state) & 3;
+    mu_online.rng_offset = muw_match_state_rx_rng_offset(mu_online.match_state);
     *HSD_RandSeedPtr = mu_online.rng_offset;
-#ifndef MU_NO_SLIPPI
     /* asm InitOnlinePlay.asm:148-189: ties are one stock / three minutes.
      * Exit/desync replay retains the host's recovery values. */
     if (mu_online.mode == ONLINE_MODE_RANKED && mu_ranked_set()->tiebreak_num &&
         mu_ranked_set()->last_end_mode != END_LRAS) {
-        u8* info = mu_online.match_state + MSRB_GAME_INFO_BLOCK;
+        u8* info = muw_match_state_rx_game_info_mut(mu_online.match_state);
         put32(info + 0x10, 180);
         for (i = 0; i < 4; ++i) info[0x62 + 0x24*i] = 1;
     }
-#endif
-    mu_replay_apply_game_info(data, mu_online.match_state + MSRB_GAME_INFO_BLOCK);
-#if MU_SQUAD
+    mu_replay_apply_game_info(data, muw_match_state_rx_game_info(mu_online.match_state));
     /* Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026) */
     /* The harness skips gmVsMelee_EnterVs in debug VS. Run its production squad entry
      * after importing match info and before fighters or Game Start are created. */
-    if (mu_online.test && gm_GetCurrentGameMode() == GM_DEBUG_VS && gmSquad_OnlineChosen())
+    if (mu_online.test && gm_GetCurrentGameMode() == GM_DEBUG_VS && (gmSquad_OnlineChosen() || gmSquad_DirectLive()))
         gmSquad_OnEnterVs(data);
     if (gmSquad_OnlineReady()) gmSquad_ApplyLiveStart(data);
-#endif
     /* Teams: the costume follows the team. The match state carries the colour each player picked,
      * and when all four picked the same team the host deals the teams out itself, so the picked
      * colour is the wrong team's for two of them (all four played in red). The console's online code
@@ -1884,7 +2108,7 @@ void mu_online_start_melee(StartMeleeData* data)
         }
     }
     mu_online.start_data = data;
-    delay = mu_online.match_state[MSRB_DELAY_FRAMES];
+    delay = muw_match_state_rx_delay_frames(mu_online.match_state);
     if (delay < MIN_DELAY) {
         delay = MIN_DELAY;
     }
@@ -1901,8 +2125,14 @@ void mu_online_start_melee(StartMeleeData* data)
     HSD_GObj_SetupProc(gobj, sync_rng_proc, 0);
     /* Per-match rules the online codes read: mode, the frozen Stadium choice (the match state's
      * alt stage mode byte; 3.7.0 appends ranked info and bot flags after it), teams, the local port. */
-    mu_online_rules_set(mu_online.mode, mu_online.match_state[MSRB_ALT_STAGE_MODE], data->rules.is_teams,
-                        mu_online.local_index);
+    mu_online_rules_set(mu_online.mode, muw_match_state_rx_alt_stage_mode(mu_online.match_state),
+                        data->rules.is_teams, mu_online.local_index);
+    command_no_reply(MU_CMD_ONLINE_MATCH_BEGIN, NULL, 0);
+    if (mu_rotation_round) {
+        DesyncLocal start = {0};
+        for (i = 0; i < 2; ++i) start.recovery_stocks[i] = data->players[i].stocks;
+        room_update(MU_ROT_START, mu_online.local_index, mu_rotation_hosted ? NULL : &start);
+    }
     mu_online.active = 1;
     mu_online_audio_match_start(mu_online.local_index, mu_online.input_source);
     logf_("online: match starts, local port %d, delay %d, rng offset %08X", mu_online.local_index,
@@ -1910,15 +2140,12 @@ void mu_online_start_melee(StartMeleeData* data)
     /* SendGameInfo (8016E74C, right after InitOnlinePlay): every online match is recorded. */
     mu_replay_online_start(data, mu_online.match_state);
     /* HANDLE_RANKED_MATCH_START: a Ranked game that is not a tiebreak tells the server it starts
-     * (message 20 is game 1). Sent last, since the
-     * reply buffer is the match state the lines above still read. */
+     * (message 20 is game 1). */
     if (mu_online.mode == ONLINE_MODE_RANKED
-#ifndef MU_NO_SLIPPI
         && !mu_ranked_set()->tiebreak_num
-#endif
     ) {
         u8 status = (u8) (online_game_index + 19);
-        command(CMD_REPORT_MATCH_STATUS, &status, 1, mu_online.match_state, NULL);
+        command_no_reply(MU_CMD_REPORT_MATCH_STATUS, &status, 1);
     }
 }
 
@@ -1926,6 +2153,14 @@ void mu_online_start_melee(StartMeleeData* data)
 void mu_online_reset_game_index(void)
 {
     online_game_index = 0;
+}
+
+/* What SendGameInfo records as the game number and the tiebreak number: GPDO_CUR_GAME and
+ * GPDO_TIEBREAK_GAME_NUM, the same two the game report sends (report_game). Read only. */
+void mu_online_record_game_numbers(unsigned int* game, unsigned int* tiebreak)
+{
+    *game = online_game_index;
+    *tiebreak = mu_online.mode == ONLINE_MODE_RANKED ? mu_ranked_set()->tiebreak_num : 0;
 }
 
 /* What Slippi's recording reads from the online state (FlushFrameBuffer, SendGameEnd). */
@@ -1941,12 +2176,8 @@ void mu_online_match_exit(void)
     if (!mu_online.active) {
         return;
     }
-#if MU_SQUAD
     /* Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026) */
     squad_digest_observe(1);
-#else
-#line 1745 /* Preserve ee1088f OFF debug declaration locations. */
-#endif
     mu_online_audio_match_exit();
     mu_online_rules_clear();
     logf_("online: match exit: %d rollbacks (deepest %d frames), %d re-simulated frames",
@@ -1974,6 +2205,9 @@ void mu_online_match_exit(void)
         mu_online.resim = 0;
         mu_online_abi_resim_phase(0);
     }
+    /* Paused LRAS exits immediately, before report_game's rollback window. */
+    if (mu_rotation_round && !mu_online.game_over)
+        room_result(-2, gmVs_GetSceneState());
     mu_online.active = 0;
 }
 
@@ -1984,17 +2218,9 @@ void mu_online_match_exit(void)
  * here, as it would have on its last frame. */
 void mu_online_scene_loop_exit(void)
 {
-    if (mu_online.console_active || mu_online.console_setup) {
-        console_match_exit();
-        return;
-    }
-#if MU_SQUAD
     /* Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026)
      * The terminal body bypasses frame_end; record it before scene teardown. */
     squad_digest_observe(0);
-#else
-#line 1784 /* Preserve ee1088f OFF debug declaration locations. */
-#endif
     if (!mu_online.resim) {
         return;
     }

@@ -1,0 +1,983 @@
+# The byte layouts of the game -> host command channel. THE one definition: both programs use
+# the header generated from this file (mu_wire.gen.h, by tools/gen_wire.py).
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# After an edit: python tools/gen_wire.py        (rewrites mu_wire.gen.h)
+# The quick tier runs:  python tools/gen_wire.py --check   (fails when the header is stale)
+#
+# Rules
+# - Every multi-byte number is big-endian (Slippi's EXI convention, kept for the port's own
+#   commands too).
+# - Fields are laid out in the order written, with no padding. `at` repeats the offset the
+#   generator must arrive at; a wrong `at` stops the generator. Slippi's layouts are fixed by
+#   Slippi 3.7.0: their `at` values are the numbers in Slippi's ASM and must never move.
+# - Types: u8 s8 u16 s16 u32 s32, f32 (carried as its raw bits), bytes (with `size`), or the
+#   name of a [struct.*] table. `count = N` or `count = [N, M]` makes an array.
+# - `size` is the whole message. `min_size` (replies only) is the shortest reply the reader
+#   accepts; the reader treats the missing tail as zero. `open_tail = true` (replies only) means
+#   the writer may append more after `size`.
+# - A payload may also be empty when empty_variant = true. A distinct layout on the same
+#   command byte uses its registry alias and shares_id_with. Its size must distinguish it.
+# - validate_payload = false leaves validation and routing to the feature handler.
+# - [stream.*] is a variable-length record. `str` is a length byte plus ASCII 32..126.
+#   `lstr` is a length byte plus the bytes as they are. `count` says how many times the
+#   caller repeats that step. Numbers in a stream are big-endian.
+# - Renaming or moving a field changes the generated layout fingerprint, MUW_SCHEMA_HASH.
+
+schema = 1
+
+# ---- shared pieces ------------------------------------------------------------------------
+
+[struct.checksum]
+doc = "A frame and the game-state checksum a remote player computed for it."
+fields = [
+  { name = "frame", type = "s32" },
+  { name = "value", type = "u32" },
+]
+
+[struct.report_player]
+doc = "One player's line of the game report (Slippi's RGPB)."
+fields = [
+  { name = "slot_type",      type = "u8" },
+  { name = "stocks",         type = "u8" },
+  { name = "damage_done",    type = "f32" },
+  { name = "synced_stocks",  type = "u8" },
+  { name = "synced_percent", type = "u16" },
+]
+
+[struct.ranked_player]
+doc = "One port's ranked info in the match state (Slippi 3.7.0's RPI)."
+fields = [
+  { name = "rating",             type = "f32" },
+  { name = "update_count",       type = "u32" },
+  { name = "global_placement",   type = "u16" },
+  { name = "regional_placement", type = "u16" },
+  { name = "mmr",                type = "f32" },
+]
+
+[struct.setup_selection]
+fields = [
+  { name = "active", type = "u8", at = 0 },
+  { name = "character", type = "u8", at = 1 },
+  { name = "color", type = "u8", at = 2 },
+]
+
+[struct.setup_choice]
+fields = [
+  { name = "character", type = "u8", at = 0 },
+  { name = "color", type = "u8", at = 1 },
+  { name = "stage_first", type = "u8", at = 2 },
+  { name = "stage_second", type = "u8", at = 3 },
+]
+
+[stream.port_costume_header]
+doc = "Port costume request header, followed by the DAT filename."
+max_bytes = 4
+steps = [
+  { name = "subcommand", type = "u8" },
+  { name = "operation", type = "u8" },
+  { name = "port", type = "u8" },
+  { name = "costume", type = "u8" },
+]
+
+[stream.project_color_mask]
+doc = "The status and mask returned for a project's removed colors."
+max_bytes = 2
+steps = [
+  { name = "status", type = "u8" },
+  { name = "mask", type = "u8" },
+]
+
+# ---- 0xB0: one online frame's pad out, the remote pads back -------------------------------
+
+[command.MU_CMD_ONLINE_INPUTS]
+name = "online_inputs"
+doc = "mu_online.c, each online frame. Slippi's TXB / RXB without the command byte."
+
+[command.MU_CMD_ONLINE_INPUTS.payload]
+size = 27
+fields = [
+  { name = "frame",              type = "s32", at = 0 },
+  { name = "finalized_frame",    type = "s32", at = 4 },
+  { name = "finalized_checksum", type = "u32", at = 8 },
+  { name = "delay",              type = "u8",  at = 12 },
+  { name = "pad",                type = "bytes", size = 12, at = 13, doc = "the local pad, wire form" },
+  { name = "input_source",       type = "u8",  at = 25, doc = "controller port the pad was read from" },
+  { name = "is_leaving",         type = "u8",  at = 26 },
+]
+
+[command.MU_CMD_ONLINE_INPUTS.reply]
+size = 559
+# An active session sends this fixed prefix, followed by optional native early/oldest-pad data.
+# A disconnected session may instead return just the result byte (3).
+open_tail = true
+fields = [
+  { name = "result",             type = "u8",  at = 0, doc = "1 normal, 2 skip, 3 disconnected, 4 advance" },
+  { name = "remote_count",       type = "u8",  at = 1 },
+  { name = "checksums",          type = "checksum", count = 3, at = 2 },
+  { name = "latest_frame",       type = "s32", count = 3, at = 26 },
+  { name = "smallest_latest",    type = "s32", at = 38 },
+  { name = "pads",               type = "bytes", size = 12, count = [3, 7], at = 42, doc = "[remote][frames back]" },
+  { name = "despawn_frame",      type = "s32", count = 3, at = 294 },
+  { name = "predicted_pads",     type = "bytes", size = 12, count = [3, 7], at = 306 },
+  { name = "next_pad_rng_bits",  type = "u8",  at = 558 },
+]
+
+# ---- 0xB1 / 0xB2: rollback snapshots. The channel only carries the frame number. ----------
+
+[command.MU_CMD_CAPTURE_SAVESTATE]
+name = "capture_savestate"
+doc = "mu_online.c: keep a snapshot of this frame. No reply."
+
+[command.MU_CMD_CAPTURE_SAVESTATE.payload]
+size = 32
+fields = [
+  { name = "frame",    type = "s32", at = 0 },
+  { name = "reserved", type = "bytes", size = 28, at = 4, doc = "Unused by the host; the native game sends zeros" },
+]
+
+[command.MU_CMD_LOAD_SAVESTATE]
+name = "load_savestate"
+doc = "mu_online.c: restore the snapshot of this frame."
+
+[command.MU_CMD_LOAD_SAVESTATE.payload]
+size = 32
+fields = [
+  { name = "frame",    type = "s32", at = 0 },
+  { name = "preserve", type = "bytes", size = 28, at = 4, doc = "Slippi's terminated list of address/length pairs; native sends zeros" },
+]
+
+[command.MU_CMD_LOAD_SAVESTATE.reply]
+size = 1
+fields = [
+  { name = "restored", type = "u8", at = 0, doc = "1 restored, 0 the frame is no longer kept" },
+]
+
+# ---- 0xB3: the match state block (Slippi's MSRB) ------------------------------------------
+
+[command.MU_CMD_GET_MATCH_STATE]
+name = "match_state"
+doc = "Polled every frame the online menus are up, and once at match start."
+
+[command.MU_CMD_GET_MATCH_STATE.payload]
+size = 0
+fields = []
+
+[command.MU_CMD_GET_MATCH_STATE.reply]
+size = 1030
+min_size = 962     # Slippi 3.6.4's block: what a --p2p-* session answers
+fields = [
+  { name = "connection_state",    type = "u8",  at = 0 },
+  { name = "local_ready",         type = "u8",  at = 1 },
+  { name = "remote_ready",        type = "u8",  at = 2 },
+  { name = "local_player_index",  type = "u8",  at = 3 },
+  { name = "remote_player_index", type = "u8",  at = 4 },
+  { name = "rng_offset",          type = "u32", at = 5 },
+  { name = "delay_frames",        type = "u8",  at = 9 },
+  { name = "sent_chat_id",        type = "u8",  at = 10 },
+  { name = "chat_id",             type = "u8",  at = 11 },
+  { name = "chat_player_index",   type = "u8",  at = 12 },
+  { name = "rank",                type = "u8",  count = 2, at = 13 },
+  { name = "local_name",          type = "bytes", size = 31, at = 15, doc = "Shift-JIS" },
+  { name = "player_name",         type = "bytes", size = 31, count = 4, at = 46 },
+  { name = "opponent_name",       type = "bytes", size = 31, at = 170 },
+  { name = "connect_code",        type = "bytes", size = 10, count = 4, at = 201 },
+  { name = "uid",                 type = "bytes", size = 29, count = 4, at = 241 },
+  { name = "error_text",          type = "bytes", size = 241, at = 357 },
+  { name = "game_info",           type = "bytes", size = 312, at = 598, doc = "the match block, console layout" },
+  { name = "match_id",            type = "bytes", size = 51, at = 910 },
+  { name = "alt_stage_mode",      type = "u8",  at = 961 },
+  { name = "ranked",              type = "ranked_player", count = 4, at = 962 },
+  { name = "is_bot",              type = "u8",  count = 4, at = 1026 },
+]
+
+# ---- 0xB4 to 0xBC: matchmaking, account status, and chat ---------------------------------
+
+[command.MU_CMD_FIND_OPPONENT]
+name = "find_opponent"
+[command.MU_CMD_FIND_OPPONENT.payload]
+size = 19
+fields = [
+  { name = "mode", type = "u8", at = 0 },
+  { name = "connect_code", type = "bytes", size = 18, at = 1, doc = "Shift-JIS" },
+]
+
+[command.MU_CMD_SET_MATCH_SELECTIONS]
+name = "set_match_selections"
+[command.MU_CMD_SET_MATCH_SELECTIONS.payload]
+size = 9
+fields = [
+  { name = "team", type = "u8", at = 0 },
+  { name = "character", type = "u8", at = 1 },
+  { name = "color", type = "u8", at = 2 },
+  { name = "character_option", type = "u8", at = 3 },
+  { name = "stage", type = "u16", at = 4 },
+  { name = "stage_option", type = "u8", at = 6 },
+  { name = "online_mode", type = "u8", at = 7 },
+  { name = "alt_stage_mode", type = "u8", at = 8 },
+]
+
+[command.MU_CMD_OPEN_LOGIN]
+name = "open_login"
+[command.MU_CMD_OPEN_LOGIN.payload]
+size = 0
+fields = []
+
+[command.MU_CMD_LOGOUT]
+name = "logout"
+[command.MU_CMD_LOGOUT.payload]
+size = 0
+fields = []
+
+[command.MU_CMD_UPDATE_APP]
+name = "update_app"
+[command.MU_CMD_UPDATE_APP.payload]
+size = 0
+fields = []
+
+[command.MU_CMD_GET_ONLINE_STATUS]
+name = "get_online_status"
+[command.MU_CMD_GET_ONLINE_STATUS.payload]
+size = 0
+fields = []
+[command.MU_CMD_GET_ONLINE_STATUS.reply]
+size = 42
+fields = [
+  { name = "app_state", type = "u8", at = 0 },
+  { name = "display_name", type = "bytes", size = 31, at = 1 },
+  { name = "connect_code", type = "bytes", size = 10, at = 32 },
+]
+
+[command.MU_CMD_CLEANUP_CONNECTION]
+name = "cleanup_connection"
+[command.MU_CMD_CLEANUP_CONNECTION.payload]
+size = 1
+empty_variant = true
+fields = [
+  { name = "reason", type = "u8", at = 0, doc = "1 hold Z, 2 match over, 3 main menu" },
+]
+
+[command.MU_CMD_SEND_CHAT_MESSAGE]
+name = "send_chat_message"
+[command.MU_CMD_SEND_CHAT_MESSAGE.payload]
+size = 2
+fields = [
+  { name = "message_id", type = "u8", at = 0 },
+  { name = "reserved", type = "u8", at = 1 },
+]
+
+[command.MU_CMD_GET_NEW_SEED]
+name = "get_new_seed"
+[command.MU_CMD_GET_NEW_SEED.payload]
+size = 0
+fields = []
+[command.MU_CMD_GET_NEW_SEED.reply]
+size = 4
+fields = [{ name = "seed", type = "u32", at = 0 }]
+
+# ---- 0xBD: the finished game (Slippi's RGB) -----------------------------------------------
+
+[command.MU_CMD_REPORT_GAME]
+name = "report_game"
+doc = "mu_online.c, once per finished online game. No reply."
+
+[command.MU_CMD_REPORT_GAME.payload]
+size = 368
+fields = [
+  { name = "online_mode",      type = "u8",  at = 0 },
+  { name = "frame_length",     type = "u32", at = 1 },
+  { name = "game_index",       type = "u32", at = 5 },
+  { name = "tiebreak_index",   type = "u32", at = 9 },
+  { name = "winner",           type = "s8",  at = 13, doc = "-2 desync, -3 disconnect" },
+  { name = "end_method",       type = "u8",  at = 14 },
+  { name = "lras_initiator",   type = "s8",  at = 15 },
+  { name = "synced_timer",     type = "u32", at = 16 },
+  { name = "players",          type = "report_player", count = 4, at = 20 },
+  { name = "game_info",        type = "bytes", size = 312, at = 56 },
+]
+
+# ---- 0xBE to 0xC4: connect-code suggestions and game setup -------------------------------
+
+[command.MU_CMD_FETCH_CODE_SUGGESTION]
+name = "fetch_code_suggestion"
+[command.MU_CMD_FETCH_CODE_SUGGESTION.payload]
+size = 31
+fields = [
+  { name = "input", type = "bytes", size = 24, at = 0 },
+  { name = "length", type = "u8", at = 24 },
+  { name = "index", type = "u32", at = 25 },
+  { name = "scroll", type = "u8", at = 29 },
+  { name = "mode", type = "u8", at = 30 },
+]
+[command.MU_CMD_FETCH_CODE_SUGGESTION.reply]
+size = 30
+fields = [
+  { name = "found", type = "u8", at = 0 },
+  { name = "text", type = "bytes", size = 24, at = 1 },
+  { name = "length", type = "u8", at = 25 },
+  { name = "index", type = "u32", at = 26 },
+]
+
+[command.MU_CMD_OVERWRITE_SELECTIONS]
+name = "overwrite_selections"
+[command.MU_CMD_OVERWRITE_SELECTIONS.payload]
+size = 14
+fields = [
+  { name = "stage", type = "u16", at = 0 },
+  { name = "players", type = "setup_selection", count = 4, at = 2 },
+]
+
+[command.MU_CMD_GP_COMPLETE_STEP]
+name = "gp_complete_step"
+[command.MU_CMD_GP_COMPLETE_STEP.payload]
+size = 5
+fields = [
+  { name = "step", type = "u8", at = 0 },
+  { name = "choice", type = "setup_choice", at = 1 },
+]
+
+[command.MU_CMD_GP_FETCH_STEP]
+name = "gp_fetch_step"
+[command.MU_CMD_GP_FETCH_STEP.payload]
+size = 1
+fields = [{ name = "step", type = "u8", at = 0 }]
+[command.MU_CMD_GP_FETCH_STEP.reply]
+size = 6
+fields = [
+  { name = "present", type = "u8", at = 0 },
+  { name = "reserved", type = "u8", at = 1 },
+  { name = "choice", type = "setup_choice", at = 2 },
+]
+
+[command.MU_CMD_REPORT_SET_COMPLETE]
+name = "report_set_complete"
+[command.MU_CMD_REPORT_SET_COMPLETE.payload]
+size = 1
+fields = [{ name = "abnormal", type = "u8", at = 0 }]
+
+[command.MU_CMD_GET_PLAYER_SETTINGS]
+name = "get_player_settings"
+[command.MU_CMD_GET_PLAYER_SETTINGS.payload]
+size = 0
+fields = []
+[command.MU_CMD_GET_PLAYER_SETTINGS.reply]
+size = 3264
+fields = [
+  { name = "chat_phrase", type = "bytes", size = 51, count = [4, 16], at = 0 },
+]
+
+[command.MU_CMD_REPORT_MATCH_STATUS]
+name = "report_match_status"
+[command.MU_CMD_REPORT_MATCH_STATUS.payload]
+size = 1
+fields = [{ name = "status", type = "u8", at = 0 }]
+
+# ---- 0xD5 to 0xD8: delay and music -------------------------------------------------------
+
+[command.MU_CMD_GET_DELAY]
+name = "get_delay"
+[command.MU_CMD_GET_DELAY.payload]
+size = 0
+fields = []
+[command.MU_CMD_GET_DELAY.reply]
+size = 2
+fields = [
+  { name = "active", type = "u8", at = 0 },
+  { name = "delay", type = "u8", at = 1 },
+]
+
+# Music commands are routed by the host's feature-gated jukebox dispatcher.
+[command.MU_CMD_MUSIC_PLAY]
+name = "music_play"
+validate_payload = false
+[command.MU_CMD_MUSIC_PLAY.payload]
+size = 8
+fields = [
+  { name = "offset", type = "u32", at = 0 },
+  { name = "length", type = "u32", at = 4 },
+]
+
+[command.MU_CMD_MUSIC_STOP]
+name = "music_stop"
+validate_payload = false
+[command.MU_CMD_MUSIC_STOP.payload]
+size = 0
+fields = []
+
+[command.MU_CMD_MUSIC_VOLUME]
+name = "music_volume"
+validate_payload = false
+[command.MU_CMD_MUSIC_VOLUME.payload]
+size = 1
+fields = [{ name = "volume", type = "u8", at = 0 }]
+
+# ---- 0xE3 to 0xE5, 0xFA: rank and the two native menu / replay calls ----------------------
+
+[command.MU_CMD_GET_RANK]
+name = "get_rank"
+[command.MU_CMD_GET_RANK.payload]
+size = 0
+fields = []
+[command.MU_CMD_GET_RANK.reply]
+size = 16
+fields = [
+  { name = "flags", type = "u8", at = 0 },
+  { name = "status", type = "u8", at = 1 },
+  { name = "rank", type = "u8", at = 2 },
+  { name = "rating", type = "f32", at = 3 },
+  { name = "update_count", type = "u32", at = 7 },
+  { name = "rating_change", type = "f32", at = 11 },
+  { name = "rank_change", type = "s8", at = 15 },
+]
+
+[command.MU_CMD_FETCH_RANK]
+name = "fetch_rank"
+[command.MU_CMD_FETCH_RANK.payload]
+size = 0
+fields = []
+
+[command.MU_CMD_GET_RANK_VISIBILITY]
+name = "get_rank_visibility"
+[command.MU_CMD_GET_RANK_VISIBILITY.payload]
+size = 0
+fields = []
+[command.MU_CMD_GET_RANK_VISIBILITY.reply]
+size = 1
+fields = [{ name = "mask", type = "u8", at = 0 }]
+
+[command.MU_CMD_NATIVE_MENU_FLAGS]
+name = "native_menu_flags"
+[command.MU_CMD_NATIVE_MENU_FLAGS.payload]
+size = 0
+fields = []
+[command.MU_CMD_NATIVE_MENU_FLAGS.reply]
+size = 1
+fields = [{ name = "flags", type = "u8", at = 0, doc = "bit 3 agent copy, bit 4 local peer, bit 5 rotation rooms, bit 6 hosted" }]
+
+[command.MU_CMD_REPLAY_GATE]
+name = "replay_gate"
+shares_id_with = "MU_CMD_NATIVE_MENU_FLAGS"
+[command.MU_CMD_REPLAY_GATE.payload]
+size = 5
+fields = [
+  { name = "frame", type = "s32", at = 0 },
+  { name = "phase", type = "u8", at = 4, doc = "0 ask, 1 restore" },
+]
+[command.MU_CMD_REPLAY_GATE.reply]
+size = 1
+fields = [{ name = "go_back", type = "u8", at = 0 }]
+
+# ---- Nucleus request opcodes ---------------------------------------------------------------
+
+# The first 14/196 bytes remain the fixed-size loopback frames after the room hello (tools/rotation_lobby.py).
+[command.MU_CMD_ROTATION]
+name = "rotation"
+[command.MU_CMD_ROTATION.payload]
+size = 26
+fields = [
+  { name = "op", type = "u8", at = 0 },
+  { name = "value", type = "u8", at = 1 },
+  { name = "local_code", type = "u16", at = 2 },
+  { name = "round", type = "u32", at = 4 },
+  { name = "stocks", type = "u8", count = 2, at = 8 },
+  { name = "percent", type = "u16", count = 2, at = 10 },
+  { name = "invite", type = "bytes", size = 12, at = 14 },
+]
+[struct.rotation_member]
+fields = [
+  { name = "name", type = "bytes", size = 10, at = 0 },
+  { name = "port", type = "u16", at = 10 },
+  { name = "fighter", type = "u8", at = 12 },
+  { name = "wins", type = "u16", at = 13 },
+  { name = "streak", type = "u16", at = 15 },
+]
+[command.MU_CMD_ROTATION.reply]
+size = 209
+fields = [
+  { name = "local_code", type = "u16", at = 0 },
+  { name = "revision", type = "u32", at = 2 },
+  { name = "round", type = "u32", at = 6 },
+  { name = "phase", type = "u8", at = 10 },
+  { name = "count", type = "u8", at = 11 },
+  { name = "end", type = "u8", at = 12 },
+  { name = "me", type = "u8", at = 13 },
+  { name = "owner", type = "u8", at = 14 },
+  { name = "loser", type = "u8", at = 15 },
+  { name = "length", type = "u8", at = 16 },
+  { name = "games", type = "u8", count = 2, at = 17 },
+  { name = "ready", type = "u8", at = 19 },
+  { name = "stocks", type = "u8", count = 2, at = 20 },
+  { name = "percent", type = "u16", count = 2, at = 22 },
+  { name = "last", type = "u8", at = 26, doc = "winner row plus one, zero for none" },
+  { name = "error", type = "u8", at = 27 },
+  { name = "members", type = "rotation_member", count = 8, at = 28 },
+  { name = "notice", type = "bytes", size = 32, at = 164, doc = "Server result, including names of departed players" },
+  { name = "invite", type = "bytes", size = 12, at = 196 },
+  { name = "handoff", type = "u8", at = 208 },
+]
+
+[command.MU_CMD_LOBBY]
+name = "lobby"
+ops = { status = 0, menu = 1, list = 2, create = 3, cancel = 4, matched = 5, search = 6, ack = 7, entered = 8, join_row = 9 }
+unknown = "empty"
+
+# Reply to Status and Menu. The other operations answer separately.
+[command.MU_CMD_LOBBY.reply]
+size = 80
+fields = [
+  { name = "on", type = "u8", at = 0 },
+  { name = "availability", type = "u8", at = 1 },
+  { name = "phase", type = "u8", at = 2 },
+  { name = "waiting", type = "u8", at = 3 },
+  { name = "flags", type = "u8", at = 4 },
+  { name = "reserved", type = "u8", at = 5, doc = "Former ruleset byte, zero" },
+  { name = "code", type = "bytes", size = 10, at = 6 },
+  { name = "host_name", type = "bytes", size = 16, at = 16 },
+  { name = "message", type = "bytes", size = 48, at = 32 },
+]
+
+[command.MU_CMD_STAGE_SELECT_EXTENSION]
+name = "stage_select"
+validate_payload = false
+op_header = "mu_stage_select_wire.gen.h"
+ops = { list = 0, icon = 1, pick = 2, random = 4, status = 5 }
+unknown = "empty"
+
+# The first byte of every stage-select request and reply is shared by its variants.
+[command.MU_CMD_STAGE_SELECT_EXTENSION.payload]
+size = 1
+fields = [{ name = "op", type = "u8", at = 0 }]
+[command.MU_CMD_STAGE_SELECT_EXTENSION.reply]
+size = 1
+open_tail = true
+fields = [{ name = "ok", type = "u8", at = 0 }]
+
+[struct.stage_select_row]
+fields = [
+  { name = "stage_kind", type = "u8", at = 0 },
+  { name = "status", type = "u8", at = 1 },
+  { name = "name", type = "bytes", size = 40, at = 2 },
+]
+
+[command.MU_CMD_STAGE_SELECT_EXTENSION.variants.list.payload]
+size = 3
+fields = [
+  { name = "op", type = "u8", at = 0 },
+  { name = "online", type = "u8", at = 1 },
+  { name = "first", type = "u8", at = 2 },
+]
+[command.MU_CMD_STAGE_SELECT_EXTENSION.variants.list.reply]
+size = 1851
+min_size = 3
+fields = [
+  { name = "ok", type = "u8", at = 0 },
+  { name = "total", type = "u8", at = 1 },
+  { name = "random", type = "u8", at = 2 },
+  { name = "rows", type = "stage_select_row", count = 44, at = 3 },
+]
+
+[command.MU_CMD_STAGE_SELECT_EXTENSION.variants.icon.payload]
+size = 5
+fields = [
+  { name = "op", type = "u8", at = 0 },
+  { name = "index", type = "u8", at = 1 },
+  { name = "offset", type = "u24", at = 2 },
+]
+[command.MU_CMD_STAGE_SELECT_EXTENSION.variants.icon.reply]
+size = 8
+open_tail = true
+fields = [
+  { name = "ok", type = "u8", at = 0 },
+  { name = "width", type = "u16", at = 1 },
+  { name = "height", type = "u16", at = 3 },
+  { name = "bytes", type = "u24", at = 5 },
+]
+
+[command.MU_CMD_STAGE_SELECT_EXTENSION.variants.pick.payload]
+size = 2
+fields = [
+  { name = "op", type = "u8", at = 0 },
+  { name = "index", type = "u8", at = 1, doc = "0xff clears the selection" },
+]
+[command.MU_CMD_STAGE_SELECT_EXTENSION.variants.pick.reply]
+size = 3
+fields = [
+  { name = "ok", type = "u8", at = 0 },
+  { name = "token", type = "u16", at = 1 },
+]
+[command.MU_CMD_STAGE_SELECT_EXTENSION.variants.pick_refused]
+op = "pick"
+[command.MU_CMD_STAGE_SELECT_EXTENSION.variants.pick_refused.reply]
+size = 2
+fields = [
+  { name = "ok", type = "u8", at = 0 },
+  { name = "status", type = "u8", at = 1 },
+]
+
+[command.MU_CMD_STAGE_SELECT_EXTENSION.variants.random.payload]
+size = 2
+fields = [
+  { name = "op", type = "u8", at = 0 },
+  { name = "enabled", type = "u8", at = 1 },
+]
+[command.MU_CMD_STAGE_SELECT_EXTENSION.variants.random.reply]
+size = 2
+fields = [
+  { name = "ok", type = "u8", at = 0 },
+  { name = "enabled", type = "u8", at = 1 },
+]
+
+[command.MU_CMD_STAGE_SELECT_EXTENSION.variants.status.payload]
+size = 1
+fields = [{ name = "op", type = "u8", at = 0 }]
+[command.MU_CMD_STAGE_SELECT_EXTENSION.variants.status.reply]
+size = 177
+min_size = 1
+open_tail = true
+fields = [
+  { name = "ok", type = "u8", at = 0 },
+  { name = "entries", type = "u8", count = 176, at = 1 },
+]
+
+[command.MU_CMD_CPU_AI]
+name = "cpu_ai"
+ops = { read_choices = 0, set_choice = 1, match_begin = 2 }
+unknown = "empty"
+
+[command.MU_SQUAD_COMMAND]
+name = "squad"
+op_header = "mu_squad_opcodes.gen.h"
+ops = { choose = 0, select = 1, budget_begin = 2, budget_fact = 3, budget_finish = 4, legacy_setup = 5, agent_lineup = 6, replay_match = 8, digest_frame = 9, digest_end = 10, friend = 11, match_setup = 12, direct_lineup = 13 }
+unknown = "reject"
+
+# Sub-command byte first. The numbers are the ones both sides already send.
+[command.MU_CMD_MOD_BROWSER]
+name = "mod_browser"
+validate_payload = false
+ops = { page = 0, download = 1, fighter_names = 2, roster_info = 3, roster_record = 4, roster_picture = 5, plugin_folder = 6, port_costume = 7, menu_enabled = 8, gallery_open = 9, gallery_list = 10, gallery_change = 11, gallery_detail = 12, gallery_picture = 13, gallery_action = 14, skin_list = 15, skin_pick = 16, skin_picture = 17, worn_stock = 18, player_fx = 19, portrait_retake = 20, roster_plugin = 21 }
+unknown = "empty"
+
+# One list row after the 152-byte head. The host writes at most 60 of them.
+[struct.gallery_list_row]
+fields = [
+  { name = "name", type = "bytes", size = 40, at = 0 },
+  { name = "right", type = "bytes", size = 12, at = 40 },
+  { name = "state", type = "u8", at = 52 },
+]
+
+[command.MU_CMD_MOD_BROWSER.variants.gallery_list]
+op = "gallery_list"
+doc = "Gallery list. The head is 152 bytes; each row is 53 more, at most 60."
+[command.MU_CMD_MOD_BROWSER.variants.gallery_list.reply]
+size = 3332
+min_size = 152
+fields = [
+  { name = "status", type = "u8", at = 0 },
+  { name = "cards", type = "u16", at = 1 },
+  { name = "start", type = "u16", at = 3 },
+  { name = "generation", type = "u16", at = 5 },
+  { name = "flags", type = "u8", at = 7 },
+  { name = "filter", type = "bytes", size = 48, at = 8 },
+  { name = "message", type = "bytes", size = 48, at = 56 },
+  { name = "title", type = "bytes", size = 48, at = 104 },
+  { name = "rows", type = "gallery_list_row", count = 60, at = 152 },
+]
+
+# The viewer's card. file_id and confirm are present only on a full reply; 0xFF alone means no card.
+[command.MU_CMD_MOD_BROWSER.variants.gallery_detail]
+op = "gallery_detail"
+[command.MU_CMD_MOD_BROWSER.variants.gallery_detail.reply]
+size = 651
+min_size = 646
+fields = [
+  { name = "status", type = "u8", at = 0 },
+  { name = "picture", type = "u8", at = 1 },
+  { name = "generation", type = "u32", at = 2 },
+  { name = "name", type = "bytes", size = 48, at = 6 },
+  { name = "kind", type = "bytes", size = 48, at = 54 },
+  { name = "author", type = "bytes", size = 48, at = 102 },
+  { name = "downloads", type = "bytes", size = 48, at = 150 },
+  { name = "line", type = "bytes", size = 48, at = 198 },
+  { name = "about", type = "bytes", size = 400, at = 246 },
+  { name = "file_id", type = "u32", at = 646 },
+  { name = "confirm", type = "u8", at = 650 },
+]
+
+# A pack's row: the same picture head, then the post's words. No file id.
+[command.MU_CMD_MOD_BROWSER.variants.gallery_pack]
+op = "gallery_detail"
+[command.MU_CMD_MOD_BROWSER.variants.gallery_pack.reply]
+size = 598
+fields = [
+  { name = "status", type = "u8", at = 0 },
+  { name = "picture", type = "u8", at = 1 },
+  { name = "generation", type = "u32", at = 2 },
+  { name = "name", type = "bytes", size = 48, at = 6 },
+  { name = "author", type = "bytes", size = 48, at = 54 },
+  { name = "downloads", type = "bytes", size = 48, at = 102 },
+  { name = "count", type = "bytes", size = 48, at = 150 },
+  { name = "about", type = "bytes", size = 400, at = 198 },
+]
+
+# The online select's own-pick line, the roster bits, and a greyed-out reason.
+[command.MU_CMD_ONLINE_CONTENT]
+name = "online_content"
+validate_payload = false
+ops = { own_pick = 0, roster_bits = 1, grey_reason = 2 }
+unknown = "empty"
+
+[command.MU_CMD_ONLINE_OPTION]
+name = "online_option"
+doc = "The online option selector shares the 0xDA command byte with the CSS frame formats."
+shares_id_with = "MU_CMD_CSS_FRAME"
+ops = { opponent_skins = 0, items = 1, squad = 2, auto_lcancel = 3, chat = 4, rank_display = 5 }
+unknown = "empty"
+[command.MU_CMD_ONLINE_OPTION.payload]
+size = 2
+fields = [
+  { name = "option", type = "u8", at = 0 },
+  { name = "value", type = "u8", at = 1, doc = "0xFF asks without changing the setting" },
+]
+[command.MU_CMD_ONLINE_OPTION.reply]
+size = 6
+min_size = 2
+fields = [
+  { name = "value", type = "u8", at = 0 },
+  { name = "available", type = "u8", at = 1 },
+  { name = "status", type = "u8", at = 2 },
+  { name = "blocker", type = "u8", at = 3 },
+  { name = "locked", type = "u8", at = 4 },
+  { name = "repeats", type = "u8", at = 5 },
+]
+[command.MU_CMD_ONLINE_OPTION.formats.with_mode.payload]
+size = 3
+fields = [
+  { name = "option", type = "u8", at = 0 },
+  { name = "value", type = "u8", at = 1 },
+  { name = "mode", type = "u8", at = 2 },
+]
+
+# 0xDA. Empty asks for the menu sound. The camera and the hand are other sizes of the same byte.
+[command.MU_CMD_CSS_FRAME]
+name = "css_frame"
+doc = "Character select is on screen. Online options share this command byte."
+[command.MU_CMD_CSS_FRAME.payload]
+size = 0
+fields = []
+[command.MU_CMD_CSS_FRAME.reply]
+size = 1
+fields = [{ name = "sound", type = "u8", at = 0 }]
+[command.MU_CMD_CSS_FRAME.formats.camera.payload]
+size = 52
+doc = "Thirteen big-endian float bits: neutral eye, eye, interest, up, then field of view."
+fields = [
+  { name = "neutral_eye", type = "f32", count = 3, at = 0 },
+  { name = "eye", type = "f32", count = 3, at = 12 },
+  { name = "interest", type = "f32", count = 3, at = 24 },
+  { name = "up", type = "f32", count = 3, at = 36 },
+  { name = "fov", type = "f32", at = 48 },
+]
+[command.MU_CMD_CSS_FRAME.formats.hand.payload]
+size = 5
+fields = [
+  { name = "port", type = "u8", at = 0 },
+  { name = "x", type = "s16", at = 1 },
+  { name = "y", type = "s16", at = 3 },
+]
+
+[command.MU_CMD_CHAT_TICKET]
+name = "chat_ticket"
+doc = "No payload. The reply is the match-ticket revision, big-endian."
+[command.MU_CMD_CHAT_TICKET.payload]
+size = 0
+fields = []
+[command.MU_CMD_CHAT_TICKET.reply]
+size = 4
+fields = [{ name = "revision", type = "u32", at = 0 }]
+
+[command.MU_CMD_ZELDA_AS_SHEIK]
+name = "zelda_as_sheik"
+[command.MU_CMD_ZELDA_AS_SHEIK.payload]
+size = 0
+fields = []
+[command.MU_CMD_ZELDA_AS_SHEIK.reply]
+size = 1
+fields = [{ name = "enabled", type = "u8", at = 0 }]
+
+[command.MU_CMD_BUTTON_LABEL]
+name = "button_label"
+[command.MU_CMD_BUTTON_LABEL.payload]
+size = 3
+fields = [
+  { name = "port", type = "u8", at = 0 },
+  { name = "mask", type = "u16", at = 1 },
+]
+[command.MU_CMD_BUTTON_LABEL.reply]
+size = 15
+min_size = 0
+fields = [{ name = "text", type = "bytes", size = 15, at = 0, doc = "The key name, shorter than 15 when the binding is shorter" }]
+
+# The first byte is the port the game sends. The host routes by fighter and costume.
+[command.MU_CMD_SKIN_CYCLE]
+name = "skin_cycle"
+[command.MU_CMD_SKIN_CYCLE.payload]
+size = 4
+fields = [
+  { name = "port", type = "u8", at = 0, doc = "Sent by the game. The host does not use it." },
+  { name = "fighter", type = "u8", at = 1 },
+  { name = "costume", type = "u8", at = 2 },
+  { name = "next", type = "u8", at = 3, doc = "1 next, 0 previous" },
+]
+[command.MU_CMD_SKIN_CYCLE.reply]
+size = 1
+open_tail = true
+fields = [{ name = "changed", type = "u8", at = 0 }]
+[command.MU_CMD_SKIN_CYCLE.formats.masked.payload]
+size = 5
+fields = [
+  { name = "port", type = "u8", at = 0, doc = "Sent by the game. The host does not use it." },
+  { name = "fighter", type = "u8", at = 1 },
+  { name = "costume", type = "u8", at = 2 },
+  { name = "next", type = "u8", at = 3 },
+  { name = "allowed", type = "u8", at = 4 },
+]
+[command.MU_CMD_SKIN_CYCLE.formats.masked.reply]
+size = 2
+min_size = 1
+open_tail = true
+fields = [
+  { name = "changed", type = "u8", at = 0 },
+  { name = "costume", type = "u8", at = 1 },
+]
+
+[command.MU_CMD_ONLINE_CONTENT.variants.own_pick.payload]
+size = 1
+fields = [{ name = "op", type = "u8", at = 0 }]
+[command.MU_CMD_ONLINE_CONTENT.variants.own_pick.reply]
+size = 61
+min_size = 1
+fields = [
+  { name = "spinner", type = "u8", at = 0 },
+  { name = "text", type = "bytes", size = 60, at = 1 },
+]
+[command.MU_CMD_ONLINE_CONTENT.variants.roster_bits.payload]
+size = 1
+fields = [{ name = "op", type = "u8", at = 0 }]
+[command.MU_CMD_ONLINE_CONTENT.variants.roster_bits.reply]
+size = 13
+fields = [
+  { name = "allowed", type = "u8", at = 0 },
+  { name = "offered", type = "u32", at = 1 },
+  { name = "installed", type = "u32", at = 5 },
+  { name = "selectable", type = "u32", at = 9 },
+]
+[command.MU_CMD_ONLINE_CONTENT.variants.grey_reason.payload]
+size = 2
+fields = [
+  { name = "op", type = "u8", at = 0 },
+  { name = "fighter", type = "u8", at = 1 },
+]
+[command.MU_CMD_ONLINE_CONTENT.variants.grey_reason.reply]
+size = 60
+min_size = 0
+fields = [{ name = "text", type = "bytes", size = 60, at = 0 }]
+
+# ---- Replay coach frame event --------------------------------------------------------------
+
+[command.MU_CMD_FRAME_EVENT]
+name = "frame_event"
+doc = "Replay coach event. The selector values apply to kind at byte 4."
+validate_payload = false
+op_header = "mu_frame_event_kind.gen.h"
+ops = { hit = 1, shield = 2, landing = 3, tech = 4, grab = 5 }
+unknown = "reject"
+
+[command.MU_CMD_FRAME_EVENT.payload]
+size = 22
+fields = [
+  { name = "frame", type = "s32", at = 0 },
+  { name = "kind", type = "u8", at = 4 },
+  { name = "actor", type = "u8", at = 5 },
+  { name = "target", type = "u8", at = 6, doc = "0xff when absent" },
+  { name = "advantage", type = "s8", at = 7 },
+  { name = "move", type = "u16", at = 8 },
+  { name = "lcancel", type = "u8", at = 10 },
+  { name = "to_land", type = "u8", at = 11, doc = "0xff when unknown" },
+  { name = "tilt", type = "s8", at = 12 },
+  { name = "hitlag", type = "u8", at = 13 },
+  { name = "actor_percent", type = "u16", at = 14 },
+  { name = "target_percent", type = "u16", at = 16 },
+  { name = "actor_character", type = "u8", at = 18, doc = "0xff when absent" },
+  { name = "target_character", type = "u8", at = 19, doc = "0xff when absent" },
+  { name = "late", type = "u8", at = 20, doc = "0xff when unknown" },
+  { name = "free_at", type = "u8", at = 21, doc = "0xff when unknown" },
+]
+
+# Installed-fighter record (mod browser sub 4). Variable length: a length byte, then the bytes,
+# for every string. costume_* repeats costume_count times, item_kind repeats item_count times,
+# function is MUW_ROSTER_RECORD_FUNCTION_COUNT words, part is MUW_ROSTER_RECORD_PART_COUNT joints,
+# and ext_b0..ext_b3 repeat ext_count times. The sound tail is a second stream appended after this
+# one. The host drops that tail when the reply would pass the reply limit. A record longer than
+# max_bytes is not served.
+[stream.roster_record]
+doc = "One installed fighter, in the order roster.cpp writes and mu_mex_roster.c reads."
+max_bytes = 4000
+reply_limit = 4096
+steps = [
+  { name = "present", type = "u8" },
+  { name = "name", type = "str" },
+  { name = "fighter_file", type = "str" },
+  { name = "fighter_symbol", type = "str" },
+  { name = "anim_file", type = "str" },
+  { name = "result_file", type = "str" },
+  { name = "effect_file", type = "str" },
+  { name = "effect_symbol", type = "str" },
+  { name = "cap_file", type = "str" },
+  { name = "cap_symbol", type = "str" },
+  { name = "cap_effect_file", type = "str" },
+  { name = "cap_effect_symbol", type = "str" },
+  { name = "demo_result", type = "str" },
+  { name = "demo_intro", type = "str" },
+  { name = "demo_ending", type = "str" },
+  { name = "demo_wait", type = "str" },
+  { name = "actions", type = "u32" },
+  { name = "series", type = "u8" },
+  { name = "wall_jump", type = "u8" },
+  { name = "sound_bank", type = "u8" },
+  { name = "announcer", type = "u32" },
+  { name = "victory", type = "u32" },
+  { name = "result_scale", type = "u32" },
+  { name = "team_red", type = "u8" },
+  { name = "team_blue", type = "u8" },
+  { name = "team_green", type = "u8" },
+  { name = "costume_count", type = "u8" },
+  { name = "costume_file", type = "str", count = "costume_count" },
+  { name = "costume_joint", type = "str", count = "costume_count" },
+  { name = "costume_material", type = "str", count = "costume_count" },
+  { name = "costume_row", type = "u8", count = "costume_count" },
+  { name = "item_count", type = "u8" },
+  { name = "item_kind", type = "u16", count = "item_count" },
+  { name = "function", type = "u32", count = 46 },
+  { name = "two_entry_2", type = "u32" },
+  { name = "joints", type = "u16" },
+  { name = "part", type = "u8", count = 54 },
+  { name = "ext_count", type = "u8" },
+  { name = "ext_b0", type = "u8", count = "ext_count" },
+  { name = "ext_b1", type = "u8", count = "ext_count" },
+  { name = "ext_b2", type = "u8", count = "ext_count" },
+  { name = "ext_b3", type = "u8", count = "ext_count" },
+]
+
+# Appended after the record when the two together fit in the reply limit.
+[stream.roster_sound_tail]
+doc = "The fighter's own bank, or a marker that it keeps its base fighter's bank."
+steps = [
+  { name = "present", type = "u8" },
+  { name = "bank", type = "u8" },
+  { name = "file", type = "lstr" },
+  { name = "samples", type = "u32" },
+  { name = "row", type = "u8", count = 4 },
+  { name = "scripts", type = "u16" },
+  { name = "call", type = "u32" },
+  { name = "fallback", type = "u32" },
+]

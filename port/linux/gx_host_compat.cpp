@@ -1,12 +1,13 @@
 // The GX decoder is shared with the Windows host; only these machine services
 // are needed for native rendering. No translated PPC execution is linked here.
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "host_state_observers.h"
 #include "gx_host_compat.h"
 #include "gx_core.h"
 #include "host_services.h"
 #include "host.h"
-#include "render_observer.h"
-#include "authored_pose.h"
+#include "replay_control.h"
+#include "slippi_online.h"
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
@@ -19,6 +20,7 @@ uint32_t ram_size = linux_host::mem1_bytes;
 uint8_t* game_image = reinterpret_cast<uint8_t*>(linux_host::game_image_base);
 uint32_t game_image_size = 0;
 const double tsc_seconds = 0;
+float (*native_draw_aspect)() = nullptr;
 uint8_t* try_ptr(uint32_t address, uint32_t size) { return linux_host::memory_pointer(address, size); }
 uint8_t* ptr(uint32_t address, uint32_t size) {
   uint8_t* memory = try_ptr(address, size);
@@ -38,12 +40,9 @@ void wr32(uint32_t address, uint32_t value) { auto* p = ptr(address, 4); p[0] = 
 double now_seconds() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 TickTiming& tick_timing() { static TickTiming timing; return timing; }
 void sim_cost_add(int, double) {}
+void request_exit(int code) { linux_host::request_stop(code); }
 // mu_gx.c delivers PE interrupts after draining a FIFO batch. Repeating them here
 // would deliver the same native game's DrawDone/DrawSync completion twice.
-void set_pe_finish_pending() {}
-void set_pe_token_pending(uint16_t) {}
-void note_frame_submitted() {}
-void note_scene_memory() {}
 void current_scene(uint32_t* major, uint32_t* minor, uint32_t* match_frame) {
   MuStatePod state{};
   if (linux_host::state_snapshot(&state)) { *major = state.scene_major; *minor = state.scene; *match_frame = state.match_frame; }
@@ -53,36 +52,36 @@ uint32_t retrace_count() { return linux_host::counters().retraces; }
 void input_last_pads(PadState out[4]) { std::memset(out, 0, sizeof(PadState) * 4); }
 // The lag test ledger (MELEE_LAGTEST_FLASH) is a Windows adapter test (host.cpp): never on here.
 int lagtest_flash_mode() { return 0; }
-int lagtest_flash_report_fill(double* since) { if (since) *since = 0.0; return -1; }
 } // namespace host
 
 namespace ppc {
 std::atomic<uint8_t> g_ram_watched[RAM_WATCH_COUNT]{};
 std::atomic<uint32_t> g_ram_versions[RAM_WATCH_COUNT]{};
 } // namespace ppc
-namespace gx {
-// These observers are for the translated PPC host. Native GX carries its own
-// ownership/identity tokens, and native_pose_bridge handles optional pose data.
-uint64_t observed_draw_identity(uint64_t fallback, uint64_t& generation) { generation = 0; return fallback; }
-void finish_observed_frame() {}
-void set_authored_capture(bool) {}
-bool authored_capture_enabled() { return false; }
-std::shared_ptr<const AuthoredPose> capture_authored_pose() { return {}; }
-void set_owner_tracking(bool) {}
-bool owner_tracking_enabled() { return false; }
-uint8_t observed_owner() { return 0xFF; }
-bool observed_skinned() { return false; }
-uint8_t observed_stage_map() { return 0xFF; }   // native GX tags stage draws itself (token 0xF7)
-#ifndef MELEE_LINUX_UNLOCKED
-AuthoredStats& authored_stats() { static AuthoredStats stats; return stats; }
-#endif
-void settings_guest_options_frame(uint8_t, uint16_t, uint32_t) {}
-} // namespace gx
-namespace replay_control { bool skip_render() { return false; } bool active() { return false; } bool catching_up() { return false; } }   // no replay player in this build
+
+namespace replay_control { // No replay player in the lightweight Linux host.
+bool skip_render() { return false; }
+bool active() { return false; }
+double presentation_period() { return 0.0; }
+double frame_release_time() { return 0.0; }
+bool synchronous_launch() { return false; }
+bool before_launch_start(int32_t) { return false; }
+bool launch_end_frame(int32_t) { return false; }
+int32_t input_frame() { return kNoFrame; }
+void note_drawn_frame(int32_t) {}
+} // namespace replay_control
+
+namespace slippi::online {
+std::shared_ptr<const std::array<std::string, 4>> player_names_for_overlay() { return {}; }
+bool is_online_match() { return false; }
+int local_player_slot() { return 0; }
+uint32_t remote_shield_color(int) { return 0; }
+}
 
 namespace linux_renderer {
 void connect_host() {
   host::game_image_size = linux_host::game_image_size();
-  gx::set_native_owner_source(true);
+  host::native_draw_aspect = linux_host::game_api().draw_aspect;
+  gx::reset_native_render_owners();
 }
 } // namespace linux_renderer

@@ -1,25 +1,40 @@
-// Load the GCC x86-64 game built with -fno-stack-protector.
+// Load the GCC game built with -fno-stack-protector.
 // Linux TLS canary accesses are rejected; executable code is never patched.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "elf_loader.h"
 #include "elf_types.h"
 #include <algorithm>
 #include <cerrno>
+#include <cstdarg>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <map>
 #include <stdexcept>
+#include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
 namespace mac_elf {
 namespace {
-constexpr uintptr_t window_start=0x7f000000, window_end=0x84000000;
-constexpr uintptr_t mem1=0x80000000, image_base=0x82800000;
+#ifdef __aarch64__
+constexpr uintptr_t address_bias=0x7000000000;
+constexpr size_t page=16384;
+constexpr uint16_t machine=183;  // EM_AARCH64
+constexpr uint32_t reloc_absolute=257, reloc_global=1025, reloc_jump=1026, reloc_relative=1027;
+#else
+constexpr uintptr_t address_bias=0;
 constexpr size_t page=4096;
+constexpr uint16_t machine=62;  // EM_X86_64
+constexpr uint32_t reloc_absolute=1, reloc_global=6, reloc_jump=7, reloc_relative=8;
+#endif
+constexpr uintptr_t window_start=address_bias+0x7f000000, window_end=address_bias+0x84000000;
+constexpr uintptr_t mem1=address_bias+0x80000000, image_base=address_bias+0x82800000;
 bool reserved=false;
 int reservation_error=0;
 uintptr_t floor_page(uintptr_t p) { return p & ~(page-1); }
@@ -27,12 +42,25 @@ uintptr_t ceil_page(uintptr_t p) { return (p+page-1) & ~(page-1); }
 void require(bool ok, const std::string& why) { if (!ok) throw std::runtime_error("Mac ELF: "+why); }
 void reserve_early() {
   if (reserved) return;
-  // A hint without MAP_FIXED cannot replace any existing region. Keep the entire
-  // window reserved for process lifetime, including gaps between ELF segments.
+#ifdef __aarch64__
+  // MAP_FIXED can replace another mapping and a plain mmap hint is ignored on
+  // arm64. Mach's fixed allocation without VM_FLAGS_OVERWRITE fails on overlap.
+  mach_vm_address_t address=window_start;
+  if (mach_vm_allocate(mach_task_self(), &address, window_end-window_start, VM_FLAGS_FIXED) != KERN_SUCCESS) {
+    reservation_error=ENOMEM;
+    return;
+  }
+  if (mprotect(reinterpret_cast<void*>(address),window_end-window_start,PROT_NONE)) {
+    reservation_error=errno;
+    mach_vm_deallocate(mach_task_self(),address,window_end-window_start);
+    return;
+  }
+#else
   void* p=mmap(reinterpret_cast<void*>(window_start),window_end-window_start,
                PROT_NONE,MAP_PRIVATE|MAP_ANON,-1,0);
   if (p==MAP_FAILED) { reservation_error=errno; return; }
   if (uintptr_t(p)!=window_start) { munmap(p,window_end-window_start); reservation_error=EEXIST; return; }
+#endif
   reserved=true;
 }
 __attribute__((constructor(101))) void earliest_reservation() { reserve_early(); }
@@ -49,6 +77,14 @@ void map_owned(uintptr_t at, size_t n) {
   require(p!=MAP_FAILED && uintptr_t(p)==at,"fixed mapping failed: "+std::string(std::strerror(errno)));
 }
 struct Import { const char* name; uintptr_t address; };
+#ifdef __aarch64__
+int mac_vformat(void* stream, char* out, size_t size, const char* fmt, const uint64_t* slots) {
+  auto args=reinterpret_cast<va_list>(const_cast<uint64_t*>(slots));
+  if (stream) return std::vfprintf(stream == reinterpret_cast<void*>(1) ? stdout : static_cast<FILE*>(stream),fmt,args);
+  if (size==static_cast<size_t>(-1)) return std::vsprintf(out,fmt,args);
+  return std::vsnprintf(out,size,fmt,args);
+}
+#endif
 #define IMPORT(f) {#f,reinterpret_cast<uintptr_t>(&::f)}
 uintptr_t import(const char* name) {
   require(std::strcmp(name,"__stack_chk_fail") != 0,
@@ -59,16 +95,19 @@ uintptr_t import(const char* name) {
   // so no Linux FILE layout is ever inspected (the structs themselves differ).
   // long/size_t are 64-bit on both; strtoul and printf widths therefore agree.
   static const Import table[]={
-    IMPORT(printf), IMPORT(sprintf), IMPORT(strtoul),
+#ifndef __aarch64__
+    IMPORT(printf), IMPORT(sprintf), IMPORT(vsprintf), IMPORT(vsnprintf), IMPORT(fprintf), IMPORT(snprintf),
+#endif
+    IMPORT(strtoul), IMPORT(strtoll), IMPORT(time), IMPORT(localtime_r),
     {"strchr",reinterpret_cast<uintptr_t>(static_cast<char*(*)(char*,int)>(&::strchr))},
-    IMPORT(strlen), IMPORT(memcmp), IMPORT(vsprintf), IMPORT(strncmp), IMPORT(strncpy),
-    IMPORT(memset), IMPORT(vsnprintf), IMPORT(memcpy), IMPORT(strcpy), IMPORT(fclose),
+    IMPORT(strlen), IMPORT(memcmp), IMPORT(strncmp), IMPORT(strncpy),
+    IMPORT(memset), IMPORT(memcpy), IMPORT(strcpy), IMPORT(fclose),
     {"strrchr",reinterpret_cast<uintptr_t>(static_cast<char*(*)(char*,int)>(&::strrchr))},
     {"memchr",reinterpret_cast<uintptr_t>(static_cast<void*(*)(void*,int,size_t)>(&::memchr))},
     IMPORT(fflush), IMPORT(fopen), IMPORT(getenv), IMPORT(fabsf), IMPORT(strcmp),
-    IMPORT(fprintf), IMPORT(atoi),
+    IMPORT(atoi),
     {"fabs",reinterpret_cast<uintptr_t>(static_cast<double(*)(double)>(&::fabs))},
-    IMPORT(snprintf), IMPORT(memmove),
+    IMPORT(memmove), IMPORT(malloc), IMPORT(calloc), IMPORT(free), IMPORT(strcat),
     IMPORT(sqrtf), IMPORT(fwrite)
   };
   // fabs[f] is exact sign-bit clearing; sqrtf is IEEE single precision on x86.
@@ -81,7 +120,7 @@ uintptr_t import(const char* name) {
 
 bool reserve_window(std::string* error) {
   if (reserved) return true;
-  if (error) *error="cannot reserve 0x7f000000..0x84000000 without replacing mappings: "+std::string(std::strerror(reservation_error));
+  if (error) *error="cannot reserve the game memory window: "+std::string(std::strerror(reservation_error));
   return false;
 }
 bool activate_mem1(std::string* error) {
@@ -109,8 +148,8 @@ bool Image::load(const std::string& path, std::string* error) {
     input.seekg(0); input.read(reinterpret_cast<char*>(file.data()),file.size());
     require(bool(input),"short ELF read");
     Ehdr eh; std::memcpy(&eh,file.data(),sizeof eh);
-    require(!std::memcmp(eh.ident,"\177ELF\2\1\1",7) && eh.type==3 && eh.machine==62 && eh.version==1,
-            "expected little-endian x86-64 ET_DYN");
+    require(!std::memcmp(eh.ident,"\177ELF\2\1\1",7) && eh.type==3 && eh.machine==machine && eh.version==1,
+            "expected a little-endian ELF shared library for this CPU");
     require(eh.ehsize==sizeof(Ehdr) && eh.phentsize==sizeof(Phdr) && eh.phnum>0 && eh.phnum<100 &&
             eh.phoff<=file.size() && uint64_t(eh.phnum)*sizeof(Phdr)<=file.size()-eh.phoff,"invalid program headers");
     std::vector<Phdr> headers(eh.phnum);
@@ -131,6 +170,7 @@ bool Image::load(const std::string& path, std::string* error) {
       size_=std::max(size_,uint32_t(p.vaddr+p.memsz-image_base));
     }
     size_t canary_sites=0;
+#ifndef __aarch64__
     for (const auto& p:headers) if (p.type==PT_LOAD && (p.flags&PF_X)) {
       const auto* code=file.data()+p.offset;
       for (size_t i=0;i+8<=p.filesz;++i) {
@@ -148,6 +188,7 @@ bool Image::load(const std::string& path, std::string* error) {
     }
     require(canary_sites==0,"found "+std::to_string(canary_sites)+
             " Linux %fs:0x28 stack canary sites; rebuild melee_game.so with -fno-stack-protector (no code patching)");
+#endif
     require(dynamic && !pages.empty() && std::min_element(pages.begin(),pages.end())->first==image_base,"missing image base or PT_DYNAMIC");
     for (const auto& p:headers) if (p.type==PT_LOAD) {
       map_owned(floor_page(p.vaddr),ceil_page(p.vaddr+p.memsz)-floor_page(p.vaddr));
@@ -228,7 +269,10 @@ bool Image::load(const std::string& path, std::string* error) {
       require((s.info&15)!=6 && (s.info&15)!=10,"TLS/IFUNC symbols unsupported");
       // Zero-size linker markers such as __bss_end__ may sit exactly at a segment's end.
       if (s.shndx) { require(s.shndx!=0xfff1 && valid(s.value,s.size),std::string("invalid defined symbol ")+n); resolved[i]=s.value; }
-      else if ((s.info>>4)==2) { resolved[i]=0; ++weak; } // All undefined weak symbols, including __cxa_finalize, are absent.
+#ifdef __aarch64__
+      else if (!std::strcmp(n,"mu_mac_vformat")) { resolved[i]=reinterpret_cast<uintptr_t>(&mac_vformat); ++strong; }
+#endif
+      else if ((s.info>>4)==2) { resolved[i]=0; ++weak; }
       else { resolved[i]=import(n); ++strong; }
     }
     size_t relocations=0;
@@ -241,9 +285,10 @@ bool Image::load(const std::string& path, std::string* error) {
         require(valid(r.offset,8,PF_W) && sym<symbol_count_,"invalid relocation target/symbol");
         uint64_t value;
         switch(type) {
-          case 8: require(sym==0,"RELATIVE with symbol"); value=uint64_t(r.addend); break; // load bias is zero
-          case 1: value=resolved[sym]+r.addend; break;
-          case 6: case 7: require(r.addend==0,"GLOB_DAT/JUMP_SLOT addend"); value=resolved[sym]; break;
+          case reloc_relative: require(sym==0,"RELATIVE with symbol"); value=uint64_t(r.addend); break;
+          case reloc_absolute: value=resolved[sym]+r.addend; break;
+          case reloc_global:
+          case reloc_jump: require(r.addend==0,"GLOB_DAT/JUMP_SLOT addend"); value=resolved[sym]; break;
           default: require(false,"unsupported relocation type "+std::to_string(type)); value=0;
         }
         std::memcpy(reinterpret_cast<void*>(r.offset),&value,8); ++relocations;
@@ -254,6 +299,7 @@ bool Image::load(const std::string& path, std::string* error) {
     for (const auto& p:headers) if (p.type==PT_LOAD) {
       const int prot=((p.flags&PF_R)?PROT_READ:0)|((p.flags&PF_W)?PROT_WRITE:0)|((p.flags&PF_X)?PROT_EXEC:0);
       protect(floor_page(p.vaddr),ceil_page(p.vaddr+p.memsz)-floor_page(p.vaddr),prot);
+      if (p.flags&PF_X) sys_icache_invalidate(reinterpret_cast<void*>(p.vaddr),p.filesz);
       std::fprintf(stderr,"Mac layout: PT_LOAD 0x%llx..0x%llx %c%c%c\n",p.vaddr,p.vaddr+p.memsz,(p.flags&PF_R)?'r':'-',(p.flags&PF_W)?'w':'-',(p.flags&PF_X)?'x':'-');
     }
     std::fprintf(stderr,"Mac layout: image 0x%lx..0x%lx\n",image_base,image_base+size_);

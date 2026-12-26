@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstddef>
 
@@ -47,5 +48,18 @@ extern std::array<GCBindings, 4> g_gc_bindings;
 extern std::array<PadBindings, 4> g_ds4_bindings;
 extern std::array<PadBindings, 4> g_swpro_bindings;
 extern std::array<HidBindings, 4> g_hid_bindings;
+// Per HID pad: its sticks read the other way round (HID_INVERT_*), set in Controls > Box layouts. A box
+// whose firmware reports a direction reversed is fixed there without a binding (sticks have none).
+enum : uint8_t { HID_INVERT_STICK_X = 1, HID_INVERT_STICK_Y = 2, HID_INVERT_CSTICK_X = 4, HID_INVERT_CSTICK_Y = 8 };
+inline std::array<std::atomic<uint8_t>, 4> g_hid_stick_invert{};
+
+enum : uint8_t {
+  HID_ROLE_STICK_X, HID_ROLE_STICK_Y, HID_ROLE_CSTICK_X, HID_ROLE_CSTICK_Y,
+  HID_ROLE_TRIGGER_L, HID_ROLE_TRIGGER_R, HID_ROLE_COUNT
+};
+constexpr uint8_t kHidAxisAuto = 0xFF;
+using HidAxisRoles = std::array<uint8_t, HID_ROLE_COUNT>;
+constexpr HidAxisRoles kHidAutomaticAxes = {
+    kHidAxisAuto, kHidAxisAuto, kHidAxisAuto, kHidAxisAuto, kHidAxisAuto, kHidAxisAuto};
 
 }  // namespace host

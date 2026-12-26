@@ -79,6 +79,9 @@ std::vector<Event> scan(Slippi::SlippiGame& game) {
   std::array<Track, 4> tracks;
   const int32_t last = game.GetLatestIndex();
   for (int32_t f = Slippi::GAME_FIRST_FRAME; f <= last; ++f) {
+    // The last frame number is the file's own word: a file whose frames stop before it (damaged,
+    // cut short or made that way) ends at its first missing frame. GetFrame throws for one.
+    if (!game.DoesFrameExist(f)) break;
     Slippi::FrameData* fd = game.GetFrame(f);
     if (!fd) continue;
     // The game's tracker sees a frame's result at the next frame's input read: its frame number.

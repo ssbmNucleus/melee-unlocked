@@ -20,6 +20,7 @@ enum { GmVsMode_Training, GM_MENU = 1 };
 static int gm_804D68C0, returned_to_menu;
 static s8 selected_human, selected_cpu;
 static u8 selected_color;
+static unsigned int removed_colors;
 #define PAD_STACK(n)
 #define MU_NATIVE 1
 static CSSData* gm_GetGameModeStateExitData(GameModeState* state) { return &state->css; }
@@ -30,6 +31,7 @@ static void gm_801B0730(CSSData* css, s8* kind, void* unused, u8* color, u8* tag
 static void gm_801B07E8_layer(CSSData* css, s8* kind, void* unused, s8* color, s8* tag, void* level)
 { (void)css; (void)unused; (void)tag; (void)level; *kind = selected_cpu; *color = 0; }
 static u8 gm_GetNumCostumesForCKind(int kind) { return kind >= 0 && kind < 26 ? 5 : 0; }
+static unsigned int mu_css_project_removed(int kind, int colors) { (void)kind; (void)colors; return removed_colors; }
 static void OSReport(const char* format, ...) { (void)format; }
 static __typeof__(preload)* lbDvd_GetPreloadCacheScene(void) { return &preload; }
 static void lbDvd_80018254(void) {}
@@ -61,6 +63,12 @@ int main(void)
             }
         }
     }
+    selected_human = 7;
+    selected_cpu = -1;
+    selected_color = 3;
+    removed_colors = 0x15;   /* only slots 1 and 3 are available */
+    gm_801B1C24(&state);
+    assert(main_data.modes.table[0].start.players[1].color == 1);
     state.css.pending_scene_change = 2;
     gm_801B1C24(&state);
     assert(returned_to_menu == GM_MENU);

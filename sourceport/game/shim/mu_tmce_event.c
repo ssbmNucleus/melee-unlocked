@@ -4,7 +4,7 @@
  * in the decomp's types. Each function here is called from the decomp statement its patch address
  * lands on, and only while mu_tmce_active() (see mu_tmce_event.h for the call sites). The event
  * data itself (names, CSS type, allowed characters...) comes from TM-CE's own C, the eventMenu
- * module (tmce/src/events.c, exports prefixed tmce_eventMenu_).
+ * module (upstream src/events.c, exports prefixed tmce_eventMenu_).
  *
  * TM-CE: Training Mode - Community Edition, by UnclePunch and the TM-CE contributors. */
 #include <dolphin/os.h>
@@ -65,10 +65,19 @@ static inline int ev_id(void)
     return ev_data()->unk_535;
 }
 
-/* TM-CE keeps its event CSS choices where the training mode keeps its own (MemcardData + 0xD10) */
+/* TM-CE keeps its event CSS choices where the training mode keeps its own (MemcardData + 0xD10).
+ * That is the console's TM-CE save; here it is the player's Melee save, where it is the Training
+ * mode's last characters. Training Mode keeps its own copy instead (for the session), starting from
+ * the Training mode's choices, and never writes the save's. */
 static inline VsModeData* ev_backup(void)
 {
-    return &gmMainLib_804D3EE0->modes.table[GmVsMode_Training];
+    static VsModeData backup;
+    static int seeded;
+    if (!seeded) {
+        backup = gmMainLib_804D3EE0->modes.table[GmVsMode_Training];
+        seeded = 1;
+    }
+    return &backup;
 }
 
 /* ============================================================================================
@@ -196,9 +205,11 @@ void mu_tmce_ev_css_exit_sss(void)
 int mu_tmce_ev_enter_vs(StartMeleeData* md, int event_id, struct gm_804D6900_t** level_slot)
 {
     int page = mu_tmce_event_page();
+    const char* module = tmce_eventMenu_GetEventFile(page, event_id);
 
-    if (tmce_eventMenu_GetEventFile(page, event_id) != NULL) {
+    if (module != NULL) {
         tmce_eventMenu_EventInit(page, event_id, md);
+        OSReport("[tmce] starting drill %s\n", module);
         return 1;
     }
     mu_tmce_legacy_enter_vs(md, page, event_id, level_slot);

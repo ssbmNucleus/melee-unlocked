@@ -1,0 +1,136 @@
+{
+  "mexft/mexft_plugins.c": {
+    "reply[0]": 2
+  },
+  "shim/mu_audio.c": {
+    "payload[0]": 1,
+    "payload[1]": 1,
+    "payload[2]": 1,
+    "payload[3]": 1,
+    "payload[4]": 1,
+    "payload[5]": 1,
+    "payload[6]": 1,
+    "payload[7]": 1
+  },
+  "shim/mu_content.c": {
+    "payload[0]": 3,
+    "payload[1]": 1,
+    "payload[2]": 1,
+    "response[0]": 5,
+    "response[1]": 1,
+    "response[2]": 1,
+    "response[3]": 1
+  },
+  "shim/mu_cpu_ai.c": {
+    "host_reply[0]": 1,
+    "host_reply[1]": 1,
+    "host_reply[2]": 1,
+    "host_reply[3]": 1,
+    "payload[0]": 2,
+    "payload[1]": 2,
+    "payload[2]": 2,
+    "payload[3]": 1,
+    "payload[4]": 1
+  },
+  "shim/mu_css_skins.c": {
+    "payload[0]": 2,
+    "payload[1]": 3,
+    "payload[2]": 4,
+    "payload[3]": 3,
+    "payload[4]": 2,
+    "payload[9]": 1,
+    "reply[0]": 6,
+    "reply[1]": 4,
+    "reply[2]": 2,
+    "reply[3]": 2,
+    "reply[4]": 2,
+    "reply[5]": 2,
+    "reply[6]": 1,
+    "reply[7]": 1
+  },
+  "shim/mu_lab.c": {
+    "payload[0]": 1,
+    "payload[1]": 1,
+    "payload[2]": 1,
+    "payload[3]": 1,
+    "payload[4]": 1
+  },
+  "shim/mu_lobby_list.c": {
+    "reply[0]": 3
+  },
+  "shim/mu_mex_roster.c": {
+    "payload[0]": 2,
+    "payload[1]": 2,
+    "payload[2]": 1,
+    "payload[3]": 1,
+    "payload[4]": 1,
+    "payload[5]": 1,
+    "payload[6]": 1
+  },
+  "shim/mu_mod_browser.c": {
+    "payload[0]": 2,
+    "payload[1]": 2,
+    "payload[2]": 2,
+    "payload[3]": 2,
+    "payload[4]": 2,
+    "payload[5]": 1,
+    "response[0]": 4,
+    "response[4]": 1,
+    "response[5]": 1,
+    "response[6]": 1,
+    "response[7]": 2
+  },
+  "shim/mu_mods_gallery.c": {
+    "mu_mods_reply[0]": 1
+  },
+  "shim/mu_mods_gallery_viewer.c": {
+    "mu_mods_reply[0]": 3
+  },
+  "shim/mu_mods_host.c": {
+    "mu_mods_reply[0]": 2
+  },
+  "shim/mu_mods_menu.c": {
+    "host_reply[0]": 1,
+    "host_reply[1]": 1
+  },
+  "shim/mu_online.c": {
+    "payload[0]": 1
+  },
+  "shim/mu_online_options.c": {
+    "reply[0]": 2
+  },
+  "shim/mu_practice_cpu.c": {
+    "payload[0]": 1,
+    "payload[1]": 1,
+    "payload[2]": 1,
+    "response[0]": 1
+  },
+  "shim/mu_ranked_setup_model.c": {
+    "response[0]": 1,
+    "response[1]": 1
+  },
+  "shim/mu_ranked_setup_online.c": {
+    "response[0]": 2,
+    "response[1]": 1
+  },
+  "shim/mu_replay_abi.c": {
+    "reply[0]": 1
+  },
+  "shim/mu_replay_defend.c": {
+    "response[0]": 1
+  },
+  "shim/mu_slippi_css.c": {
+    "reply[16]": 1,
+    "reply[64]": 1
+  },
+  "shim/mu_slippi_menu.c": {
+    "reply[0]": 4
+  },
+  "shim/mu_squad_online.c": {
+    "payload[1]": 4,
+    "reply[0]": 1,
+    "reply[1]": 1,
+    "reply[2]": 3,
+    "reply[5]": 2
+  }
+}

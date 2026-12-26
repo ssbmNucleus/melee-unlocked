@@ -1,22 +1,6 @@
-/* The Lossless adapter's Melee lag test, natively (the launch the host starts with --lag-test).
- *
- * The adapter's manager app sets up Slippi Dolphin with a fixed list of Gecko codes, boots vanilla
- * NTSC 1.02, and lets the adapter take over: a 10-second rumble when the character select loads
- * tells it the game is ready, it plays its own input sequence into a Dream Land match, then holds X
- * (the background turns white) and A (black) while its photodiode, held beside Dream Land, times
- * the change. This file is that list in C, for the codes that patch game code (the Static Recomp
- * runs the list itself through the console's Gecko handler):
- *
- *   044D4A08 00000004  Enable Develop Mode              gm/gmmain.c (DbLevel, assert skipped)
- *   0415FE84 48000014  Skip debug level assert [Fizzi]  gm/gmmain.c
- *   041BFA20 38600002  Boot to CSS                      gm/gmboot.c
- *   043D4A48.. 043D4A78 rules and stage list            mu_lag_test_default_rules
- *   C22668B0           Rumble upon loading the CSS      mu_lag_test_css_enter (mn/mncharsel.c)
- *   0622873C           X white / A black background     mu_lag_test_visual_effects (db/dbeffect.c)
- *
- * The rest of the list (unlock everything, skip the memory card prompt, faster character select
- * load) is already in the General Codes this game runs (mu_gecko.c). Nothing here runs unless the
- * host started the lag test; it is offline only. */
+/* Lossless adapter Melee lag test (`--lag-test`, offline only): native C implementation of the
+ * adapter manager's Develop Mode, Boot-to-CSS, Dream Land rules, 10 s CSS-load rumble, and X-white /
+ * A-black background hooks. */
 #include <melee/cm/camera.h>
 #include <melee/db/db.h>
 #include <dolphin/os.h>
@@ -32,9 +16,7 @@ extern struct GamePrefs gmMainLib_DefaultGamePrefs;
 
 int mu_lag_test(void)
 {
-    int mu_console_active(void);
     static int state = -1;
-    if (mu_console_active()) return 0;
     if (state < 0) {
         state = getenv("MELEE_LAG_TEST") != NULL;
         if (state) {

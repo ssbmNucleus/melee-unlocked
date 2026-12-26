@@ -13,9 +13,14 @@
  * Chat (SlippiCSS.dat) lives in mu_slippi_chat.c: it reads this table's MSRB and slpCSS and sets
  * the chat-window byte through the accessors at the end of this file.
  */
+#include "mu_slippi_stage_select.h"
+#include "mu_slippi_character_select.h"
+#include "mu_slippi_chat.h"
 #include <string.h>
+#include <mu_wire_calls.h>
 #include <dolphin/dvd.h>
 #include <melee/gm/gm_1601.h>
+#include <mu_roster_limits.h>
 #include <melee/gm/gm_1A36.h>
 #include <melee/gm/gmmain_lib.h>
 #include <melee/gm/gmscene.h>
@@ -36,20 +41,21 @@
 #include <sysdolphin/baselib/mobj.h>
 #include <sysdolphin/baselib/sislib.h>
 #include <mu_native.h>
+#include "mu_rotation.h"
 #include <mu_test_env.h>
-#if MU_SQUAD
-/* Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026) */
-#include "mu_squad.h"
-/* shim/mu_squad_css.c (included by mncharsel.c): the online door's coin pick and lineup. */
-int gmSquad_CssPreview(u8* coin_ck, u8* coin_color, GmSquadMember out[GMSQUAD_SIZE]);
-#endif
 #include <mu_ranked.h>
-#ifdef MELEE_DOUBLES
-#include <mu_doubles_game.h>
-#endif
-
+#include <mu_rank_badge.h>
+#include <mu_lobby_list.h>
+#include <mu_commands.h>
+#include <mu_wire.gen.h>
+#include <mu_training_queue.h>
+#include "mu_ranked_day.h"
+#include "mu_squad.h"   /* Squad Strike in Direct: this player's lineup for the pick preview */
 extern char mnNameNew_CurrentNameText[];
-
+/* The online select's Options bar and menu (shim/mu_online_options.c). */
+int mu_online_options_busy(void);
+void mu_online_options_leave(void);
+void mu_poll_replay_save_notice(int main_menu);
 enum {
     SB_RAND = -2,   /* stage behavior: random */
     SB_NOTSEL = -1, /* stage behavior: use the opponent's */
@@ -58,13 +64,7 @@ enum {
     FRAME_MAX = 2 * SPINNER_TRANSITION_FRAMES,
 };
 
-/* slpCSS symbol (Online.s "slpCSS Symbol Structure"). */
-typedef struct SlpCss {
-    DISC_PTR(void) chat_select;
-    DISC_PTR(void) chat_msg;
-    DISC_PTR(HSD_MatAnimJoint) mode;
-    DISC_PTR(void) connect_help;
-} DISC_STRUCT SlpCss;
+#include <mu_slippi_css_data.h>
 
 /* The CSS data table (CSSDT). A new, zeroed one per CSS scene load, as SceneLoadCSS allocates. */
 static struct {
@@ -78,8 +78,10 @@ static struct {
     u8 z_hold_timer;
     u8 chat_window_opened; /* set by the chat window (mu_slippi_chat.c) */
     u8 team_idx;
-    u8 doubles_searched; /* the 4-peer Doubles search went out on this CSS visit */
-    u8 doubles_connected; /* ... and its match room connected on this visit */
+    u8 training_refusal_frames;
+    char training_refusal[64];
+    long long ranked_day_checked_at;
+    char ranked_day_line[MU_RANKED_DAY_LINE_SIZE];
 } dt;
 
 /* mncharsel.c state the codes read through r13 (addresses of its statics). */
@@ -107,19 +109,7 @@ static const char spinner_done_str[3] = { (char) 0x81, 0x7C, 0 };
  * (mu_friends4_css.inc), never this 1-door one. */
 int mu_slippi_css_online(void)
 {
-    return mu_slippi_menus_enabled() && mu_slippi_on_online_css() && !mu_lobby_css();
-}
-
-/* YouGame Doubles on the 4-peer route: the home's match on this Teams character select. The room owns
- * the team (the toggle is locked), there is no code entry and no stage select: the search starts on
- * entry and every game locks in a random stage, which the room's seed turns into a doubles stage. */
-static int doubles_teams(void)
-{
-#ifdef MELEE_DOUBLES
-    return mu_slippi_state()->mode == MU_SLP_MODE_TEAMS && mu_doubles_teams_css();
-#else
-    return 0;
-#endif
+    return mu_slippi_menus_enabled() && mu_slippi_on_online_css();
 }
 
 int mu_slippi_css_teams(void)
@@ -140,9 +130,6 @@ int mu_slippi_css_team_idx(void)
 /* InitTeamToggleButton: the data table and the injection's own byte (kept across CSS loads). */
 void mu_slippi_css_set_team_idx(int team)
 {
-    if (doubles_teams()) {
-        return;   /* the room's team; the toggle stays where the room put it */
-    }
     dt.team_idx = (u8) team;
     mu_slippi_state()->team_idx = (u8) team;
 }
@@ -171,39 +158,19 @@ void mu_slippi_css_enter(CSSData** css, u8* chosen, s8* port, u8* request, s8* n
     name_entry_port = name_port;
     single_menu = menu_root;
 
-    if (st->mode == MU_SLP_MODE_RANKED) {
-        u8 screen = 3; /* E6: a new Ranked CSS visit, one mpRank read for this screen. */
-        mu_slippi_cmd(0xE6, &screen, 1, NULL, 0, NULL);
-    }
-
     /* FN_InitBuffers: nothing to allocate natively. CSS data table zeroed. */
     memset(&dt, 0, sizeof dt);
+    dt.ranked_day_checked_at = -1;
 
     /* The injection byte starts at 1 (red) and only ever holds 1-3. */
     if (st->team_idx == 0) {
         st->team_idx = 1;
     }
-#ifdef MELEE_DOUBLES
-    if (doubles_teams() && mu_doubles_teams_team() >= 0) {
-        st->team_idx = (u8) (mu_doubles_teams_team() + 1);   /* red 1 = team 0, blue 2 = team 1 */
-    }
-#endif
     if (st->mode == MU_SLP_MODE_TEAMS) {
         dt.team_idx = st->team_idx;
     }
 
-    /* SlippiCSS_gui.dat (Slippi 3.7.0's name for slpCSS.dat), symbol slpCSS. The host's
-     * system-file layer serves it; a host that still serves only the old name gets that file. Without
-     * either the mode title keeps the CSS's own texture instead of taking the game down. */
-    {
-        const char* name = DVDConvertPathToEntrynum("SlippiCSS_gui.dat") >= 0 ? "SlippiCSS_gui.dat"
-                           : DVDConvertPathToEntrynum("slpCSS.dat") >= 0    ? "slpCSS.dat"
-                                                                            : NULL;
-        if (name != NULL) {
-            HSD_Archive* ar = lbArchive_LoadArchive(name);
-            dt.slpcss = ar != NULL ? HSD_ArchiveGetPublicAddress(ar, "slpCSS") : NULL;
-        }
-    }
+    dt.slpcss = mu_rank_badge_load_css();
     mu_slippi_sss_set_slpcss(dt.slpcss);   /* name entry's connect help */
 }
 
@@ -215,25 +182,10 @@ void mu_slippi_css_poll(void)
     dt.msrb = *mu_slippi_match_state();
 }
 
-/* An arena room (host slippi_arena) counts the new pairings it starts; 0 outside a room. */
 int mu_online_abi_command(unsigned int command, const unsigned char* payload, unsigned int size,
                           unsigned char* response, unsigned int capacity, unsigned int* response_size);
-#define CMD_ARENA_PAIRING 0xDD /* upstream 0xED: MU_PICK_PREVIEW_COMMAND in this build */
-static u32 arena_pairing(int* test_room, int* in_room)
-{
-    static unsigned char reply[4096];   /* the host's minimum response capacity */
-    unsigned int got = 0;
-    *test_room = 0;
-    *in_room = 0;
-    if (mu_online_abi_command(CMD_ARENA_PAIRING, NULL, 0, reply, sizeof reply, &got) != 0 || got < 4) {
-        return 0;
-    }
-    *test_room = got >= 5 && (reply[4] & 1) != 0;   /* the host locked in a random stage itself */
-    *in_room = got >= 5 && (reply[4] & 2) != 0;     /* the player is in a room now (the count outlives it) */
-    return (u32) reply[0] << 24 | (u32) reply[1] << 16 | (u32) reply[2] << 8 | reply[3];
-}
 
-#define CMD_CSS_FRAME 0xDA /* upstream 0xEC: MU_SQUAD_COMMAND in this build */
+/* MU_CMD_CSS_FRAME (mu_commands.h): upstream 0xEC: MU_SQUAD_COMMAND in this build */
 /* The menu camera (mn_8022BA1C, every menu frame): the eye before the C-stick turns it, then the
  * camera it turned to. The character select frame hands both to the host, which turns the easter
  * egg's faces with the picture. Reads only: the camera is not changed. */
@@ -241,15 +193,6 @@ static struct {
     int ok;                /* a camera after the turn this frame (and its eye before it) */
     float cam[13];         /* eye before, eye, interest, up, vertical field of view (degrees) */
 } mu_menu_cam;
-
-/* The menu camera's eye before the C-stick turned it this frame (mu_menu_camera above). */
-int mu_menu_camera_neutral_eye(float out[3])
-{
-    out[0] = mu_menu_cam.cam[0];
-    out[1] = mu_menu_cam.cam[1];
-    out[2] = mu_menu_cam.cam[2];
-    return out[0] != 0.0f || out[1] != 0.0f || out[2] != 0.0f;
-}
 
 void mu_menu_camera(HSD_CObj* cobj, int tilted)
 {
@@ -285,105 +228,82 @@ void mu_menu_camera(HSD_CObj* cobj, int tilted)
  * character select is on screen (its easter egg lives only there, drawn by the host, never in a
  * match), with the menu camera when there is one, and plays the menu sound the host asks for. Local
  * only: nothing in the match changes. */
-void mu_css_frame(void)
+static void css_camera_payload(unsigned char out[MUW_CSS_FRAME_CAMERA_TX_SIZE])
 {
-    static unsigned char reply[4096];   /* the host's minimum response capacity */
-    unsigned int got = 0;
-    const int with_camera = mu_menu_cam.ok;
-    if (mu_online_abi_command(CMD_CSS_FRAME, with_camera ? (const unsigned char*) mu_menu_cam.cam : NULL,
-                              with_camera ? (unsigned int) sizeof mu_menu_cam.cam : 0, reply, sizeof reply, &got) == 0 &&
-        got >= 1 && reply[0] != 0) {
-        lbAudioAx_80024030(reply[0]);
+    int i;
+    for (i = 0; i < 13; i++) {
+        unsigned int bits;
+        memcpy(&bits, &mu_menu_cam.cam[i], sizeof bits);
+        if (i < 3) muw_css_frame_camera_tx_set_neutral_eye(out, (unsigned) i, bits);
+        else if (i < 6) muw_css_frame_camera_tx_set_eye(out, (unsigned) (i - 3), bits);
+        else if (i < 9) muw_css_frame_camera_tx_set_interest(out, (unsigned) (i - 6), bits);
+        else if (i < 12) muw_css_frame_camera_tx_set_up(out, (unsigned) (i - 9), bits);
+        else muw_css_frame_camera_tx_set_fov(out, bits);
     }
 }
 
-#define CMD_ZELDA_AS_SHEIK 0xDE /* upstream 0xE6: CMD_YOUGAME_FRIENDS_MENU in this build */
+void mu_css_frame(void)
+{
+    unsigned char camera[MUW_CSS_FRAME_CAMERA_TX_SIZE];
+    unsigned char sound = 0;
+    unsigned int got = 0;
+    const int with_camera = mu_menu_cam.ok;
+    if (with_camera) css_camera_payload(camera);
+    if (muw_call_css_frame(with_camera ? camera : NULL, with_camera ? MUW_CSS_FRAME_CAMERA_TX_SIZE : 0,
+                           &sound, &got) == 0 && got >= 1 && sound != 0) {
+        lbAudioAx_80024030(sound);
+    }
+    mu_poll_replay_save_notice(0);
+}
+
 /* Player_SetPlayerCharacter and the rogueMelee run: a human's Zelda starts as Sheik when the player
  * asked for it. The host answers 0 online and during replay playback. */
 int mu_human_zelda_as_sheik(void)
 {
-    static unsigned char reply[4096];   /* the host's minimum response capacity */
-    unsigned int got = 0;
-    return mu_online_abi_command(CMD_ZELDA_AS_SHEIK, NULL, 0, reply, sizeof reply, &got) == 0 && got >= 1 && reply[0] != 0;
+    return muw_call_zelda_as_sheik();
 }
 
-#define CMD_BUTTON_LABEL 0xDF
 /* The key a keyboard player presses for a GameCube button (HSD_PAD_Z, HSD_PAD_B), for the prompts
  * below: the keyboard's Z key is the pad's A and E is its Z, so "Hold Z to disconnect" sent keyboard
  * players to the wrong key (11-18). The host answers from the live key bindings, only for a port the
  * keyboard feeds; 0 leaves `out` alone and the prompt keeps the GameCube name. */
 int mu_host_button_label(int port, unsigned button_mask, char* out, int n)
 {
-    static unsigned char reply[4096];   /* the host's minimum response capacity */
-    unsigned char payload[3];
+    unsigned char payload[MUW_BUTTON_LABEL_TX_SIZE];
     unsigned int got = 0;
     if (out == NULL || n < 2 || port < 0 || port > 3) return 0;
-    payload[0] = (unsigned char) port;
-    payload[1] = (unsigned char) (button_mask >> 8);
-    payload[2] = (unsigned char) button_mask;
-    if (mu_online_abi_command(CMD_BUTTON_LABEL, payload, sizeof payload, reply, sizeof reply, &got) != 0 ||
-        got == 0 || got >= (unsigned int) n)
+    muw_button_label_tx_set_port(payload, (unsigned) port);
+    muw_button_label_tx_set_mask(payload, button_mask);
+    if (muw_call_button_label(payload, (unsigned char*) out, (unsigned) n, &got) != 0)
         return 0;
-    memcpy(out, reply, got);
     out[got] = 0;
     return 1;
 }
 
-#define CMD_ARENA_HAND 0xDB /* upstream 0xEF: CMD_YOUGAME_MENU in this build */
-/* mnCharSel_CursorThink, after the hand moved: the online CSS's own player's hand goes to the host
- * (x, y as the screen's units, 0.1 steps) when it moved, for an arena room's side panels: a hand
- * pushed against the left or right edge goes into that panel. The fifth byte is the select's mode
- * (MU_SLP_MODE_*): Ranked and Unranked show no rooms panel. */
+/* mnCharSel_CursorThink, after the hand moved: every character select's hands go to the host (x, y as
+ * the screen's units, 0.1 steps) when they moved, for the easter egg's face. */
 void mu_slippi_css_hand(int port, float x, float y)
 {
-    static int last = 0x7FFFFFFF;
-    static int last_mode = -1;
-    static unsigned char reply[4096];
-    unsigned char payload[5];
-    int mode;
     unsigned int got = 0;
-    int ix, iy, packed, moved;
+    int ix, iy, packed;
 
     ix = (int) (x * 10.0f);
     iy = (int) (y * 10.0f);
     packed = (ix & 0xFFFF) << 16 | (iy & 0xFFFF);
-    moved = 0;
     if (port >= 0 && port < 4) {
         /* Every hand on every character select, when it moved: the easter egg's face can be taken
          * hold of. The host only looks at it while the face is out. */
         static int last_any[4] = { 0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF };
         if (packed != last_any[port]) {
-            unsigned char any[5];
-            moved = 1;
+            unsigned char any[MUW_CSS_FRAME_HAND_TX_SIZE];
             last_any[port] = packed;
-            any[0] = (unsigned char) port;
-            any[1] = (unsigned char) (ix >> 8);
-            any[2] = (unsigned char) ix;
-            any[3] = (unsigned char) (iy >> 8);
-            any[4] = (unsigned char) iy;
+            muw_css_frame_hand_tx_set_port(any, (unsigned) port);
+            muw_css_frame_hand_tx_set_x(any, ix);
+            muw_css_frame_hand_tx_set_y(any, iy);
             /* The character select frame command with five bytes: a hand (the port, x, y). */
-            mu_online_abi_command(CMD_CSS_FRAME, any, sizeof any, reply, sizeof reply, &got);
-            got = 0;
+            muw_call_css_frame(any, MUW_CSS_FRAME_HAND_TX_SIZE, NULL, &got);
         }
     }
-    /* The local player's hand: the controlled port's, or the one that moves. A controller in port 2
-     * drives the online select's cursor while the controlled port stays 0, so the check on the port
-     * alone never reported that player's hand and no room panel ever showed for them (0.9.201). */
-    if (!mu_slippi_css_online() || ctrl_port == NULL || (port != *ctrl_port && !moved)) {
-        return;
-    }
-    mode = mu_slippi_state()->mode;
-    if (packed == last && mode == last_mode) {   /* a new select's mode goes out even where the hand stayed */
-        return;
-    }
-    last = packed;
-    last_mode = mode;
-    payload[0] = (unsigned char) (ix >> 8);
-    payload[1] = (unsigned char) ix;
-    payload[2] = (unsigned char) (iy >> 8);
-    payload[3] = (unsigned char) iy;
-    payload[4] = (unsigned char) mode;
-    mu_online_abi_command(CMD_ARENA_HAND, payload, sizeof payload, reply, sizeof reply, &got);
 }
 
 /* ---- HandleInputsOnCSS helpers ---- */
@@ -412,79 +332,18 @@ static void load_code_entry(void)
     *scene_request = 4;
 }
 
-/* The stage the loser already picked: the asm reads the u16 at +0x1E of the VS data's match struct
- * (gmMainLib_804D3EE0 + 1424 + 8), in the console's byte order. */
-static int picked_stage(void)
-{
-    const u8* b = (const u8*) &gmVsMelee_GetVsData()->start.rules;
-    return (b[0x1E] << 8) | b[0x1F];
-}
-
-static int test_skip_code_entry;   /* tests only: MELEE_TEST_ARENA_PRESS_START below */
-
-/* Shared by the hint and input path so the screen never advertises a dead Z. */
-static int mu_slippi_practice_available(void)
-{
-#if defined(YOUGAME_RANKED_BRANCH) && YOUGAME_RANKED_BRANCH
-    return mu_slippi_state()->mode == MU_SLP_MODE_RANKED && mu_slippi_ranked_available() &&
-           dt.msrb.connection_state == MU_SLP_MM_IDLE && !mu_online_p2p_menus() &&
-           !dt.chat_window_opened && char_chosen && *char_chosen && gm_801A4BB8() &&
-           mu_ranked_practice_allowed();
-#else
-    return 0;
-#endif
-}
-
-#if MU_SQUAD
-/* Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026)
- * START with fewer than four fighters. Between picks the coin is back in the hand, so the vanilla
- * CSS clears its ready flag and the START paths below stop before lock-in, which is where the
- * refusal is explained: explain it here instead. */
-static void squad_start_refused(void)
-{
-    GmSquadMember lineup[GMSQUAD_SIZE];
-    u8 ck, color;
-    int count;
-    if (!gmSquad_OnlineLive(mu_slippi_state()->mode)) return;
-    count = gmSquad_CssPreview(&ck, &color, lineup);
-    if (count == GMSQUAD_SIZE) return;
-    gmSquad_OnlineNeedLineup(count);
-    lbAudioAx_80024030(3);
-}
-#endif
+extern int mu_slippi_sss_latest_stage(void);
 
 /* HandleInputsOnCSS at fn_80262F44's `mnCharSel_804D6CF2 == 0 && START` test (only called when
  * mnCharSel_804D6CF2 == 0). Returns 1 when both players are ready: the caller continues into the
  * vanilla START path. */
+unsigned int mu_css_skins_ready(unsigned int request, int allowed);
+
 int mu_slippi_css_inputs(unsigned int trigger)
 {
     MuSlippiMenuState* st = mu_slippi_state();
     const MuMatchState* m = &dt.msrb;
     u8 prev, cur;
-
-    mu_slippi_sss_report_pick(*char_chosen != 0);   /* an arena room's portraits */
-
-    /* Tests (MELEE_TEST_ARENA_PRESS_START=1, an arena test room that does not lock its fighters in):
-     * a connected fighter not locked in presses Start once a second, as a player locks in; a member
-     * not connected (watching the room's match) presses Start every five seconds, as a waiting player
-     * does. The connect-code entry that press opens is skipped (test_skip_code_entry). */
-    {
-        static int press = -1;
-        static u32 tick;
-        if (press < 0) {
-            press = mu_test_getenv("MELEE_TEST_ARENA_PRESS_START") != NULL;
-        }
-        tick++;
-        if (press && (st->mode == MU_SLP_MODE_DIRECT || st->mode == MU_SLP_MODE_TEAMS)) {
-            if (m->connection_state == MU_SLP_MM_CONNECTION_SUCCESS && m->local_ready == 0 && tick % 60 == 0) {
-                trigger |= HSD_PAD_START;
-            } else if (m->connection_state == MU_SLP_MM_IDLE && tick % 300 == 0) {
-                trigger |= HSD_PAD_START;
-                test_skip_code_entry = 1;
-                OSReport("arena test: Start pressed while not connected\n");
-            }
-        }
-    }
 
     /* Sounds: lock-in 1 -> 0 "back"; ANY -> ERROR "error"; CONNECTED -> ANY "back". */
     prev = dt.prev_lock_in;
@@ -503,61 +362,32 @@ int mu_slippi_css_inputs(unsigned int trigger)
         }
     }
 
-    /* Y is unused in searching/error states. Read only the existing mapped pad edge. */
-    if ((trigger & HSD_PAD_Y) && !(trigger & HSD_PAD_Z) &&
-        (m->connection_state == MU_SLP_MM_MATCHMAKING || m->connection_state == MU_SLP_MM_ERROR)) {
-        u8 action = 1;
-        mu_slippi_cmd(0xE7, &action, 1, NULL, 0, NULL);
+    if (mu_rotation_round && (m->connection_state == MU_SLP_MM_IDLE ||
+        m->connection_state == MU_SLP_MM_ERROR || !mu_rotation_connected())) {
+        *scene_request = 2;
         return 0;
     }
 
     switch (m->connection_state) {
     case MU_SLP_MM_IDLE:
-        if (doubles_teams()) {
-            /* Join the match room once per visit, before the pick, so all four arrive in time. */
-            if (!dt.doubles_searched && !dt.chat_window_opened && gm_801A4BB8() != 0) {
-                dt.doubles_searched = 1;
-                st->is_winner = MU_SLP_WINNER_NULL;
-                st->chose_stage = 0;
-                mu_slippi_sss_find_match();
-            }
-            return 0;
-        }
         if (mu_online_p2p_menus()) {
             /* A peer-to-peer session has its opponent already: no search and no connect-code
              * entry. Its host never reports this state; a reply that could not be read does. */
+            mu_css_skins_ready(0, 0);
             return 0;
         }
-#if defined(YOUGAME_RANKED_BRANCH) && YOUGAME_RANKED_BRANCH
-        /* Same lock-in path as search, with the CPU bridge installed first.
-         * The host must acknowledge the local entry before any B5/B4 is sent. */
-        if (mu_slippi_practice_available() && (trigger & HSD_PAD_Z)) {
-            if (mu_ranked_practice_control(MU_YG_PRACTICE_START)) {
-                st->is_winner = MU_SLP_WINNER_NULL;
-                st->chose_stage = 0;
-                lock_in_and_search(SB_RAND);
-            }
+        if (dt.chat_window_opened || gm_801A4BB8() == 0) {
+            mu_css_skins_ready(0, 0);
             return 0;
         }
-#endif
-        if (dt.chat_window_opened || !(trigger & HSD_PAD_START) || gm_801A4BB8() == 0) {
+        if (!mu_css_skins_ready(trigger & HSD_PAD_START, *char_chosen != 0)) {
             return 0;
         }
         st->is_winner = MU_SLP_WINNER_NULL;
         st->chose_stage = 0;
         if (*char_chosen == 0) {
-#if MU_SQUAD
-            squad_start_refused();
-#endif
             return 0;
         }
-#if defined(YOUGAME_RANKED_BRANCH) && YOUGAME_RANKED_BRANCH
-        if (st->mode == MU_SLP_MODE_RANKED) {
-            /* Returning from a practice reveal: restore the real backend before
-             * the ordinary Ranked B5/B4, without changing its matchmaking path. */
-            mu_ranked_practice_control(MU_YG_PRACTICE_STOP);
-        }
-#endif
         switch (st->mode) {
         case MU_SLP_MODE_RANKED:
         case MU_SLP_MODE_UNRANKED:
@@ -566,8 +396,9 @@ int mu_slippi_css_inputs(unsigned int trigger)
             break;
         case MU_SLP_MODE_DIRECT:
         case MU_SLP_MODE_TEAMS:
-            if (test_skip_code_entry) {
-                test_skip_code_entry = 0;
+            /* A lobby's code (shim/mu_lobby_list.c): typed in for the player, the search as ever. */
+            if (st->mode == MU_SLP_MODE_TEAMS && mu_lobby_css_search()) {
+                lock_in_and_search(SB_RAND);
                 break;
             }
             load_code_entry();
@@ -580,17 +411,27 @@ int mu_slippi_css_inputs(unsigned int trigger)
     case MU_SLP_MM_INITIALIZING:
     case MU_SLP_MM_MATCHMAKING:
     case MU_SLP_MM_OPPONENT_CONNECTING:
+        if (!mu_rotation_round && (trigger & HSD_PAD_Y) && !(trigger & HSD_PAD_Z) &&
+            mu_training_queue_can_keep(st->mode, m->connection_state)) {
+            if (mu_training_queue_keep(st->mode, dt.training_refusal, sizeof dt.training_refusal)) {
+                lbAudioAx_80024030(1);
+                return 0;
+            }
+            if (dt.training_refusal[0]) {
+                dt.training_refusal_frames = 180;
+                lbAudioAx_80024030(3);
+            }
+        }
+        /* fall through */
     case MU_SLP_MM_ERROR:
+        mu_css_skins_ready(0, 0);
         /* An error also clears on A or B: the keyboard's Z key is the pad's A (E is Z), so a keyboard
          * player pressing the "Z" the screen names was stuck there until the game was killed (11-17). */
         if ((trigger & HSD_PAD_Z) ||
             (m->connection_state == MU_SLP_MM_ERROR && (trigger & (HSD_PAD_A | HSD_PAD_B)))) {
+            /* Z on a lobby's search also closes or leaves the lobby (shim/mu_lobby_list.c). */
+            if ((trigger & HSD_PAD_Z) && m->connection_state != MU_SLP_MM_ERROR) mu_lobby_css_cancel();
             mu_slippi_cleanup_connections();
-        }
-        /* A YouGame row while YouGame is on an older release: Start restarts in that release (the
-         * host answers only when it made the offer). */
-        if ((trigger & HSD_PAD_START) && mu_slippi_yougame_pick()) {
-            mu_slippi_yougame_restart_older();
         }
         return 0;
 
@@ -598,60 +439,29 @@ int mu_slippi_css_inputs(unsigned int trigger)
         break;
 
     default:
+        mu_css_skins_ready(0, 0);
         return 0;
     }
 
-    /* Connected: hold Z to disconnect. */
-    if ((u32) gm_GetButtonsPressed((u8) *ctrl_port) & HSD_PAD_Z) {
+    /* Connected: hold Z to disconnect. Not while the Options menu has the controller (it reads the
+     * game's buttons, which the menu does not take). */
+    if (!mu_online_options_busy() && ((u32) gm_GetButtonsPressed((u8) *ctrl_port) & HSD_PAD_Z)) {
         dt.z_hold_timer++;
         if (dt.z_hold_timer > DISCONNECT_HOLD_DELAY) {
             u8 reason = 1;   /* Same Slippi cleanup command, with the native CSS's Z reason. */
             dt.z_hold_timer = 0;
-            mu_slippi_cmd(0xBA, &reason, 1, NULL, 0, NULL);
+            mu_slippi_cmd(MU_CMD_CLEANUP_CONNECTION, &reason, 1, NULL, 0, NULL);
             return 0;
         }
     } else {
         dt.z_hold_timer = 0;
     }
 
-    /* An arena room's new pairing: two friends the room put together have no previous winner,
-     * so the first game's stage goes to player 1, as in a peer-to-peer session. A rematch of the
-     * same pair keeps the usual winner and loser. */
-    if ((st->mode == MU_SLP_MODE_DIRECT || st->mode == MU_SLP_MODE_TEAMS) &&
-        m->connection_state == MU_SLP_MM_CONNECTION_SUCCESS) {
-        static u32 arena_seen;
-        int test_room = 0, in_room = 0;
-        const u32 pairing = arena_pairing(&test_room, &in_room);
-        /* Only a player still to lock in can be sent to pick: one who locked in with the search
-         * (Direct's code entry) already has a stage in the match setup, and a loser's mark would
-         * send them to a stage select whose lock-in starts a new search. */
-        if (pairing != 0 && pairing != arena_seen) {
-            arena_seen = pairing;
-            if (m->local_ready == 0) {
-                st->is_winner = m->local_index == 0 ? MU_SLP_WINNER_LOST : MU_SLP_WINNER_WON;
-                st->chose_stage = 0;
-            }
-            OSReport("arena: new pairing %u, local index %d, %s the first stage\n", (unsigned) pairing, (int) m->local_index,
-                     m->local_ready != 0 ? "already locked in for" : m->local_index == 0 ? "picks" : "waits for");
-        }
-        if (in_room && st->is_winner == MU_SLP_WINNER_NULL && m->local_ready == 0) {
-            /* In a room nobody may be left with neither winner nor loser: Start would do nothing
-             * (the console stalls). Decided as a new pairing is. */
-            st->is_winner = m->local_index == 0 ? MU_SLP_WINNER_LOST : MU_SLP_WINNER_WON;
-            st->chose_stage = 0;
-            OSReport("arena: no winner or loser on record, local index %d %s the stage\n", (int) m->local_index,
-                     m->local_index == 0 ? "picks" : "waits for");
-        }
-        if (test_room && st->is_winner == MU_SLP_WINNER_LOST) {
-            st->chose_stage = 1;   /* a test room: nobody is there to pick, the host's random stage stands */
-        }
-    }
-
     /* A peer-to-peer session's first game: the stage is picked, never drawn. The player in slot 0
      * (the one who sent the request) picks it on the stage select screen, exactly as the loser of
      * a game picks the next one, and the other player locks in without a stage. Decided here, once
      * the two are connected and the slots are known; later games follow winner and loser. */
-    if (mu_online_p2p_menus() && st->is_winner == MU_SLP_WINNER_NULL &&
+    if ((mu_online_p2p_menus() || mu_rotation_round) && st->is_winner == MU_SLP_WINNER_NULL &&
         m->connection_state == MU_SLP_MM_CONNECTION_SUCCESS)
     {
         st->is_winner = m->local_index == 0 ? MU_SLP_WINNER_LOST : MU_SLP_WINNER_WON;
@@ -659,30 +469,18 @@ int mu_slippi_css_inputs(unsigned int trigger)
     }
 
     if (m->local_ready == 0) {
-        int advance = (trigger & HSD_PAD_START) != 0;
-        if (!advance && (st->mode == MU_SLP_MODE_DIRECT || st->mode == MU_SLP_MODE_TEAMS) &&
-            st->is_winner == MU_SLP_WINNER_LOST && st->chose_stage == 1)
-        {
-            advance = 1;
-        }
-#if MU_SQUAD
-        if ((trigger & HSD_PAD_START) && *char_chosen == 0 && gm_801A4BB8() != 0) {
-            squad_start_refused();
-        }
-#endif
-        if (advance && *char_chosen != 0 && gm_801A4BB8() != 0 && doubles_teams()) {
-            tx_lock_in(SB_RAND);   /* every game: the room's seed picks the stage */
-        } else if (advance && *char_chosen != 0 && gm_801A4BB8() != 0) {
+        const int stage_chosen = (st->mode == MU_SLP_MODE_DIRECT || st->mode == MU_SLP_MODE_TEAMS) &&
+                                 st->is_winner == MU_SLP_WINNER_LOST && st->chose_stage == 1;
+        const int allowed = *char_chosen != 0 && gm_801A4BB8() != 0;
+        const unsigned int ready = mu_css_skins_ready(stage_chosen ? HSD_PAD_START : trigger & HSD_PAD_START, allowed);
+        if (allowed && ready) {
             switch (st->mode) {
             case MU_SLP_MODE_UNRANKED:
             case MU_SLP_MODE_PARTY:
                 tx_lock_in(SB_RAND);
                 break;
             case MU_SLP_MODE_RANKED:
-                /* YouGame's Ranked v1: the next game of the set locks in as Unranked does (a random
-                 * legal stage). Without the host's Ranked the console stalls, as below. The
-                 * launcher's YouGame Ranked row (split layout) is the host's Ranked too. */
-                if (mu_slippi_ranked_available() || mu_slippi_yougame_pick()) {
+                if (mu_slippi_ranked_available()) {
                     tx_lock_in(SB_RAND);
                 }
                 break;
@@ -690,7 +488,7 @@ int mu_slippi_css_inputs(unsigned int trigger)
             case MU_SLP_MODE_TEAMS:
                 if (st->is_winner == MU_SLP_WINNER_LOST) {
                     if (st->chose_stage != 0) {
-                        tx_lock_in(picked_stage());
+                        tx_lock_in(mu_slippi_sss_latest_stage());
                     } else {
                         /* Teams bit for the doubles FoD rule, then leave for the SSS. */
                         CSSData* css = *css_ptr;
@@ -701,6 +499,9 @@ int mu_slippi_css_inputs(unsigned int trigger)
                     }
                 } else if (st->is_winner == MU_SLP_WINNER_WON) {
                     tx_lock_in(SB_NOTSEL);
+                } else if (st->is_winner == MU_SLP_WINNER_NULL) {
+                    /* The first search was started in Training, before any character was locked. */
+                    tx_lock_in(SB_RAND);
                 }
                 /* any other value stalls on the console (b 0x0) */
                 break;
@@ -708,10 +509,14 @@ int mu_slippi_css_inputs(unsigned int trigger)
                 break;   /* Ranked: the console stalls (b 0x0) */
             }
         }
+    } else {
+        mu_css_skins_ready(0, 0);
     }
 
     /* Both ready: start. Reads the table's MSRB, which the B5 above did not refresh. */
-    return (m->local_ready & m->remote_ready) != 0;
+    if (!(m->local_ready && m->remote_ready)) return 0;
+    mu_online_options_leave();
+    return 1;
 }
 
 /* PreventA/BPressCharUnselect: no unselect while chat is open or locked in. */
@@ -757,23 +562,6 @@ static int create_subtext(HSD_Text* t, const GXColor* color, f32 scale, f32 x, f
     HSD_SisLib_803A74F0(t, idx, &c);
     HSD_SisLib_803A70A0(t, idx, (char*) "");
     return idx;
-}
-
-/* The required-update answers: the server's ("Getting the latest version. ...") and the game's own
- * (yougame::update::kMessage, "Updating to the latest version. ..."). */
-static int update_words(const char* s)
-{
-    return s != NULL && (strncmp(s, "Getting the latest version", 26) == 0 ||
-                         strncmp(s, "Updating to the latest version", 30) == 0);
-}
-
-/* The host's Unranked note (MU_YG_SUB_UNRANKED_NOTE): the opponent's leave ended this side's session.
- * An older host answers nothing, so no note. */
-static int unranked_opponent_left(void)
-{
-    MuYgU8 sub = MU_YG_SUB_UNRANKED_NOTE, left = 0;
-    unsigned int got = 0;
-    return mu_slippi_cmd(MU_YG_COMMAND, &sub, 1, &left, 1, &got) == 0 && got == 1 && left == 1;
 }
 
 static void set_text(int idx, const char* s)
@@ -857,36 +645,24 @@ enum {
     ST_RANK_OPPONENT = 15,
 };
 
-/* RankInfo owns the standing, opponent and game-owned score below this title.
- * Keep the host query below: it starts the existing per-CSS YouGame mpRank read. */
-/* The header names the service first, as the menu's rows do (owner, 11-18): "YouGame Unranked",
- * "Slippi Direct". A Both pick reads "Both" until an opponent is found, then the service that won. */
-static const char* header_service(u8 conn)
-{
-    const int pick = mu_slippi_pick_service();
-    if (pick == 2) {
-        if (conn == MU_SLP_MM_OPPONENT_CONNECTING || conn == MU_SLP_MM_CONNECTION_SUCCESS) {
-            const int won = mu_slippi_match_service();
-            if (won == 1) return "Slippi";
-            if (won == 2) return "YouGame";
-        }
-        return "Both";
-    }
-    return pick == 1 ? "YouGame" : "Slippi";
-}
-
 static void set_header(const char* service, const char* mode)
 {
     HSD_SisLib_803A70A0(dt.text, ST_HEADER, (char*) "%s %s", service, mode);
 }
 
-static void ranked_header(const char* header)
+static void set_ranked_day_status(int mode, const MuMatchState* match)
 {
-    (void) header;
-    HSD_SisLib_803A7548(dt.text, ST_HEADER, 0.5f, 0.5f);
-    if (mu_ranked_practice()) set_text(ST_HEADER, "Practice - not rated");
-    else set_header(header_service(dt.msrb.connection_state), "Ranked");
+    if (mode != MU_SLP_MODE_RANKED || match->connection_state != MU_SLP_MM_IDLE || match->local_ready) {
+        return;
+    }
+    const long long now = mu_ranked_day_wall_time();
+    if (now != dt.ranked_day_checked_at) {
+        dt.ranked_day_checked_at = now;
+        if (!mu_ranked_day_css_line(now, dt.ranked_day_line)) dt.ranked_day_line[0] = '\0';
+    }
+    set_text(ST_LINE3, dt.ranked_day_line);
 }
+
 
 /* The live pick preview, every frame while connected (display only; the host sends it on change):
  * the fighter under this player's coin while it is down, the costume the portrait shows, the team,
@@ -903,22 +679,7 @@ static void pick_preview_frame(void)
         return;
     }
     mu_css_pick_preview(0, port, &ck, &color);
-#if MU_SQUAD
-    /* Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026) */
-    if (gmSquad_OnlineChosen()) {
-        GmSquadMember lineup[GMSQUAD_SIZE];
-        int i, n = gmSquad_CssPreview(&ck, &color, lineup);
-        /* Kinds as the 0xE3 lineup carries them. The preview has three slots (its wire is every
-         * mode's, unchanged): they carry the three members, and the fourth pick, always the coin
-         * on the Squad Strike row, goes as the coin pick (ck), which opponent_picks_line shows. */
-        for (i = 0; i < n && i < 3; i++) {
-            kinds[i] = lineup[i].ckind;
-            colors[i] = lineup[i].color;
-        }
-        count = (u8) i;
-    }
-#endif
-#ifdef MU_AKANEIA_FIGHTERS
+#ifdef MU_FIGHTER_PLUGINS
     if (ck != 0xFF) {
         const int ext = mu_ak_mex_external(ck);   /* the external id 0x82 sends */
         ck = ext >= 0 ? (u8) ext : 0xFF;
@@ -927,10 +688,34 @@ static void pick_preview_frame(void)
     if (st->mode == MU_SLP_MODE_TEAMS && st->team_idx >= 1 && st->team_idx <= 3) {
         team = (u8) (st->team_idx - 1);
     }
+    /* Squad Strike in Direct, while this select picks squads: fighters 2-4 of the lineup (fighter 1 is
+     * the coin pick above). */
+    if (ck != 0xFF && gmSquad_CssPickCount() > 1) {
+        GmSquadMember lineup[GMSQUAD_SIZE];
+        u8 coin_ck, coin_color;
+        const int n = gmSquad_CssPreview(&coin_ck, &coin_color, lineup);
+        int i;
+        for (i = 1; i < n && count < 3; i++) {
+            kinds[count] = lineup[i].ckind;
+            colors[count] = lineup[i].color;
+            count++;
+        }
+    }
     mu_pick_preview_send(ck, color, team, count, kinds, colors, dt.msrb.local_ready != 0);
 }
 
-/* The opponents' live picks, under "Playing:". Created last, so the other indexes stay put. */
+/* "Playing:" (or "Found:"), the opponent and the lines under them are the last lines of the status
+ * block at the bottom right, under the Z and chat lines: the top of the screen, where Slippi draws
+ * them, is the Options bar's (shim/mu_online_options.c). The lines under "Playing:" are created
+ * last, one after the other, so the other indexes stay put. */
+#define PLAYING_X 70.0f
+#define PLAYING_Y 172.0f         /* a line under the chat line (152.5), in the block's own step */
+#define PLAYING_NAME_X 134.0f    /* the name beside "Playing:" */
+#define FOUND_NAME_X 122.0f      /* ... and beside "Found:" */
+#define PLAYING_LINES 3
+#define PLAYING_LINE_SIZE 80
+#define PLAYING_SIZE 0.35f       /* the size of those lines */
+#define PLAYING_FIT 34           /* the letters of one that fit the block's width at that size */
 static int st_opp_picks = -1;
 int snprintf(char* buffer, __SIZE_TYPE__ size, const char* format, ...);
 
@@ -946,54 +731,162 @@ static const char* pick_name(u8 ck)
     return ck < 26 ? pick_names[ck] : "a fighter";
 }
 
-/* One line for every opponent whose game sends previews: who they are on, and whether they locked
- * in. An older game sends none, and the line stays empty. */
-#if MU_SQUAD
-/* Squad Strike: four places, the coin pick (the fourth, last pick) after the three slots. */
-#define OPP_SQUAD_PLACES GMSQUAD_SIZE
-#else
-#define OPP_SQUAD_PLACES 3
-#endif
-static const char* opp_squad_place(const MuOpponentPick* o, int j)
+/* The lines under "Playing:" while connected. An opponent's pick is not shown: who they are on, and
+ * whether they locked in, stays theirs until the match (the owner's decision for 0.1.0; the pick
+ * previews still arrive, nothing sent to peers changed).
+ * One opponent (Direct, Unranked, Ranked): the name is beside "Playing:" and nothing goes under it,
+ * except while a Squad Strike match is being set up in Direct, where the players agree on squads:
+ * then the first line is their squad in fighting order ("Fox, Marth, Falco, Sheik").
+ * Teams: a line for every other connected player, the name alone. */
+static void playing_lines(const MuMatchState* m, int teams, char out[PLAYING_LINES][PLAYING_LINE_SIZE])
 {
-    if (j == 3) return o->squad_count == 3 && o->char_id != 0xFF ? pick_name(o->char_id) : "-";
-    return j < o->squad_count ? pick_name(o->kinds[j]) : "-";
+    int i, line = 0;
+    for (i = 0; i < PLAYING_LINES; i++) out[i][0] = 0;
+    if (teams) {
+        int port;
+        for (port = 0; port < 4 && line < PLAYING_LINES; port++) {
+            int there = m->names[port][0] != 0;
+            if (port == m->local_index) continue;
+            for (i = 0; i < 3; i++) {
+                if (m->opp_picks[i].valid && m->opp_picks[i].port == port) there = 1;
+            }
+            if (!there) continue;   /* nobody there */
+            if (m->names[port][0]) {
+                memcpy(out[line], m->names[port], 31);
+                out[line][31] = 0;
+            } else {
+                snprintf(out[line], PLAYING_LINE_SIZE, "P%d", port + 1);
+            }
+            line++;
+        }
+        return;
+    }
+    for (i = 0; i < 3; i++) {
+        const MuOpponentPick* o = &m->opp_picks[i];
+        size_t used = 0;
+        int k, n;
+        if (!o->valid) continue;
+        if (o->char_id == 0xFF || o->squad_count == 0) return;   /* no Squad Strike lineup: the name alone */
+        n = snprintf(out[0], PLAYING_LINE_SIZE, "%s", pick_name(o->char_id));
+        if (n > 0) used = (size_t) n < PLAYING_LINE_SIZE ? (size_t) n : PLAYING_LINE_SIZE - 1;
+        for (k = 0; k < o->squad_count && k < 3 && used + 1 < PLAYING_LINE_SIZE; k++) {
+            n = snprintf(out[0] + used, PLAYING_LINE_SIZE - used, ", %s", pick_name(o->kinds[k]));
+            if (n > 0) used += (size_t) n < PLAYING_LINE_SIZE - used ? (size_t) n : PLAYING_LINE_SIZE - used - 1;
+        }
+        return;
+    }
 }
 
-static void opponent_picks_line(const MuMatchState* m, char* out, size_t size)
+/* ---- custom fighters online (port/runtime/host/online_fighters.h, docs/online-custom-content.md) ---- */
+
+char mu_mods_drawable(char c);   /* shim/mu_mods_text.c: a letter the font draws, else a space */
+
+/* The host's answer to op 1: online allowed, then the shown, installed and selectable bits (u32 BE). */
+static int roster_bits(unsigned int out[3])
 {
-    size_t used = 0;
-    int i, j, shown = 0, remotes = 0;
-    out[0] = 0;
-    for (i = 0; i < 3; i++) remotes += m->opp_picks[i].valid;
-    for (i = 0; i < 3 && used + 1 < size; i++) {
-        const MuOpponentPick* o = &m->opp_picks[i];
-        char name[32];
-        int n;
-        if (!o->valid) continue;
-        if (o->port < 4 && m->names[o->port][0]) memcpy(name, m->names[o->port], 31);
-        else if (remotes == 1 && m->opp_name[0]) memcpy(name, m->opp_name, 31);
-        else snprintf(name, sizeof name, "P%d", o->port + 1);
-        name[31] = 0;
-        n = snprintf(out + used, size - used, "%s%s: ", shown ? "   " : "", name);
-        if (n < 0) break;
-        used += (size_t) n < size - used ? (size_t) n : size - used - 1;
-        if (o->squad_count > 0) {
-            for (j = 0; j < OPP_SQUAD_PLACES && used + 1 < size; j++) {
-                n = snprintf(out + used, size - used, "%s%s", j ? ", " : "", opp_squad_place(o, j));
-                if (n < 0) break;
-                used += (size_t) n < size - used ? (size_t) n : size - used - 1;
-            }
-        } else {
-            n = snprintf(out + used, size - used, "%s", o->char_id == 0xFF ? "choosing" : pick_name(o->char_id));
-            if (n > 0) used += (size_t) n < size - used ? (size_t) n : size - used - 1;
-        }
-        if (o->locked && used + 1 < size) {
-            n = snprintf(out + used, size - used, " - locked in");
-            if (n > 0) used += (size_t) n < size - used ? (size_t) n : size - used - 1;
-        }
-        shown++;
+    unsigned char payload[MUW_ONLINE_CONTENT_ROSTER_BITS_TX_SIZE], reply[16];
+    unsigned int got = 0;
+    muw_online_content_roster_bits_tx_set_op(payload, MUW_ONLINE_CONTENT_OP_ROSTER_BITS);
+    if (mu_slippi_cmd(MU_CMD_ONLINE_CONTENT, payload, MUW_ONLINE_CONTENT_ROSTER_BITS_TX_SIZE, reply,
+                      sizeof reply, &got) != 0 || got < MUW_ONLINE_CONTENT_ROSTER_BITS_RX_SIZE) {
+        return -1;
     }
+    out[0] = muw_online_content_roster_bits_rx_offered(reply);
+    out[1] = muw_online_content_roster_bits_rx_installed(reply);
+    out[2] = muw_online_content_roster_bits_rx_selectable(reply);
+    return (int) muw_online_content_roster_bits_rx_allowed(reply);
+}
+
+/* Online, added fighters are offered in Direct and Teams only, never in a peer-to-peer session. */
+static int roster_online_mode(void)
+{
+    const int mode = mu_slippi_state()->mode;
+    return !mu_online_p2p_menus() && (mode == MU_SLP_MODE_DIRECT || mode == MU_SLP_MODE_TEAMS);
+}
+
+/* Which installed fighters (bit k: roster fighter k) a character select shows (mncharsel.c
+ * mu_css_roster_setup). Offline every one installed beside the game; online, in Direct and Teams
+ * only, every one that brings no code of its own. */
+unsigned int mu_css_roster_offered(void)
+{
+    unsigned int bits[3];
+    const int online = mu_slippi_css_online();
+    const int allowed = roster_bits(bits);
+    if (allowed < 0) {
+        return online ? 0u : 0xFFFFFFFFu;
+    }
+    if (!online) {
+        return bits[1];
+    }
+    return allowed && roster_online_mode() ? bits[0] : 0u;
+}
+
+/* Online: the shown fighters every player in the session has (the others are greyed out, mncharsel.c
+ * mu_css_roster_grey_frame). Before anyone is connected, every shown one. */
+unsigned int mu_css_roster_selectable(void)
+{
+    unsigned int bits[3];
+    const int allowed = roster_bits(bits);
+    if (!mu_slippi_css_online()) {
+        /* Tests only: MELEE_TEST_ROSTER_GREY=<mask> greys these roster fighters on the offline select,
+         * so a capture shows the greyed-out icon (agent copies cannot log in to reach Direct). */
+        static int read = 0;
+        static unsigned int grey = 0;
+        if (!read) {
+            const char* v = mu_test_getenv("MELEE_TEST_ROSTER_GREY");
+            read = 1;
+            for (; v != NULL && *v >= '0' && *v <= '9'; ++v) grey = grey * 10u + (unsigned int) (*v - '0');
+        }
+        return ~grey;
+    }
+    return allowed > 0 && roster_online_mode() ? bits[2] : 0u;
+}
+
+/* mncharsel.c, every frame: the roster fighter whose greyed-out icon the local hand is over, or -1. */
+static int roster_hover = -1;
+void mu_css_roster_hover(int fighter)
+{
+    roster_hover = fighter;
+}
+
+/* The line for the greyed-out fighter under the hand ("P2 needs the same fighter."), else the
+ * host's line about this player's own pick (why it was unlocked, or what it waits on), else "". */
+static const char* content_line(int connected, int* spinner)
+{
+    static char line[64];
+    unsigned char payload[2], reply[64];
+    unsigned int got = 0, i;
+    line[0] = 0;
+    *spinner = 0;
+    if (roster_hover >= 0 && roster_hover < MU_ADDED_FIGHTERS_MAX) {
+        muw_online_content_grey_reason_tx_set_op(payload, MUW_ONLINE_CONTENT_OP_GREY_REASON);
+        muw_online_content_grey_reason_tx_set_fighter(payload, (unsigned) roster_hover);
+        if (mu_slippi_cmd(MU_CMD_ONLINE_CONTENT, payload, MUW_ONLINE_CONTENT_GREY_REASON_TX_SIZE, reply,
+                          sizeof reply, &got) != 0) {
+            got = 0;
+        }
+        for (i = 0; i < got && i < sizeof line - 1; i++) {
+            line[i] = mu_mods_drawable((char) muw_online_content_grey_reason_rx_text(reply)[i]);
+        }
+        line[i] = 0;
+        if (line[0]) {
+            return line;
+        }
+    }
+    if (!connected) {
+        return line;
+    }
+    muw_online_content_own_pick_tx_set_op(payload, MUW_ONLINE_CONTENT_OP_OWN_PICK);
+    if (mu_slippi_cmd(MU_CMD_ONLINE_CONTENT, payload, MUW_ONLINE_CONTENT_OWN_PICK_TX_SIZE, reply,
+                      sizeof reply, &got) != 0 || got < MUW_ONLINE_CONTENT_OWN_PICK_RX_MIN_SIZE) {
+        return line;
+    }
+    *spinner = muw_online_content_own_pick_rx_spinner(reply) != 0;
+    for (i = 0; i + 1 < got && i < sizeof line - 1; i++) {
+        line[i] = mu_mods_drawable((char) muw_online_content_own_pick_rx_text(reply)[i]);
+    }
+    line[i] = 0;
+    return line;
 }
 
 static void text_think(HSD_GObj* gobj)
@@ -1002,11 +895,8 @@ static void text_think(HSD_GObj* gobj)
     MuMatchState* m = &dt.msrb;
     char opp_code[19] = "--//--//--//--//00";
     char opp_name[32];
-    char link_line[128] = { 0 };
-    int updating;
-    char rank_lines[6][128] = { { 0 } };
     /* The keys the prompts name: the bound key for a keyboard player, else the GameCube button. */
-    char z_key[16] = "Z", b_key[16] = "B", start_key[16] = "START", prompt[64];
+    char z_key[16] = "Z", b_key[16] = "B", start_key[16] = "START", prompt[64], training_key[16] = "Y";
     const char* s;
     int idx, i;
     u8 conn = m->connection_state;
@@ -1015,11 +905,8 @@ static void text_think(HSD_GObj* gobj)
     /* ... and its opponent is not connected yet. The host reports 3 here; 0 is the table before
      * its first B3, where "enter code" would be just as wrong. */
     int p2p_connecting = p2p && conn < MU_SLP_MM_CONNECTION_SUCCESS;
-    /* Doubles on the Teams client joins the home's match room by itself: there is no code to enter.
-     * Until it connects the line says so; once it dropped back to idle the room is gone, and the
-     * home brings the game back to it (holding B leaves sooner). */
-    int doubles_waiting = doubles_teams() && conn < MU_SLP_MM_CONNECTION_SUCCESS;
-    int doubles_closed = doubles_waiting && dt.doubles_connected && conn == MU_SLP_MM_IDLE;
+    /* A lobby's line ("Lobby of <host>", "Hosting - 2 waiting", or why it ended), shim/mu_lobby_list.c. */
+    const char* lobby_line = p2p ? NULL : mu_lobby_css_frame(conn);
 
     (void) gobj;
     pick_preview_frame();
@@ -1027,31 +914,9 @@ static void text_think(HSD_GObj* gobj)
         mu_host_button_label(*ctrl_port, HSD_PAD_Z, z_key, sizeof z_key);
         mu_host_button_label(*ctrl_port, HSD_PAD_B, b_key, sizeof b_key);
         mu_host_button_label(*ctrl_port, HSD_PAD_START, start_key, sizeof start_key);
+        if (mu_training_queue_can_keep(st->mode, conn))
+            mu_host_button_label(*ctrl_port, HSD_PAD_Y, training_key, sizeof training_key);
     }
-    if (doubles_teams() && conn == MU_SLP_MM_CONNECTION_SUCCESS) {
-        dt.doubles_connected = 1;
-    }
-#if MU_SQUAD
-    /* Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026) */
-    /* A friend room: the friend picked Squad Strike, so this side's CSS turns squads on too. */
-    gmSquad_OnlineFriendJoin();
-    if (gmSquad_OnlineChosen()) {
-        GmSquadMember lineup[GMSQUAD_SIZE];
-        u8 ck, color;
-        gmSquad_OnlinePickCount(gmSquad_CssPreview(&ck, &color, lineup));
-    }
-#endif
-    if (conn == MU_SLP_MM_MATCHMAKING || conn == MU_SLP_MM_ERROR) {
-        u8 query = 0;
-        unsigned int got = 0;
-        if (mu_slippi_cmd(0xE7, &query, 1, (u8*) link_line, sizeof link_line, &got) != 0 || got != sizeof link_line)
-            link_line[0] = 0;
-        link_line[sizeof link_line - 1] = 0;
-    }
-    /* A required update (the app is already fetching it) is not an error: it installs when the player
-     * leaves the online screen (yougame::update::SafePoint), so say that instead of "Error". */
-    updating = conn == MU_SLP_MM_ERROR && (update_words(link_line) || update_words((const char*) m->error));
-    if (st->mode == MU_SLP_MODE_RANKED) mu_slippi_ranked_lines(rank_lines);
     code_sjis18((u8*) opp_code);
 
     /* Mode title: slpCSS mode matanim on SingleMenu child 36, MELEE (0) or TEAM MATCH (16). */
@@ -1069,61 +934,44 @@ static void text_think(HSD_GObj* gobj)
         if (st->mode == MU_SLP_MODE_RANKED) {
             HSD_SisLib_803A7548(dt.text, ST_HEADER, 0.5f, 0.5f);   /* the Ranked header may have shrunk */
         }
-        set_text(ST_HEADER, updating ? "Update ready" : "Error");
+        set_text(ST_HEADER, "Error");
     } else {
         switch (st->mode) {
         case MU_SLP_MODE_UNRANKED:
-#if MU_SQUAD
-            /* Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026) */
-            if (gmSquad_OnlineChosen()) { set_header("YouGame", "Squad Strike"); break; }
-#endif
-            set_header(header_service(conn), "Unranked"); break;
+            set_header("Slippi", "Unranked"); break;
         case MU_SLP_MODE_DIRECT:
-#if MU_SQUAD
-            /* Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026) */
-            if (gmSquad_OnlineFriend()) { set_header("YouGame", "Squad Strike"); break; }
-#endif
             if (p2p) {
                 set_text_fmt(ST_HEADER, "%s Mode", "P2P");
-            } else if (mu_slippi_pick_service() == 1) {
-                set_header("YouGame", "Friends");
             } else {
                 set_header("Slippi", "Direct");
             }
             break;
-        case MU_SLP_MODE_RANKED: ranked_header(rank_lines[0]); break;
+        case MU_SLP_MODE_RANKED: set_header("Slippi", "Ranked"); break;
         case MU_SLP_MODE_TEAMS:
-            if (mu_slippi_pick_service() == 1) set_header("YouGame", "Doubles");
-            else set_header("Slippi", "Teams");
+            set_header("Slippi", "Teams");
             break;
-        case MU_SLP_MODE_PARTY: set_header(header_service(conn), "Party"); break;
+        case MU_SLP_MODE_PARTY: set_header("Slippi", "Party"); break;
         default: set_text(ST_HEADER, "Error"); break;
         }
     }
 
-#if MU_SQUAD
-    /* Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026) */
-    if (gmSquad_OnlineChosen()) {
-        set_text(ST_RANK_OPPONENT, "Squad Strike by Chris x9x9x9x9x9. Idea by Tyler");
-        HSD_SisLib_803A7548(dt.text, ST_RANK_OPPONENT, 0.28f, 0.28f);
-    }
-#endif
-    /* Hand the old R1 rows to RankInfo and the authoritative result reveal. */
-    /* The rank panel, also under the launcher's YouGame Ranked row (the host answers its rank reads there too). */
-    if (st->mode == MU_SLP_MODE_RANKED && (mu_slippi_ranked_available() || mu_slippi_yougame_pick())) {
+    if (st->mode == MU_SLP_MODE_RANKED && mu_slippi_ranked_available()) {
         for (i = 0; i < 5; i++) {
             set_text(ST_RANK_OPPONENT + i, "");
         }
     }
 
-    /* Playing label, opponent name, D-pad hint */
+    /* Playing label, opponent name, D-pad hint. Connected in Teams the other players have a line
+     * each under the label (playing_lines), so no name goes beside it. */
     memcpy(opp_name, m->opp_name, 31);
     opp_name[31] = 0;
     set_text(ST_PLAYING_LABEL, conn == MU_SLP_MM_CONNECTION_SUCCESS ? "Playing:" :
                              conn == MU_SLP_MM_OPPONENT_CONNECTING ? "Found:" : "");
-    set_text(ST_PLAYING_OPP, conn == MU_SLP_MM_CONNECTION_SUCCESS ||
+    HSD_SisLib_803A746C(dt.text, ST_PLAYING_OPP,
+                        conn == MU_SLP_MM_OPPONENT_CONNECTING ? FOUND_NAME_X : PLAYING_NAME_X, PLAYING_Y);
+    set_text(ST_PLAYING_OPP, (conn == MU_SLP_MM_CONNECTION_SUCCESS && st->mode != MU_SLP_MODE_TEAMS) ||
                            conn == MU_SLP_MM_OPPONENT_CONNECTING ? opp_name : "");
-    if (conn == MU_SLP_MM_CONNECTION_SUCCESS && !p2p && !mu_ranked_practice()) {
+    if (conn == MU_SLP_MM_CONNECTION_SUCCESS && !p2p && mu_slippi_chat_enabled()) {
         /* A keyboard has no D-pad: name its four chat keys (up, left, right, down) instead. */
         char du[16], dl[16], dr[16], dd[16], chat[80];
         if (ctrl_port != NULL && mu_host_button_label(*ctrl_port, HSD_PAD_DPADUP, du, sizeof du) &&
@@ -1136,35 +984,35 @@ static void text_think(HSD_GObj* gobj)
             set_text(ST_PRESS_D, "Use D-Pad to Chat");
         }
     } else {
-        set_text(ST_PRESS_D, "");
+        set_text(ST_PRESS_D, lobby_line != NULL ? lobby_line : "");
     }
     if (st_opp_picks >= 0) {
-        char picks[160];
-        if (conn == MU_SLP_MM_CONNECTION_SUCCESS) opponent_picks_line(m, picks, sizeof picks);
-        else picks[0] = 0;
-        set_text(st_opp_picks, picks);
+        char lines[PLAYING_LINES][PLAYING_LINE_SIZE];
+        if (conn == MU_SLP_MM_CONNECTION_SUCCESS) {
+            playing_lines(m, st->mode == MU_SLP_MODE_TEAMS, lines);
+        } else {
+            for (i = 0; i < PLAYING_LINES; i++) lines[i][0] = 0;
+        }
+        for (i = 0; i < PLAYING_LINES; i++) {
+            /* A long line (a squad of long fighter names) is narrowed to stay on screen. */
+            const size_t length = strlen(lines[i]);
+            const f32 wide = length > PLAYING_FIT ? PLAYING_SIZE * (f32) PLAYING_FIT / (f32) length : PLAYING_SIZE;
+            HSD_SisLib_803A7548(dt.text, st_opp_picks + i, wide, PLAYING_SIZE);
+            set_text(st_opp_picks + i, lines[i]);
+        }
     }
-#if defined(YOUGAME_RANKED_BRANCH) && YOUGAME_RANKED_BRANCH
-    if (mu_slippi_practice_available()) {
-        snprintf(prompt, sizeof prompt, "%s: Practice vs CPU", z_key);
-        set_text(ST_PRESS_D, prompt);
-    }
-#endif
 
     /* Press / hold Z (the keyboard player's key for it) */
     prompt[0] = 0;
     if (conn == MU_SLP_MM_CONNECTION_SUCCESS) {
         snprintf(prompt, sizeof prompt, "Hold %s to disconnect", z_key);
-    } else if (updating) {
-        snprintf(prompt, sizeof prompt, "Press %s, then hold %s to update", z_key, b_key);
     } else if (conn == MU_SLP_MM_ERROR) {
         snprintf(prompt, sizeof prompt, "Press %s to clear error", z_key);
     } else if (conn > MU_SLP_MM_IDLE) {
-        snprintf(prompt, sizeof prompt, "Press %s to cancel", z_key);
-    } else if (conn == MU_SLP_MM_IDLE && st->mode == MU_SLP_MODE_UNRANKED && unranked_opponent_left()) {
-        /* Unranked: the opponent left mid-game or between games. Said where "Hold Z to disconnect"
-         * stood, until the next search (the host clears it on Start). */
-        strcpy(prompt, "Opponent left");
+        if (mu_training_queue_can_keep(st->mode, conn))
+            snprintf(prompt, sizeof prompt, "%s Cancel   %s Training Mode", z_key, training_key);
+        else
+            snprintf(prompt, sizeof prompt, "Press %s to cancel", z_key);
     }
     set_text(ST_PRESS_Z, prompt);
 
@@ -1176,12 +1024,7 @@ static void text_think(HSD_GObj* gobj)
     for (idx = ST_ERR1; idx <= ST_ERR4; idx++) {
         set_text(idx, "");
     }
-
     if (conn == MU_SLP_MM_ERROR
-#if MU_SQUAD
-        /* Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026) */
-        || gmSquad_OnlineError()[0] /* empty unless chosen, but for "Waiting for your friend's game..." */
-#endif
     ) {
         /* Wrap the error at 30 letters on the last space (Shift-JIS pairs count as one). The line
          * index state carries over between lines exactly as the asm's registers do. */
@@ -1189,15 +1032,7 @@ static void text_think(HSD_GObj* gobj)
         int sub = ST_ERR1, line_idx = 0, line_len = 0, last_space = 0, start = 0;
         u8 c;
         memset(buf, 0, sizeof buf);
-#if MU_SQUAD
-        if (gmSquad_OnlineError()[0])
-            strncpy((char*) buf, gmSquad_OnlineError(), 241);
-        else
-#endif
-        if (updating)
-            strncpy((char*) buf, "A new version is ready. It installs when you leave this screen, then brings you back to Online.", 241);
-        else if (link_line[0]) memcpy(buf, link_line, sizeof link_line);
-        else memcpy(buf, m->error, 241);
+        memcpy(buf, m->error, 241);
         for (;;) {
             int set = 0;
             int pos = start + line_idx;
@@ -1232,6 +1067,16 @@ static void text_think(HSD_GObj* gobj)
             }
         }
     } else {
+        /* Custom fighters online: why the fighter under the hand is greyed out ("P2 does not have
+         * Slippy installed."), or why this player's pick was unlocked, takes the last free line, as
+         * Melee's own status text. */
+        int cspin = 0;
+        const char* cline = p2p ? "" : content_line(conn == MU_SLP_MM_CONNECTION_SUCCESS, &cspin);
+        const char* squad_notice = gmSquad_CssNotice();
+        if (squad_notice != NULL) {
+            cline = squad_notice;
+            cspin = 0;
+        }
         idx = ST_LINE1;
         if (*char_chosen == 0) {
             set_text(idx, "Select your character");
@@ -1240,6 +1085,9 @@ static void text_think(HSD_GObj* gobj)
                 /* The fighter can be chosen meanwhile; the second line says what is awaited. */
                 set_text_fmt(idx + 2, "Connecting to %s", "opponent");
                 dt.spinner[1] = 1;
+            } else if (cline[0]) {
+                set_text(idx + 2, cline);
+                dt.spinner[1] = cspin;
             }
             goto spinners;
         }
@@ -1253,12 +1101,6 @@ static void text_think(HSD_GObj* gobj)
             dt.spinner[1] = 1;
             goto spinners;
         }
-        if (doubles_waiting && m->local_ready == 0) {
-            snprintf(prompt, sizeof prompt, "Match closed. Hold %s to exit", b_key);
-            set_text(idx, doubles_closed ? prompt : "Connecting to players");
-            dt.spinner[1] = doubles_closed ? 0 : 1;
-            goto spinners;
-        }
         if (m->local_ready == 0) {
             const char* action;
             if ((st->mode == MU_SLP_MODE_DIRECT || st->mode == MU_SLP_MODE_TEAMS) &&
@@ -1268,7 +1110,8 @@ static void text_think(HSD_GObj* gobj)
                 action = "select stage";
             } else if (conn == MU_SLP_MM_CONNECTION_SUCCESS) {
                 action = "lock in";
-            } else if (st->mode == MU_SLP_MODE_DIRECT || st->mode == MU_SLP_MODE_TEAMS) {
+            } else if ((st->mode == MU_SLP_MODE_DIRECT || st->mode == MU_SLP_MODE_TEAMS) &&
+                       !mu_lobby_css_staged()) {
                 action = "enter code";
             } else {
                 action = "search";
@@ -1276,6 +1119,10 @@ static void text_think(HSD_GObj* gobj)
             snprintf(prompt, sizeof prompt, "Press %s to %s", start_key, action);
             set_text(idx, prompt);
             dt.spinner[1] = 1;
+            if (cline[0]) {
+                set_text(idx + 2, cline);
+                dt.spinner[2] = cspin;
+            }
             goto spinners;
         }
         set_text(idx, "Locked in");
@@ -1286,20 +1133,31 @@ static void text_think(HSD_GObj* gobj)
             /* p2p: "opponent" too, there is no typed code to show. */
             int generic = st->mode == MU_SLP_MODE_UNRANKED || st->mode == MU_SLP_MODE_RANKED ||
                           st->mode == MU_SLP_MODE_PARTY || p2p;
-            if (conn == MU_SLP_MM_CONNECTION_SUCCESS) {
+            if (conn == MU_SLP_MM_CONNECTION_SUCCESS && cline[0]) {
+                set_text(idx, cline);
+            } else if (conn == MU_SLP_MM_CONNECTION_SUCCESS) {
                 set_text_fmt(idx, "Waiting on %s", opp_name[0] ? opp_name : "opponent");
             } else if (conn == MU_SLP_MM_OPPONENT_CONNECTING) {
                 set_text_fmt(idx, "Connecting to %s", opp_name[0] ? opp_name :
                              generic ? "opponent" : opp_code);
             } else {
-                if (link_line[0]) set_text(idx, link_line);
-                else set_text_fmt(idx, "Searching for %s", generic ? "opponent" : opp_code);
+                set_text_fmt(idx, "Searching for %s", generic ? "opponent" : opp_code);
             }
         }
         dt.spinner[2] = 1;
     }
 
 spinners:
+    if (conn < MU_SLP_MM_INITIALIZING || conn > MU_SLP_MM_OPPONENT_CONNECTING)
+        dt.training_refusal_frames = 0;
+    if (dt.training_refusal_frames) {
+        /* The first error and search status share the same row. */
+        --dt.training_refusal_frames;
+        dt.spinner[0] = 0;
+        set_text(ST_LINE1, "");
+        set_text(ST_ERR1, dt.training_refusal);
+    }
+    set_ranked_day_status(st->mode, m);
     for (i = 0, idx = ST_SPIN1; i < 3; i++, idx += 2) {
         if (dt.spinner[i] == 1) {
             GXColor c = spinner_wait_color;
@@ -1351,28 +1209,24 @@ void mu_slippi_css_text_init(void)
     }
     create_subtext(t, &color_gray, 0.4f, 70.0f, 132.5f);                  /* press Z */
     create_subtext(t, &color_gray, 0.4f, 70.0f, 152.5f);                  /* use D-pad */
-    /* "Playing:" and the opponent sit at the top of the bar, so their picks fit under them above
-     * the portraits (at -226 the picks line was drawn behind the top row). */
-    create_subtext(t, &color_gray, 0.5f, -130.0f, -256.0f);               /* Playing: */
-    create_subtext(t, &color_white, 0.5f, -50.0f, -256.0f);               /* opponent */
+    /* "Playing:" and the opponent: under the chat line, in the block's own column and line size. */
+    create_subtext(t, &color_gray, 0.4f, PLAYING_X, PLAYING_Y);           /* Playing: */
+    create_subtext(t, &color_white, 0.4f, PLAYING_NAME_X, PLAYING_Y);     /* opponent */
     {
         static const f32 err_y[4] = { 52.0f, 70.0f, 88.0f, 106.0f };
         for (i = 0; i < 4; i++) {
             create_subtext(t, &color_red, 0.4f, 70.0f, err_y[i]);
         }
     }
-#if MU_SQUAD
-    /* Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026) */
-    /* Direct too: a friend room may turn squads on after this screen opened (gmSquad_OnlineFriendJoin). */
-    if (gmSquad_OnlineChosen() || mu_slippi_state()->mode == MU_SLP_MODE_DIRECT)
-        create_subtext(t, &color_gray, 0.28f, 70.0f, 118.0f);   /* the credit: left-aligned with the header, under the status lines */
-#endif
-    if (mu_slippi_state()->mode == MU_SLP_MODE_RANKED && (mu_slippi_ranked_available() || mu_slippi_yougame_pick())) {
+    if (mu_slippi_state()->mode == MU_SLP_MODE_RANKED && mu_slippi_ranked_available()) {
         for (i = 0; i < 5; i++) {
             create_subtext(t, &color_white, 0.32f, 70.0f, 178.0f + (float) i * 18.0f);
         }
     }
-    st_opp_picks = create_subtext(t, &color_white, 0.35f, -130.0f, -240.0f);  /* their picks */
+    for (i = 0; i < PLAYING_LINES; i++) {                                 /* the lines under "Playing:" */
+        const int idx = create_subtext(t, &color_white, PLAYING_SIZE, PLAYING_X, PLAYING_Y + 18.0f + 15.0f * (f32) i);
+        if (i == 0) st_opp_picks = idx;
+    }
 }
 
 /* ---- chat (mu_slippi_chat.c): the CSS data table as SlippiCSS.dat reads it ---- */
@@ -1390,6 +1244,11 @@ void* mu_slippi_css_slpcss(void)
 void mu_slippi_css_set_chat_open(int open)
 {
     dt.chat_window_opened = (u8) (open != 0);
+}
+
+int mu_slippi_css_chat_open(void)
+{
+    return dt.chat_window_opened != 0;
 }
 
 /* mnCharSel_804D6CF6: nonzero while the CSS leaves or hands over to name entry. */

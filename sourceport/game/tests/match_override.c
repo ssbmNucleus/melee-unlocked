@@ -67,13 +67,6 @@ int main(void)
           "null accessor returns 0");
     g_host.match_override = stub_override;
 
-    /* A host that predates the field: the version guard has to catch it
-     * before the pointer is read. */
-    g_host.version = 1;
-    check(mu_match_request(&stage, kind, cpu, level, costume, 6) == 0,
-          "older host version returns 0");
-    g_host.version = MU_HOST_API_VERSION;
-
     /* A real request: two fighters, the rest empty. */
     g_over.stage = 0x14;
     for (i = 0; i < 6; i++) { g_over.players[i].kind = -1; }
@@ -95,8 +88,8 @@ int main(void)
           "a short request still succeeds");
     check(kind[3] == 0x5A5A, "a short request writes nothing past count");
 
-    /* A host predating version 3 leaves both callbacks NULL. */
-    g_host.version = 2;
+    /* Empty slots leave both callbacks unused. The load check, not these functions, rejects an old host. */
+    g_host.version = MU_HOST_API_VERSION;
     g_host.mark_match_start = NULL;
     g_host.rng_seed_override = NULL;
     g_mark_calls = 0; g_apply_calls = 0;

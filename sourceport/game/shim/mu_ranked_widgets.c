@@ -1,11 +1,14 @@
 /* GPL-3.0-or-later. Behaviour/layout derived from slippi-ssbm-c d7174ca:
- * Scenes/Ranked/GameSetup.c:377-581,630-783,1200-1367 and its Components directory.
+ * Scenes/Ranked/GameSetup.c:377-581,630-783,1200-1367 and its Components directory; the
+ * background's loop from c80fcdd6 (Scenes/Ranked/GameSetup.c minor_load).
  * Art is loaded solely from the player's disc-rebuilt GameSetup_gui.dat.
  * Portable helpers below deliberately use only A1's public model contract. */
+#ifdef MU_NATIVE
+#include "mu_slippi_stage_select.h"
+#endif
 #include "mu_ranked_widgets.h"
 #include <string.h>
 #include <stdio.h>
-
 unsigned mu_ranked_stage_material(unsigned stage)
 {
     /* Components/CharStageIcon.c:249-265; external stage ids. */
@@ -97,7 +100,7 @@ unsigned mu_ranked_timer_text(char out[8], unsigned seconds, unsigned frames, in
 static unsigned stage_mask(const MuRankedSetupModel* m)
 {
     unsigned i, bits=0, n=m->set->cur_game == 1 ? 5 : 6;
-    const MuYgU16* pool=n==5 ? m->policy.starters : m->policy.counterpicks;
+    const MuRankU16* pool=n==5 ? m->policy.starters : m->policy.counterpicks;
     for (i=0; i<n; ++i) if (mu_ranked_setup_stage_allowed(m, pool[i])) bits |= 1u<<i;
     return bits;
 }
@@ -155,7 +158,7 @@ int mu_ranked_view_input(MuRankedSetupView* v, const MuRankedSetupModel* m, unsi
         if (down & MU_SETUP_A) {
             if (v->picker == 26) {
                 /* Cosmetic random selection without consuming simulation RNG. */
-                v->draft.character=(MuYgU8)(m->frames%26);
+                v->draft.character=(MuRankU8)(m->frames%26);
                 v->draft.color=mu_ranked_setup_next_color(m,m->local_player,v->draft.character,0,0);
             }
             v->dialog=v->button=0; v->confirming=1; return 0;
@@ -185,12 +188,12 @@ int mu_ranked_view_input(MuRankedSetupView* v, const MuRankedSetupModel* m, unsi
         return 0;
     } else {
         unsigned n=m->set->cur_game == 1 ? 5 : 6, i;
-        const MuYgU16* pool=n==5 ? m->policy.starters : m->policy.counterpicks;
+        const MuRankU16* pool=n==5 ? m->policy.starters : m->policy.counterpicks;
         /* Buttons precede scroll so A cannot accidentally choose a new hover. */
         if (down & MU_SETUP_B) v->draft.count=0;
         else if ((down & MU_SETUP_A) && v->cursor >= 0 &&
                  mu_ranked_setup_stage_allowed(m,pool[v->cursor])) {
-            MuYgU16 stage=pool[v->cursor];
+            MuRankU16 stage=pool[v->cursor];
             for (i=0; i<v->draft.count; ++i) if (v->draft.stages[i] == stage) break;
             if (i<v->draft.count) {
                 for (; i+1<v->draft.count; ++i) v->draft.stages[i]=v->draft.stages[i+1];
@@ -208,11 +211,10 @@ int mu_ranked_view_input(MuRankedSetupView* v, const MuRankedSetupModel* m, unsi
     }
     return 0;
 }
-
 #ifndef MU_RANKED_WIDGETS_TEST
-#ifndef MU_NO_SLIPPI
 #include <mu_native.h>
 #include <mu_rank_badge.h>
+#include <mu_chat_settings.h>
 #include "mu_rank_text.h"
 #include <dolphin/dvd.h>
 #include <dolphin/os.h>
@@ -221,6 +223,7 @@ int mu_ranked_view_input(MuRankedSetupView* v, const MuRankedSetupModel* m, unsi
 #include <melee/lb/lbarchive.h>
 #include <melee/lb/lbspdisplay.h>
 #include <melee/sc/types.h>
+#include <sysdolphin/baselib/aobj.h>
 #include <sysdolphin/baselib/archive.h>
 #include <sysdolphin/baselib/cobj.h>
 #include <sysdolphin/baselib/displayfunc.h>
@@ -233,8 +236,8 @@ int mu_ranked_view_input(MuRankedSetupView* v, const MuRankedSetupModel* m, unsi
 #include <sysdolphin/baselib/jobj.h>
 #include <sysdolphin/baselib/memory.h>
 #include <sysdolphin/baselib/mobj.h>
+#include <sysdolphin/baselib/object.h>
 #include <sysdolphin/baselib/sislib.h>
-
 /* Files.h:6-30. SceneDesc has the same four disc slots, and preserves 32-bit
  * pointers on a 64-bit host. Always DP through the archive; never cast to a
  * host-pointer table or overwrite a disc pointer with a native pointer. */
@@ -264,8 +267,7 @@ struct MuRankedWidgets {
     Part labels[5], arrows[5], dialog;
     MuRankBadge* badges[2];
     HSD_Text *text, *names[2];
-    unsigned missing, canvas, ranks_frames, forfeit_frames;
-    int forfeit;
+    unsigned missing, canvas, ranks_frames;
     /* The player's own keys for A, B and X/Y: a keyboard port's bound keys, else the GameCube names. */
     char key_a[16], key_b[16], key_xy[40];
     int keyboard_xy;   /* X/Y are keyboard keys: the disc's "Press X/Y to change" art names the wrong ones */
@@ -288,6 +290,10 @@ static void camera_draw(HSD_GObj* obj, intptr_t unused)
     HSD_CObjEndCurrent();
 }
 #include "mu_ranked_widgets_motion.h"
+static void loop_anim(HSD_AObj* aobj)
+{
+    HSD_AObjSetFlags(aobj,AOBJ_LOOP);
+}
 static void part_init(MuRankedWidgets* w, Part* p, unsigned model, unsigned layer)
 {
     p->material=p->state=p->visible=-1;
@@ -421,7 +427,8 @@ static HSD_Text* text_create(MuRankedWidgets* w, float x, float y, float scale)
         return NULL;
     }
     t->pos_x=x; t->pos_y=y; t->pos_z=0; t->box_size_x=t->box_size_y=20;
-    t->default_kerning=1; t->x34.x=t->x34.y=scale;
+    t->default_kerning=1; t->x34.y=scale;
+    t->x34.x=scale/mu_picture_widen();   /* True widescreen stretches this layer: glyphs keep their shape */
     HSD_SisLib_803A6B98(t,0,0,"%s","");
     return t;
 }
@@ -429,7 +436,12 @@ static void text_set(HSD_Text* t, unsigned sub, const char* value)
 {
     if (t) HSD_SisLib_803A70A0(t,sub,"%s",value);
 }
-/* This scene owns a pixel-space canvas, unlike CSS/HUD world-space text. */
+/* This scene owns a pixel-space canvas, unlike CSS/HUD world-space text. True widescreen widens the
+ * perspective scene (the timer bar) but stretches this flat layer, so a pixel x is pulled toward the
+ * centre by the picture's widening and every line's x size is divided by it: the names and badges
+ * stay over the bar at their 4:3 shape, not at the screen edges. 1 in 4:3 and with Slippi's widescreen
+ * code. Ported from Hero88go/melee-unlocked 0b0229cd, a1dfacb7, 40fa7dc0 and 55421137 (1.0.27). */
+static float widen_x(float x) { return 320.f + (x - 320.f) / mu_picture_widen(); }
 static void header_text(MuRankedWidgets* w, const MuRankedSetupModel* m, const MuMatchState* ms)
 {
     unsigned i;
@@ -442,32 +454,40 @@ static void header_text(MuRankedWidgets* w, const MuRankedSetupModel* m, const M
     w->text=text_create(w,320,45,.7f);
     if (w->text) {
         w->text->default_alignment=1;
+        HSD_SisLib_803A746C(w->text,0,0,-13);
         HSD_SisLib_803A6B98(w->text,0,130,"%s","");
         HSD_SisLib_803A6B98(w->text,0,190,"%s","");
         HSD_SisLib_803A6B98(w->text,0,240,"%s","");
         HSD_SisLib_803A6B98(w->text,0,295,"%s","");
-        for (i=1; i<5; ++i) HSD_SisLib_803A7548(w->text,i,.5f,.5f);
-        /* Pips are at pixel y 25.5, turn arrows at y 61; score sits below. */
-        HSD_SisLib_803A6B98(w->text,0,92.0f-45.0f,"%s","");
-        HSD_SisLib_803A7548(w->text,5,.45f,.45f);
+        for (i=1; i<5; ++i) HSD_SisLib_803A7548(w->text,i,.5f/mu_picture_widen(),.5f);
+        /* The SIS glyphs start below their anchors. Keep both lines inside the top panel. */
+        HSD_SisLib_803A6B98(w->text,0,15,"%s","");
+        HSD_SisLib_803A7548(w->text,5,.45f/mu_picture_widen(),.45f);
         /* 6-8: the winner's lines in DISCONNECTED's place when the opponent left (CTO 11-01).
          * Glyph tops at about y 165, 195 and 218, above "Press A" at about y 262 (build 31). */
         HSD_SisLib_803A6B98(w->text,0,101,"%s","");
         HSD_SisLib_803A6B98(w->text,0,135,"%s","");
         HSD_SisLib_803A6B98(w->text,0,158,"%s","");
-        HSD_SisLib_803A7548(w->text,6,.55f,.55f);
-        for (i=7; i<9; ++i) HSD_SisLib_803A7548(w->text,i,.45f,.45f);
+        HSD_SisLib_803A7548(w->text,6,.55f/mu_picture_widen(),.55f);
+        for (i=7; i<9; ++i) HSD_SisLib_803A7548(w->text,i,.45f/mu_picture_widen(),.45f);
     }
     for (i=0; i<2; ++i) {
-        w->names[i]=text_create(w,i ? 575 : 65,39,.35f);
+        w->names[i]=text_create(w,widen_x(i ? 575 : 65),25,.35f);
         if (w->names[i]) {
             unsigned player=i ? !m->local_player : m->local_player;
-            char name[31], code[10];
+            char name[31], code[sizeof(ms->codes[player])+1];
             memcpy(name,ms->names[player],30); name[30]=0;
-            memcpy(code,ms->codes[player],9); code[9]=0;
+            memcpy(code,ms->codes[player],sizeof(ms->codes[player])); code[sizeof(code)-1]=0;
             w->names[i]->default_alignment=i ? 2 : 0;
             text_set(w->names[i],0,name);
-            HSD_SisLib_803A6B98(w->names[i],0,40,"%s",code);
+            /* Reserve the center for the turn arrows and clock, including long display names. */
+            float width=(float)strlen(name)*20.5f;
+            if (width*.35f>156.0f) {
+                float scale=156.0f/width;
+                HSD_SisLib_803A7548(w->names[i],0,scale/mu_picture_widen(),scale);
+            }
+            HSD_SisLib_803A6B98(w->names[i],0,25,"%s",code);
+            HSD_SisLib_803A7548(w->names[i],1,.30f/mu_picture_widen(),.30f);
         }
     }
 }
@@ -475,56 +495,32 @@ static void header_score(MuRankedWidgets* w, const MuRankedSetupModel* m)
 {
     char line[64];
     if (!m->set) return;
-    /* Practice (agent runs only) says so on this row: a fifth row under the stage panel
-     * touched the strip's top border (build 29). */
-    sprintf(line,"%sGame %u - %u:%u",mu_ranked_practice() ? "Practice  " : "",(unsigned)m->set->cur_game,
+    sprintf(line,"Game %u - %u:%u",(unsigned)m->set->cur_game,
         (unsigned)m->set->score[m->local_player],(unsigned)m->set->score[!m->local_player]);
     text_set(w->text,5,line);
 }
 static void header_ranks(MuRankedWidgets* w, const MuRankedSetupModel* m)
 {
-    MuYgRanks ranks;
-    const MuYgRank* r[2];
+    MuPlayerRanks ranks;
+    const MuPlayerRank* r[2];
     unsigned seat;
+    const unsigned visibility = mu_ranked_rank_visibility();
     memset(&ranks,0,sizeof ranks);
     mu_ranked_read_ranks(&ranks);
     r[m->local_player]=&ranks.self; r[!m->local_player]=&ranks.opponent;
     for (seat=0; seat<2; ++seat) {
         unsigned side=seat == m->local_player ? 0 : 1;
-        if (!w->badges[seat]) w->badges[seat]=mu_rank_badge_create(NULL,side ? 584 : 28,52,1.4f,r[seat]);
+        if (!(visibility & (side ? MU_RANK_SHOW_OPPONENT : MU_RANK_SHOW_SELF))) {
+            mu_rank_badge_free(w->badges[seat]);
+            w->badges[seat] = NULL;
+        } else if (!w->badges[seat]) w->badges[seat]=mu_rank_badge_create(NULL,widen_x(side ? 584 : 28),32,1.4f,r[seat]);
         else mu_rank_badge_set(w->badges[seat],r[seat]);
     }
 }
-/* The room gave this player the set because the opponent left (CTO 11-01): its lines replace
- * DISCONNECTED. The result arrives after the leave, so poll at 4 Hz until it does; it is final. */
-static int forfeit_lines(MuRankedWidgets* w, const MuRankedSetupModel* m)
+/* The rotation room layers the setup widgets above Main without clearing it. */
+static HSD_GObj* tournament_scene(MuRankedWidgets* w, unsigned base)
 {
-    MuYgRanks ranks;
-    char headline[64], standing[80], rating[48];
-    unsigned rgb;
-    GXColor white={255,255,255,255}, tier, chip={0x86,0xef,0xac,0xff};
-    if (w->forfeit || !w->text || !m->set || m->local_player>1) return w->forfeit;
-    if (w->forfeit_frames++ % 15) return 0;
-    memset(&ranks,0,sizeof ranks);
-    if (!mu_ranked_read_ranks(&ranks) || !mu_rank_text_forfeit(headline,standing,rating,&ranks.result,
-            m->set->score[m->local_player],m->set->score[!m->local_player])) return 0;
-    rgb=mu_rank_text_rgb(ranks.result.rank_after.tier);
-    tier=(GXColor){rgb >> 16,rgb >> 8,rgb,255};
-    if (ranks.result.after <= ranks.result.before) chip=white;
-    text_set(w->text,6,headline); HSD_SisLib_803A74F0(w->text,6,&white);
-    text_set(w->text,7,standing); HSD_SisLib_803A74F0(w->text,7,&tier);
-    text_set(w->text,8,rating); HSD_SisLib_803A74F0(w->text,8,&chip);
-    return w->forfeit=1;
-}
-MuRankedWidgets* mu_ranked_widgets_create(const MuRankedSetupModel* m)
-{
-    MuRankedWidgets* w=HSD_MemAlloc(sizeof *w);
     HSD_GObj* camera;
-    unsigned i,j;
-    const MuMatchState* ms=mu_slippi_match_state();
-    if (!w) return NULL;
-    memset(w,0,sizeof *w);
-    strcpy(w->key_a,"A"); strcpy(w->key_b,"B"); strcpy(w->key_xy,"X/Y");
     if (DVDConvertPathToEntrynum("GameSetup_gui.dat") >= 0) {
         w->archive=lbArchive_LoadArchive("GameSetup_gui.dat");
         if (w->archive) w->gui=HSD_ArchiveGetPublicAddress(w->archive,"ScGamTour_scene_data");
@@ -535,16 +531,16 @@ MuRankedWidgets* mu_ranked_widgets_create(const MuRankedSetupModel* m)
         HSD_CObj* c=HSD_CObjLoadDesc(DP(DP(w->gui->cameras)[0].desc));
         camera=track(w,GObj_Create(2,3,128));
         HSD_GObjObject_80390A70(camera,HSD_GObj_CameraKind,c);
-        GObj_SetupGXLinkMax(camera,camera_draw,0); camera->gxlink_prios=7;
+        GObj_SetupGXLinkMax(camera,base ? HSD_GObj_803910D8 : camera_draw,base); camera->gxlink_prios=7u << base;
         if (DP(w->gui->lights)) {
             HSD_GObj* light=track(w,GObj_Create(3,4,128));
             HSD_GObjObject_80390A70(light,HSD_GObj_LightKind,lb_80011AC4(DP(w->gui->lights)));
-            GObj_SetupGXLink(light,HSD_GObj_LObjCallback,0,128);
+            GObj_SetupGXLink(light,HSD_GObj_LObjCallback,base,128);
         }
         if (DP(w->gui->fogs) && DP(DP(w->gui->fogs)[0].desc)) {
             HSD_GObj* fog=track(w,GObj_Create(14,2,0));
             HSD_GObjObject_80390A70(fog,HSD_GObj_FogKind,HSD_FogLoadDesc(DP(DP(w->gui->fogs)[0].desc)));
-            GObj_SetupGXLink(fog,HSD_GObj_FogCallback,0,128);
+            GObj_SetupGXLink(fog,HSD_GObj_FogCallback,base,128);
         }
     } else {
         /* Missing disc assets must leave a readable, operable screen. */
@@ -558,11 +554,76 @@ MuRankedWidgets* mu_ranked_widgets_create(const MuRankedSetupModel* m)
             HSD_CObjSetOrtho(c,24,-24,-32,32);
             camera=track(w,GObj_Create(2,3,128));
             HSD_GObjObject_80390A70(camera,HSD_GObj_CameraKind,c);
-            GObj_SetupGXLinkMax(camera,camera_draw,0); camera->gxlink_prios=7;
+            GObj_SetupGXLinkMax(camera,base ? HSD_GObj_803910D8 : camera_draw,base); camera->gxlink_prios=7u << base;
         }
     }
+    return camera;
+}
+
+static void dome(MuRankedWidgets* w, unsigned layer)
+{
+    /* GameSetup.c minor_load as of slippi-ssbm-c c80fcdd6: the background is the vanilla tournament
+     * scene's dome, whose animations play once, so they loop to keep the dome turning. */
+    part_init(w,&w->background,BG,layer);
+    if (w->background.root)
+        HSD_ForeachAnim(w->background.root,JOBJ_TYPE,ALL_TYPE_MASK,loop_anim,AOBJ_ARG_A);
+}
+
+/* Render Game Setup's icons over the existing Rules panel. */
+void mu_rotation_icons(const unsigned char* fighters, int count, const int x[3],
+                       int roster, int create)
+{
+    static MuRankedWidgets room;
+    static HSD_GObj* camera;
+    if (create) {
+        memset(&room,0,sizeof room);
+        camera=tournament_scene(&room,8);
+    }
+    if (count < 0) { camera->gxlink_prios=0; return; }
+    camera->gxlink_prios=(1u<<8) | (roster ? (1u<<9) | (1u<<11) : (1u<<10));
+    for (int i=0; i<8; ++i) {
+        Part* head=&room.picker[i+3].stock;
+        if (create) {
+            part_init(&room,head,STOCK,11);
+            position(head,-8.3f,(240-MU_ROSTER_Y-MU_ROSTER_STEP*i)/10.24f);
+        }
+        const int picked=i<count && fighters[i]<26;
+        if (picked) material(head,0,mu_ranked_stock_frame(fighters[i],0));
+        visibility(head,picked);
+        if (i>=3) continue;
+        Part* portrait=&room.picker[i].image;
+        if (create) part_init(&room,portrait,ICON,10);
+        if (i<count) material(portrait,1,mu_ranked_character_material(fighters[i]));
+        visibility(portrait,i<count);
+        position(portrait,(x[i]-320)/10.24f,80/10.24f);
+        if (portrait->root) {
+            portrait->root->scale=(Vec3){1.58f,1.58f,1.58f};
+            HSD_JObj* j=portrait->root->child;
+            if (j && j->next) HSD_JObjSetFlagsAll(j->next,JOBJ_HIDDEN);
+        }
+        if (i<2) {
+            Part* stock=&room.picker[i].stock;
+            if (create) part_init(&room,stock,STOCK,10);
+            if (picked) material(stock,0,mu_ranked_stock_frame(fighters[i],0));
+            position(stock,(x[i]-372)/10.24f,2.2f);
+            visibility(stock,picked);
+        }
+    }
+}
+
+MuRankedWidgets* mu_ranked_widgets_create(const MuRankedSetupModel* m)
+{
+    MuRankedWidgets* w=HSD_MemAlloc(sizeof *w);
+    unsigned i,j;
+    const MuMatchState* ms=mu_slippi_match_state();
+    if (!w) return NULL;
+    memset(w,0,sizeof *w);
+    mu_rank_badge_load_css();
+    strcpy(w->key_a,"A"); strcpy(w->key_b,"B"); strcpy(w->key_xy,"X/Y");
+    tournament_scene(w,0);
     header_text(w,m,ms);
-    part_init(w,&w->background,BG,1); part_init(w,&w->panels,PANELS,1);
+    dome(w,1);
+    part_init(w,&w->panels,PANELS,1);
     for (i=0; i<2; ++i) {
         part_init(w,&w->buttons[i],BUTTON,1); material(&w->buttons[i],1,i);
         position(&w->buttons[i],i ? 4.8f : -4.8f,-3);
@@ -631,21 +692,19 @@ void mu_ranked_widgets_draw(MuRankedWidgets* w, const MuRankedSetupModel* m, con
 {
     const MuRankedSetupStep* s=mu_ranked_setup_current(m);
     unsigned i,j,n=m->set && m->set->cur_game == 1 ? 5 : 6;
-    const MuYgU16* pool=n==5 ? m->policy.starters : m->policy.counterpicks;
+    const MuRankU16* pool=n==5 ? m->policy.starters : m->policy.counterpicks;
     int local=s && s->player == m->local_player;
     int char_step=s && (s->type == MU_SETUP_COLOR || s->type == MU_SETUP_CHARACTER);
     int active=s != NULL, disconnected=m->status == MU_SETUP_DISCONNECTED || m->status == MU_SETUP_INVALID;
-    int forfeit, color_hint;
+    int color_hint;
     char timer[8], line[256];
     unsigned col=mu_ranked_timer_text(timer,s ? s->seconds : 0,m->frames,local);
     GXColor colors[3]={{255,255,255,255},{254,202,52,255},{255,50,50,255}};
     if (!w) return;
-    forfeit=m->status == MU_SETUP_DISCONNECTED && forfeit_lines(w,m);
     header_score(w,m);
-    if (forfeit) text_set(w->text,5,""); /* the headline has the games; not "Game 2 - 1:0" */
     text_set(w->text,0,active ? timer : "");
     if (w->text) HSD_SisLib_803A74F0(w->text,0,&colors[col]);
-    visibility(&w->disconnect,disconnected && !forfeit);
+    visibility(&w->disconnect,disconnected);
     if (disconnected && w->disconnect.root) tint(w->disconnect.root,1,(GXColor){255,0,0,255});
     material(&w->description,0,disconnected ? RETURN_CSS : s ? description(m,s) : GET_READY);
     /* The colour step's art reads "Same color selected. Press X/Y to change". On a keyboard those
@@ -656,6 +715,13 @@ void mu_ranked_widgets_draw(MuRankedWidgets* w, const MuRankedSetupModel* m, con
         int visible=active && local && v->confirming && !v->dialog && (i == 0 || s->type != MU_SETUP_COLOR);
         visibility(&w->buttons[i],visible);
         state(&w->buttons[i],visible && v->button == i ? 1 : 0,0);
+        /* The button's inner joint is its yellow highlight frame: the selected button's blink fades it in
+         * and out, but the static pose holds it solid, so the unselected button looked selected (OK and
+         * Redo seemed swapped). Only the selected button shows it, as in Slippi; visibility() above shows
+         * the whole button again each frame. Ported from Hero88go/melee-unlocked 1978a687 (1.0.27). */
+        if (visible && v->button != i && w->buttons[i].root && w->buttons[i].root->child &&
+            w->buttons[i].root->child->child)
+            HSD_JObjSetFlagsAll(w->buttons[i].root->child->child,JOBJ_HIDDEN);
         if (!i) position(&w->buttons[i],s && s->type == MU_SETUP_COLOR ? 0 : -4.8f,-3);
         state(&w->turn[i],active && s->player == (i ? !m->local_player : m->local_player) ? local ? 3 : 1 : 0,0);
     }
@@ -745,5 +811,4 @@ void mu_ranked_widgets_free(MuRankedWidgets* w)
     while (w->object_count) HSD_GObjFree(w->objects[--w->object_count]);
     HSD_Free(w);
 }
-#endif
 #endif

@@ -7,6 +7,10 @@
 // are display information only, and they are only sent while set_rtx_semantics(true).
 //
 // The byte layout is defined once, in port/runtime/abi/mu_rtx_tokens.h.
+//
+// DORMANT since the path tracer was removed: nothing calls set_rtx_semantics(true) any more (only
+// MELEE_RTX_SEMANTICS=1 and the tests turn it on). Kept because the channel runs through the host API
+// table, the decompiled game's own code and the GX decoder; removing it is a protocol change.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
@@ -116,7 +120,7 @@ inline RtxDrawInfo rtx_draw_info(const RtxDecodeState& state) {
 }
 
 // Whether the native game is asked for the tokens (MuHostApi.native_rtx_semantics). Off by default;
-// the renderer turns it on while path tracing runs, MELEE_RTX_SEMANTICS=1 forces it for tests.
+// MELEE_RTX_SEMANTICS=1 forces it for tests.
 void set_rtx_semantics(bool on);
 bool rtx_semantics_enabled();
 

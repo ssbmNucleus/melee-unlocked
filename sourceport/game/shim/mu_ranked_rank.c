@@ -1,8 +1,15 @@
-/* Online CSS RankInfo, adapted from project-slippi/slippi-ssbm-c
- * Scenes/CSS/RankInfo/RankInfo.c:25-188 and Scenes/CSS/Main.c (GPL-3.0).
- * YouGame supplies the standing, words and badge; no Slippi art or server IO.
- * This panel only reads UI state. The post-set reveal belongs to Track C.
+/* Online CSS RankInfo, adapted from project-slippi/slippi-ssbm-c d7174ca
+ * Scenes/CSS/RankInfo/RankInfo.c:18-308, RankInfo.h:55-93 and Scenes/CSS/Main.c (GPL-3.0).
+ * Laid out as Slippi's: a gray "Rank" label, the rank art under it, and beside the art the rank's
+ * name with the rating (or the sets still required) under it. Like Slippi's CSS it shows only the
+ * player's own rank; the opponent's is on the setup screen (mu_ranked_widgets.c). Until client
+ * ticket 70 an opponent column of its own appeared here once matched, over Slippi's "Playing" line.
+ * This panel only reads UI state. The rank update after a set (mu_ranked_reveal.c) draws it through
+ * mu_ranked_rank_reveal while it runs. The Rank Display setting (client ticket 49) governs it: with
+ * the player's own rank off, nothing of the rank shows here, the update included.
  * SPDX-License-Identifier: GPL-3.0-or-later */
+#include "mu_slippi_character_select.h"
+#include "mu_slippi_chat.h"
 #include <mu_native.h>
 #include <mu_rank_badge.h>
 #include "mu_rank_text.h"
@@ -11,27 +18,58 @@
 #include <sysdolphin/baselib/gobj.h>
 #include <sysdolphin/baselib/gobjuserdata.h>
 #include <sysdolphin/baselib/sislib.h>
-
-/* CSS already draws the full division/practice label beside the art. */
+#include <mu_commands.h>
+#include <mu_chat_settings.h>
+/* The panel draws its own rank names; the badge draws only the art. */
 void mu_rank_badge_art_only(MuRankBadge*);
+/* mu_rank_badge.c: the art's offset for the rank update's bob. */
+void mu_rank_badge_pose(MuRankBadge*, float y, float scale, float alpha, float glow);
+/* NOTE follows the rating: the loader's dots while the rank is fetched, then the set's change
+ * (RankInfo.c:184-187, 276-301, 394-412). SET_SCORE is Unlocked's own line beside the panel. */
+enum { LABEL, NAME, RATING, NOTE, SET_SCORE, LINE_COUNT };
+/* RankInfo.c:18-23. */
+enum { WHITE = 0xFFFFFF, GRAY = 0x8E9196, LIGHT_GRAY = 0xAAADB2, RED = 0xFF0000, YELLOW = 0xFFC800 };
 
-enum { LOCAL_TITLE, LOCAL_DETAIL, OPP_TITLE, OPP_DETAIL, SET_SCORE,
-       LOCAL_LABEL, OPP_LABEL, LINE_COUNT };
+/* CSS subtexts are relative to (0,0), in tenths of a world unit, y down: Slippi's positions
+ * (RankInfo.c:171-187, 276, 394, text scale 0.01) divided by ten, and its subtext scales likewise. */
+static const float line_x[LINE_COUNT] = { -111, -64, -64, -64, 70 };
+static const float line_y[LINE_COUNT] = { 85, 110, 125, 122.4f, 115 };
+static const float line_scale[LINE_COUNT] = { .4f, .4f, .35f, .425f, .4f };
+static const unsigned line_rgb[LINE_COUNT] = { GRAY, WHITE, LIGHT_GRAY, YELLOW, WHITE };
+/* RankInfo.c:394-395: the set's change, after the rating. */
+#define NOTE_X -22.5f
+#define NOTE_Y 126.0f
+#define NOTE_SCALE .3f
+/* The rank art: its top left corner in tenths and its size (the badge draws 24 * size world units
+ * square; the art fills about 70% of that). Slippi's icon (RankInfo.c:136-144) sits under the label,
+ * level with its left edge, and spans the name and the rating beside it; these place the badge's
+ * art there (measured on the t70 pictures: the badge maps about 8.1 pixels a world unit at 640x480,
+ * the text 0.83 pixels a tenth). */
+#define ART_X -119.7f
+#define ART_Y 116.5f
+#define ART_SIZE .235f
+
+/* RankInfo.h:55-76, indexed by SlippiRank (MuPlayerRank.order). */
+static const char* const rank_names[20] = {
+    "PENDING", "BRONZE 1", "BRONZE 2", "BRONZE 3", "SILVER 1", "SILVER 2", "SILVER 3",
+    "GOLD 1", "GOLD 2", "GOLD 3", "PLATINUM 1", "PLATINUM 2", "PLATINUM 3",
+    "DIAMOND 1", "DIAMOND 2", "DIAMOND 3", "MASTER 1", "MASTER 2", "MASTER 3", "GRANDMASTER"
+};
+/* RankInfo.c:107: "????" in the font's full-width question mark; the loader takes it as six
+ * characters wide (:114). */
+#define QUESTION_MARKS "\x81\x48\x81\x48\x81\x48\x81\x48"
+
 static struct {
     HSD_Text* text;
-    MuRankBadge* badges[2];
-    float badge_x[2];
-    MuYgRank shown[2];
+    MuRankBadge* badge;
+    float note_x, note_y, note_scale;
+    MuPlayerRank shown;
     char lines[LINE_COUNT][64];
-    unsigned frames;
-    int matched;
-    MuYgU8 left_status, left;   /* the room's final for a set it gave by a leave, else 0 */
+    unsigned rgb[LINE_COUNT];
+    unsigned frames, loader, rating_len;
+    int matched, status, revealing, hidden;
 } panel;
-static const GXColor white = { 255, 255, 255, 255 };
-static const GXColor gray = { 160, 165, 175, 255 };
 
-/* CSS subtexts are relative to (0,0), in tenths of a world unit, y down.
- * Badges take world coordinates; use the same origin and font-size factor. */
 static float panel_x(float x) { return x * 0.1f; }
 static float panel_y(float y) { return y * 0.1f; }
 
@@ -48,7 +86,15 @@ static void line(int id, const char* value)
     HSD_SisLib_803A70A0(panel.text, id, "%s", value);
 }
 
-/* A long note shrinks to stay clear of the opponent column at x 70. */
+static void color(int id, unsigned rgb)
+{
+    GXColor c = { (unsigned char)(rgb >> 16), (unsigned char)(rgb >> 8), (unsigned char)rgb, 255 };
+    if (panel.rgb[id] == (rgb | 0xFF000000u)) return;
+    panel.rgb[id] = rgb | 0xFF000000u;
+    HSD_SisLib_803A74F0(panel.text, id, &c);
+}
+
+/* A long note shrinks to stay inside the screen. */
 static void score_line(const char* value)
 {
     float width = (float) strlen(value) * 20.5f, scale = 0.4f;
@@ -58,121 +104,165 @@ static void score_line(const char* value)
     line(SET_SCORE, value);
 }
 
+/* A rating as RankInfo.c:124 prints it, always with its tenth: "1590.4", "1480.0". */
+static void rating_text(char out[24], MuRankI32 tenths)
+{
+    unsigned v = tenths < 0 ? 0u - (unsigned)tenths : (unsigned)tenths;
+    sprintf(out, "%s%u.%u", tenths < 0 ? "-" : "", v / 10, v % 10);
+}
+
 static void free_panel(void* unused)
 {
     (void) unused;
-    mu_rank_badge_free(panel.badges[0]);
-    mu_rank_badge_free(panel.badges[1]);
+    mu_rank_badge_free(panel.badge);
     if (panel.text) HSD_SisLib_803A5CC4(panel.text);
     memset(&panel, 0, sizeof panel);
 }
 
-static void rank_panel(int player, const MuYgRank* rank, int status)
+static void art(const MuPlayerRank* rank)
 {
-    char detail[64], label[32], rating[24];
-    MuYgRank display = *rank;
-    int id = player ? OPP_DETAIL : LOCAL_DETAIL;
-    if (!rank->known) {
-        const char* state = status == 0 ? "Loading..." : status == 2 ? "Rank unavailable" : "Unknown";
-        strcpy(detail, state);
-    } else if (!rank->placed) {
-        mu_rank_text_label(label, rank);
-        strcpy(display.label, label);
-        mu_rank_number(rating, rank->rating);
-        sprintf(detail, mu_ranked_practice() ? "Practice rating %s" : "Rating %s", rating);
+    if (!panel.badge) {
+        panel.badge = mu_rank_badge_create(NULL, panel_x(ART_X), panel_y(ART_Y), ART_SIZE, rank);
+        mu_rank_badge_art_only(panel.badge);
+        panel.shown = *rank;
+    } else if (memcmp(&panel.shown, rank, sizeof *rank) != 0) {
+        mu_rank_badge_set(panel.badge, rank);
+        panel.shown = *rank;
+    }
+}
+
+/* RankInfo.c:92-134 and 250-261: the rank's name, the rating line and the art. status: 0 fetching,
+ * 1 fetched, 2 error. */
+static void rank_panel(const MuPlayerRank* rank, int status)
+{
+    char rating[24];
+    const char* name;
+    unsigned rating_rgb = LIGHT_GRAY;
+    MuPlayerRank shown = *rank;
+    if (status == 2) {
+        /* :250-261: "Error" for the rank and the reason in red. */
+        name = "Error";
+        strcpy(rating, "Failed to get rank");
+        rating_rgb = RED;
+        shown.known = 0;
+    } else if (!rank->known || (status == 0 && rank->order == 0)) {
+        /* :102-116: no rank yet while it is fetched shows question marks in gray, beside the
+         * unranked art. */
+        name = rank_names[0];
+        strcpy(rating, QUESTION_MARKS);
+        rating_rgb = GRAY;
+        memset(&shown, 0, sizeof shown);
+        shown.known = 1;
     } else {
-        /* Preserve YouGame's label, including IV and Challenger. No E3 enum is
-         * used for art or words: it compresses YouGame's four divisions. */
-        display.label[sizeof display.label - 1] = 0;
-        mu_rank_number(rating, rank->rating);
-        sprintf(detail, mu_ranked_practice() ? "Practice rating %s" : "Rating %s", rating);
-    }
-    if (!player && status == 0 && rank->known) strcat(detail, " - Loading...");
-    if (!player && status == 2) strcpy(detail, "Rank unavailable");
-    {
-        /* The full label carries the division beside the CSS art. */
-        int label_id = player ? OPP_LABEL : LOCAL_LABEL;
-        const char* value = rank->known ? display.label : "";
-        /* Measured advance: 20.5 CSS units at scale 1. Fit all wire labels,
-         * including Practice Platinum IV and placement totals up to 255. */
-        float width = (float)strlen(value) * 20.5f;
-        float available = player ? 156.0f : 148.0f;
-        float scale = width > available / .5f ? available / width : .5f;
-        /* 25.2 CSS units square on the title's line, four units after the wider of the title
-         * ("Your rank") and the label, and never past x 40 / 230 (local art stays below x 70).
-         * At a fixed x 40 it floated next to "Character selected", away from "Gold IV" (build 37). */
-        float left = player ? 70.0f : -112.0f;
-        float end = left + (float)strlen(panel.lines[player ? OPP_TITLE : LOCAL_TITLE]) * 20.5f * .4f;
-        float x = left + width * scale;
-        if (x < end) x = end;
-        x += 4;
-        if (x > (player ? 230.0f : 40.0f)) x = player ? 230.0f : 40.0f;
-        if (panel.badges[player] && panel.badge_x[player] != x) {
-            mu_rank_badge_free(panel.badges[player]);
-            panel.badges[player] = NULL;
+        const unsigned total = rank->placement_total ? rank->placement_total : 5;
+        name = rank_names[rank->order < 20 ? rank->order : 0];
+        if (rank->matches >= total) {
+            rating_text(rating, rank->rating);
+        } else {
+            /* :125-128 ("1 SETS REQUIRED" there). */
+            const unsigned left = total - rank->matches;
+            sprintf(rating, "%u SET%s REQUIRED", left, left == 1 ? "" : "S");
         }
-        if (!panel.badges[player]) {
-            panel.badges[player] = mu_rank_badge_create(NULL, panel_x(x),
-                panel_y(player ? 189.4f : 76.4f), 0.105f, &display);
-            mu_rank_badge_art_only(panel.badges[player]);
-            panel.badge_x[player] = x;
-            panel.shown[player] = display;
-        } else if (memcmp(&panel.shown[player], &display, sizeof display) != 0) {
-            mu_rank_badge_set(panel.badges[player], &display);
-            panel.shown[player] = display;
-        }
-        HSD_SisLib_803A7548(panel.text, label_id, scale, scale);
-        line(label_id, value);
     }
-    line(id, detail);
+    line(NAME, name);
+    line(RATING, rating);
+    color(RATING, rating_rgb);
+    panel.rating_len = rating_rgb == GRAY ? 6 : (unsigned) strlen(rating);
+    art(&shown);
+}
+
+static void note(const char* value, unsigned rgb, float x, float y, float scale)
+{
+    if (x != panel.note_x || y != panel.note_y) {
+        HSD_SisLib_803A746C(panel.text, NOTE, x, y);
+        panel.note_x = x; panel.note_y = y;
+    }
+    if (scale != panel.note_scale) {
+        HSD_SisLib_803A7548(panel.text, NOTE, scale, scale);
+        panel.note_scale = scale;
+    }
+    line(NOTE, value);
+    color(NOTE, rgb);
+}
+
+/* RankInfo.c:275-301: ".", "..", "..." in turn, a step every 15 frames, while the rank is fetched,
+ * just after the rating (six tenths a character of it). */
+static void loader(void)
+{
+    static const char* const dots[3] = { ".", "..", "..." };
+    note(panel.status == 0 ? dots[(panel.loader / 15) % 3] : "", YELLOW,
+         -64.0f + (float) panel.rating_len * 6.0f, 122.4f, .425f);
+}
+
+/* Rank Display without the player's own rank (ticket 49): the panel's lines and art go. The set
+ * score beside it is not a rank and stays. */
+static void hide_rank(void)
+{
+    line(LABEL, "");
+    line(NAME, "");
+    line(RATING, "");
+    line(NOTE, "");
+    mu_rank_badge_free(panel.badge);
+    panel.badge = NULL;
+    memset(&panel.shown, 0, sizeof panel.shown);
 }
 
 static void refresh(void)
 {
-    MuYgRanks ranks;
-    MuYgU8 e3[16];
-    unsigned got = 0;
-    int status = 1;
+    MuPlayerRanks ranks;
     int ok = mu_ranked_read_ranks(&ranks);
-    line(LOCAL_TITLE, mu_ranked_practice() ? "Practice - not rated" : "Your rank");
+    int status = ok ? mu_ranked_fetch_status() : 2;
     const MuMatchState* ms = mu_slippi_css_msrb();
-    int matched = ms->connection_state == MU_SLP_MM_OPPONENT_CONNECTING ||
-                  ms->connection_state == MU_SLP_MM_CONNECTION_SUCCESS;
-    panel.left = ok && (ranks.result.reason == MU_YG_REASON_FORFEIT_WON ||
-                        ranks.result.reason == MU_YG_REASON_FORFEIT_LOST) ? ranks.result.reason : 0;
-    panel.left_status = panel.left ? ranks.result.status : 0;
-    if (!ok) status = 2;
-    else {
-        if (mu_slippi_cmd(0xE3, NULL, 0, e3, sizeof e3, &got) == 0 && got == sizeof e3)
-            status = e3[1] <= 2 ? e3[1] : 2;
-        else status = 2;
+    if (status != 0) panel.loader = 0;
+    panel.status = status;
+    /* Slippi's CSS has no opponent rank, so only the own-rank half of the setting applies here;
+     * the setup screen's opponent badge follows the other half (mu_ranked_widgets.c). */
+    panel.hidden = !(mu_ranked_rank_visibility() & MU_RANK_SHOW_SELF);
+    if (panel.hidden) {
+        hide_rank();
+    } else if (!panel.revealing) {
+        line(LABEL, "Rank");
+        rank_panel(&ranks.self, status);
+        loader();
     }
-    rank_panel(0, &ranks.self, status);
-    if (matched) {
-        line(OPP_TITLE, mu_ranked_practice() ? "CPU practice rank" : "Opponent rank");
-        /* A missing roster standing is unknown, not an invented placement or
-         * a loader that can never finish. A failed record read is an error. */
-        rank_panel(1, &ranks.opponent, ok ? 1 : 2);
-    } else {
-        line(OPP_TITLE, "");
-        line(OPP_DETAIL, "");
-        line(OPP_LABEL, "");
-        mu_rank_badge_free(panel.badges[1]);
-        panel.badges[1] = NULL;
-        memset(&panel.shown[1], 0, sizeof panel.shown[1]);
-    }
-    panel.matched = matched;
+    panel.matched = ms->connection_state == MU_SLP_MM_OPPONENT_CONNECTING ||
+                    ms->connection_state == MU_SLP_MM_CONNECTION_SUCCESS;
+}
+
+/* The rank update (mu_ranked_reveal.c) draws the panel every frame while it runs: the rank and
+ * rating it shows, the change after the rating and the art's lift (world units, up). It asks Rank
+ * Display itself and does not call this while the player's own rank is off. */
+void mu_ranked_rank_reveal(const MuPlayerRank* shown, const char* change, unsigned rgb, float lift)
+{
+    if (!panel.text) return;
+    panel.revealing = 1;
+    panel.hidden = 0;
+    line(LABEL, "Rank");
+    rank_panel(shown, 1);
+    note(change, rgb, NOTE_X, NOTE_Y, NOTE_SCALE);
+    if (panel.badge) mu_rank_badge_pose(panel.badge, -lift, 1, 1, 0);
+}
+
+/* The update is over: the panel's own refresh takes it back on the next frame. */
+void mu_ranked_rank_reveal_end(void)
+{
+    if (!panel.revealing) return;
+    panel.revealing = 0;
+    panel.frames = 15;
+    if (panel.badge) mu_rank_badge_pose(panel.badge, 0, 1, 1, 0);
 }
 
 void mu_ranked_rank_enter(void)
 {
     HSD_GObj* owner;
     int i;
-    static const float ys[LINE_COUNT] = { 65, 105, 178, 218, 115, 85, 198 };
     /* Like SlippiCSS's chat hooks: the scene arena is discarded on transition,
      * even when destructors aren't run. Never free last scene's stale pointers. */
     memset(&panel, 0, sizeof panel);
     if (!active()) return;
+#ifndef NUCLEUS_PUBLIC_BUILD
+    mu_ranked_test_enter();
+#endif
     panel.text = mu_rank_text_create();
     if (!panel.text) return;
     panel.text->default_kerning = 1;
@@ -180,24 +270,20 @@ void mu_ranked_rank_enter(void)
     panel.text->pos_y = 0;
     panel.text->font_size.x = panel.text->font_size.y = 0.1f;
     for (i = 0; i < LINE_COUNT; ++i) {
-        int local = i == LOCAL_TITLE || i == LOCAL_LABEL || i == LOCAL_DETAIL;
-        int label = i == LOCAL_LABEL || i == OPP_LABEL;
-        float scale = label ? 0.5f : 0.4f;
-        int id = HSD_SisLib_803A6B98(panel.text,
-            local ? -112.0f : 70.0f, ys[i], "%s", "");
-        HSD_SisLib_803A7548(panel.text, id, scale, scale);
-        HSD_SisLib_803A74F0(panel.text, id,
-            (GXColor*) (label || i == SET_SCORE ? &white : &gray));
+        int id = HSD_SisLib_803A6B98(panel.text, line_x[i], line_y[i], "%s", "");
+        HSD_SisLib_803A7548(panel.text, id, line_scale[i], line_scale[i]);
+        color(id, line_rgb[i]);
     }
+    panel.note_x = line_x[NOTE]; panel.note_y = line_y[NOTE]; panel.note_scale = line_scale[NOTE];
     owner = GObj_Create(4, 5, 0x80);
     if (!owner) { free_panel(NULL); return; }
     GObj_InitUserData(owner, 4, free_panel, NULL);
-    line(LOCAL_TITLE, "Your rank");
-    line(LOCAL_DETAIL, "Loading...");
-    /* E4 is host-local (YouGame's result already arrives through its room).
-     * As RankInfo does, request it only on return from a game, not menu entry. */
-    if (mu_ranked_set()->cur_game > 1 || mu_ranked_set()->score[0] || mu_ranked_set()->score[1])
-        mu_slippi_cmd(0xE4, NULL, 0, NULL, 0, NULL);
+    /* The match result request is issued once per finished set. */
+    const unsigned need = (mu_ranked_set()->max_games + 1u) / 2u;
+    if (!mu_ranked_set()->result_requested && need &&
+        (mu_ranked_set()->score[0] >= need || mu_ranked_set()->score[1] >= need)) {
+        mu_ranked_set_mut()->result_requested = mu_ranked_fetch_result() == 0;
+    }
     refresh();
 }
 
@@ -208,7 +294,7 @@ void mu_ranked_rank_frame(void)
     const MuMatchState* ms;
     int matched;
     if (!active() || mu_slippi_css_scene_request()) return;
-    /* Scene assets can become ready after OnEnter. Badges retry in refresh(). */
+    /* Scene assets can become ready after OnEnter. The badge retries in refresh(). */
     if (!panel.text) mu_ranked_rank_enter();
     if (!panel.text) return;
     ms = mu_slippi_css_msrb();
@@ -219,14 +305,12 @@ void mu_ranked_rank_frame(void)
         panel.frames = 0;
         refresh();
     }
+    if (!panel.revealing && !panel.hidden) {
+        loader();
+        if (panel.status == 0) ++panel.loader;
+    }
     set = mu_ranked_set();
-    if (panel.left && ms->connection_state == MU_SLP_MM_IDLE && !mu_ranked_practice()) {
-        /* The room gave the set by a leave. A leave in game 1 has no score line below, so this
-         * is the only word of it on the CSS; it stays until START, like the score. */
-        if (panel.left == MU_YG_REASON_FORFEIT_WON) strcpy(score, "Opponent left: you win");
-        else strcpy(score, panel.left_status == MU_YG_RESULT_RECORDED ?
-                    "You left: counted as a loss" : "You left the set");
-    } else if (set->cur_game > 1 && set->max_games &&
+    if (set->cur_game > 1 && set->max_games &&
         (ms->connection_state == MU_SLP_MM_IDLE || matched)) {
         /* By port in the set; the local player's count first, as on the setup screen. */
         const unsigned me = (ms->local_index & 3) == 1, need = (set->max_games + 1u) / 2u;

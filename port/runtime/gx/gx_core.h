@@ -144,10 +144,11 @@ struct DrawCall {
   uint64_t identity = 0;
   std::shared_ptr<const AuthoredPose> authored_pose;
   uint64_t object_generation = 0; // Allocated JObj lifetime; zero means unobserved.
-  // Player slot (0..5) whose fighter rendered this draw, kEffectOwner for the game's effects and
-  // particles, 0xFF for everything else. Display only: it feeds the per-player tint and the
-  // particle tier of Visual effects, is not part of `identity` and never reaches a shader UID.
+  // Player slot (0..5) whose fighter rendered this draw, 0xFC..0xFE for items and effects,
+  // 0xFF for everything else. Display only: it feeds the per-player tint, sub-frame prediction
+  // and Arcade backdrop filtering, is not part of `identity` and never reaches a shader UID.
   uint8_t owner_player = 0xFF;
+  uint32_t fighter_tint = 0;  // local color overlay captured with this draw
   // The stage map gobj a draw came from (Source Port token 0xF7): its index (0..0x3F), 0x80 set when
   // the game calls it scenery, 0x40 when its props stand close behind the floor (abi/mu_stage_scenery.h);
   // 0xFF for anything else or unknown. Display only.
@@ -156,8 +157,7 @@ struct DrawCall {
   // this is what tells the model apart from everything else the same player renders.
   bool skinned = false;
   // A camera-space quad whose corners sit exactly on the edges of its camera's frustum: a stage's
-  // backdrop plane authored to fill the 4:3 view (Poke Floats' sky gradient). True widescreen leaves
-  // it at its authored projection so it fills the widened picture instead of showing as a 4:3 box.
+  // backdrop plane authored to fill the view (for example, Poke Floats' sky gradient).
   bool frustum_backdrop = false;
   // Render semantics from the native game (tokens 0xF3-0xF6, rtx_semantics.h): indices into
   // Frame::rtx. Display only, like owner_player: not part of `identity`, never in a shader UID.
@@ -206,8 +206,6 @@ struct HudPlayerSnapshot {
   bool stunned = false;
   // The community codes' overlays: Nana's damage (-1 no Nana in play) and the team (-1 not teams).
   int nana_damage = -1, team = -1;
-  // A pro AI's tag: the robot's centre right of tag_x and the room for it (640x480 units, 0 none).
-  float pro_icon_dx = 0, pro_icon_width = 0;
 };
 
 // The frame's vertex storage leaves new elements uninitialised on resize (Vertex is plain data):
@@ -231,16 +229,19 @@ struct Frame {
   std::vector<EfbCopy> copies;
   std::vector<FrameCommand> commands;
   std::array<HudPlayerSnapshot, 4> hud_players{};
-  std::array<std::string, 4> player_names{};
+  std::shared_ptr<const std::array<std::string, 4>> player_names;
   uint64_t sequence = 0;
   uint32_t source_retrace = 0, source_match_frame = 0;
+  int32_t source_replay_frame = INT32_MIN;
   // The game's scene controller when this frame was finished: major scene (2 VS, 0x1C training,
   // 1 the menus) and the minor scene within it (2 is in-game for the match modes; the character and
   // stage selects come before it). Read on the simulation thread; the presentation thread decides
   // from it whether there is a match on screen.
   uint8_t scene_major = 0, scene_minor = 0;
+  float widescreen_aspect = 0.0f;   // aspect used by the game's draw camera, zero for the authored picture
   double time = 0.0;   // host seconds of the retrace this frame belongs to (see host::frame_time)
   host::TickTiming tick;   // latency trace: the tick that produced this frame (host::tick_timing)
+  double replay_period = 0.0;  // Slow replay interval, in seconds. tick.target is its release time.
   // The game's timeline jumped between the previous frame and this one: an online rollback loaded
   // an older state and simulated forward again. The two frames are not neighbours in time, so
   // nothing may be blended between them (see mark_discontinuity).
@@ -253,11 +254,6 @@ struct Frame {
   int8_t test_fill = -1;
   // Render semantics the native game sent with this frame's draws (empty unless rtx_semantics_enabled).
   RtxFrameSemantics rtx;
-  // The native online character select's mark (private token 0xF8, mncharsel.c): the index in
-  // `commands` of the first draw after the background, icons and panels, where the coins and hands
-  // begin. The renderers draw the Arena card into the picture there (arena_panel::under_hand_draw_data).
-  // -1 for none.
-  int32_t under_hand_command = -1;
   // Reserve enough storage for an ordinary match before the first large scene is decoded. DrawCall
   // is about 5 KB, so a vector growth during a Stadium transformation can otherwise copy several
   // megabytes on the simulation thread and miss a 16.7 ms frame. Recycled frames retain this memory.
@@ -282,7 +278,7 @@ struct Frame {
   // and the renderer decides when to present by comparing sequences. Leaving a stale one on a
   // buffer that is about to be refilled is only harmless while every producer remembers to assign
   // one before pushing.
-  void clear() { vertices.clear(); segments.clear(); draws.clear(); copies.clear(); commands.clear(); hud_players = {}; player_names = {}; sequence = 0; source_retrace = source_match_frame = 0; time = 0.0; tick = {}; discontinuous = false; hard_cut = false; test_fill = -1; under_hand_command = -1; rtx.clear(); }
+  void clear() { vertices.clear(); segments.clear(); draws.clear(); copies.clear(); commands.clear(); hud_players = {}; player_names = {}; sequence = 0; source_retrace = source_match_frame = 0; source_replay_frame = INT32_MIN; widescreen_aspect = 0.0f; time = 0.0; tick = {}; discontinuous = false; hard_cut = false; test_fill = -1; rtx.clear(); }
 };
 
 // Display latency test for photodiode testers that press X + D-pad Down (LDAT, pico lag testers;
@@ -296,14 +292,10 @@ int presented_test_fill();
 
 // The panel publishes visual-only HUD controls to the simulation thread.
 void set_hud_scales(int stocks_percent, int damage_percent, bool pal_stocks);
-// The same sizes for the native game (MuHostApi.hud_scales): stock | damage << 8, percent.
+// Native game HUD settings: stock and damage scales in bytes 0 and 1, hide percents at bit 16.
 uint32_t hud_scales_packed();
-// "Low poly fighters" (RenderOptions::low_poly_fighters), published the same way: the native game
-// reads it through MuHostApi.display_options, the Static Recomp's parts hook (host.cpp) reads it live.
-void set_low_poly_fighters(bool on);
-bool low_poly_fighters_active();
-// "Fountain of Dreams reflections" (RenderOptions::fod_reflections) for the Source Port, read through
-// MuHostApi.display_options when the stage loads. The Static Recomp follows the Gecko list instead.
+void set_hide_percents(bool on);
+// "Fountain of Dreams reflections" is read through MuHostApi.display_options at stage load.
 void set_fod_reflections(bool on);
 bool fod_reflections_active();
 // "Character select background plays through" (RenderOptions::css_background_free), read by both engines.
@@ -317,51 +309,39 @@ bool player_tags_always_active();
 // player's choosing (0 the port's own, else 0x1000000 | RGB). Offline each port's own setting; in an
 // online match the player's "Online" colour on their own slot and, on an opponent's slot, the colour that
 // opponent sent (Melee Unlocked players send it after connecting; Slippi Dolphin sends none, so their
-// port colour stays). Team matches keep the team colours. Display only. The presets offered beside the
-// colour wheel are the game's own: the 18 colours of 20XX TE (shim/mu_te_menus.c).
+// port colour stays). KO blasts in team matches keep the team colours. Display only. The presets offered beside the
+// colour wheel are the game's own: the 18 shield colors in the shared palette.
 constexpr int kShieldColorCount = 18;
 extern const uint8_t kShieldColorRgb[kShieldColorCount][3];
 extern const char* const kShieldColorNames[kShieldColorCount];
 void set_shield_colors(const uint32_t ports[4], uint32_t online);
+constexpr uint32_t kShieldPortColor = 0x2000000u;  // Online explicitly uses the port color instead of inheriting P1.
+uint32_t shield_color_preference(int profile);
+bool set_shield_color_preference(int profile, uint32_t color);
 uint32_t shield_color_online();   // the player's own online colour, for the connect message
 uint32_t shield_color(int slot);   // 0 the port's own, else 0x1000000 | RGB
 // "Arcade look" bits (MU_DISPLAY_OPTION_HITBOXES and the next two, and the renderer's 2D camera), from
-// four places: the saved settings, the Practice menu's Tools rows for this session, a recognised mod
-// disc while its profile is active, and a pasted always-display hitbox code that is switched on. The
+// the saved checkbox, the Practice menu's Tools rows, and a pasted always-display hitbox code. The
 // native game reads their union each draw.
-enum class ArcadeSource { Settings, Practice, Pack, Codes, Count };
-// The same values as MU_DISPLAY_OPTION_HITBOXES and the next two (source_host.cpp asserts it); the
+enum class ArcadeSource { Settings, Practice, Codes, Count };
+// The same values as MU_DISPLAY_OPTION_HITBOXES and the next two (source_host_options.cpp asserts it); the
 // game reads only these (and the grid). The host's own: the 2D camera and the combo counter.
 constexpr uint32_t kArcadeHitboxes = 0x20u, kArcadeProjectileHitboxes = 0x40u, kArcadeHitboxesBehind = 0x80u,
                    kArcadeGrid = 0x100u;
 constexpr uint32_t kArcadeGameBits = kArcadeHitboxes | kArcadeProjectileHitboxes | kArcadeHitboxesBehind | kArcadeGrid;
 constexpr uint32_t kArcadeCamera2d = 0x10000u, kArcadeComboCounter = 0x20000u;
-template <class Options> uint32_t arcade_settings_bits(const Options& o) {
-  return (o.arcade_hitboxes ? kArcadeHitboxes : 0u) | (o.arcade_projectile_hitboxes ? kArcadeProjectileHitboxes : 0u) |
-         (o.arcade_hitboxes_behind ? kArcadeHitboxesBehind : 0u) | (o.arcade_camera_2d ? kArcadeCamera2d : 0u) |
-         (o.arcade_combo_counter ? kArcadeComboCounter : 0u) | (o.arcade_backdrop == 2 ? kArcadeGrid : 0u);
-}
 void set_arcade_display(ArcadeSource source, uint32_t bits);
 // Without the hitboxes and the combo counter while clean_replay_active(): the look's own picture
 // (its grid, its 2D camera) stays.
 uint32_t arcade_display();
 // "Clean replays" (Overlays) is on and a replay is playing: nothing of ours is drawn over the game.
 bool clean_replay_active();
-// The native game's players (MuHostApi.hud_player), each drawn frame: the Static Recomp reads the
-// same HUD objects from guest RAM (capture_match_hud). Simulation thread.
+// The native game submits its HUD players once per drawn frame on the simulation thread.
 void set_native_hud_player(int slot, bool present, int damage, int stocks, float tag_x, float tag_y,
                            bool tag_visible);
 void set_native_hud_combo(int slot, int link, float percent, bool stunned);   // MuHostApi.hud_combo, simulation thread
 // Since host API 31 (upstream's 24): Nana's damage and the player's team, for the community codes' overlays.
 void set_native_hud_extras(int slot, int nana_damage, int team);
-void set_native_hud_pro_tag(int slot, float dx, float width);
-// The actions in which a fighter cannot act for the combo counter: damage and tumble, down and tech,
-// grabbed, thrown and carried (ftCo_MS_* ids; the game's mu_combo_stun_action is the same list).
-inline bool combo_stun_action(uint32_t a) {
-  return a == 38 || (a >= 75 && a <= 91) || (a >= 183 && a <= 204) || (a >= 223 && a <= 232) ||
-         (a >= 239 && a <= 243) || (a >= 266 && a <= 296);
-}
-
 // Whether a frame certainly shows a running match. Anything else counts as a menu: the character and
 // stage selects are minor scenes 0 and 1 of every mode that plays a match, the match is 2 and up.
 inline bool frame_in_match(const Frame& f) {
@@ -409,18 +389,6 @@ inline bool frame_in_app_match(const Frame& f) {
   return !vs_family || f.scene_minor <= 3;
 }
 
-// Whether a frame's scene is presented wide when a widescreen mode is on. Every screen in the game
-// is drawn through perspective cameras, which both widescreen modes widen (the Slippi code in the
-// game, True 16:9 in build_projection), so every scene is, except the opening movie: a video on
-// the 2D layer, which nothing widens and which would only be stretched.
-// This used to be a list of the modes that play a match. The main menu was left out because its
-// camera was not being widened (see is_authored_fullscreen), and the list also missed Home-Run
-// Contest, Multi-Man Melee and the Special Melee modes. Every scene left out was shown squeezed
-// into a 73:60 box when the Slippi code was on, since the game had widened it all the same.
-inline bool frame_has_widenable_scene(const Frame& f) {
-  return f.scene_major != 0x18;   // GM_OPENING_MV
-}
-
 // A mod can draw a perspective HUD before the world. Prefer a fighter's camera so that HUD
 // neither receives temporal scene filtering nor follows the world's sub-frame camera motion.
 inline const DrawCall* frame_scene_draw(const Frame& f) {
@@ -433,158 +401,53 @@ inline const DrawCall* frame_scene_draw(const Frame& f) {
   return fallback;
 }
 
-// "Visual effects" (Reduced / Minimal): whether a draw is decoration the player chose to skip. Only
-// during a match, so menus are never touched: an earlier version applied everywhere and hid the
-// stage select pointer and menu text, which are drawn the same way as a hit spark. Only blended
-// draws of the world camera that do not write depth qualify, so fighters, the stage and the HUD
-// always draw. Reduced skips additive ones (glow, sparks, flashes); Minimal also skips any that
-// neither write nor test depth (screen overlays in the world). Display only: guest memory is
-// untouched, so it cannot desync and two players may use different levels.
-//
-// "Of the world camera" is the projection the fighters are drawn with. A HUD drawn in perspective
-// has a camera of its own, and text from the game's text library neither tests nor writes depth:
-// without this test Minimal removed a mod's song title banner text and left its empty backing.
-// owner_player of a draw made by a particle dispatcher (class 8, no user data).
-constexpr uint8_t kEffectOwner = 0xFE;
-constexpr uint8_t kModelEffectOwner = 0xFC; // class-8 EF_Effect objects with their own GObj
-constexpr uint8_t kGameplayOwner = 0xFD;   // items/projectiles and model effects (shields, reflectors)
-struct EffectsFilter {
-  int level = 0;                // 0 = nothing is skipped this frame
-  uint32_t projection[6] = {};  // XF 0x1020..0x1025 of the world camera
-};
-inline EffectsFilter effects_filter(const Frame& f, int level) {
-  EffectsFilter e;
-  if (level <= 0 || !frame_in_match(f)) return e;
-  const DrawCall* scene = frame_scene_draw(f);
-  if (!scene) return e;
-  std::memcpy(e.projection, &scene->xf_regs[0x20], sizeof e.projection);
-  e.level = level;
-  return e;
-}
-inline bool skip_for_effects(const EffectsFilter& e, const DrawCall& dc) {
-  if (dc.owner_player == kGameplayOwner || dc.owner_player < 6) return false;
-  if (e.level <= 0 || dc.xf_regs[0x26] != 0 || !(dc.bp.blendmode() & 1)) return false;
-  const uint32_t zmode = dc.bp.zmode();
-  if (zmode & 0x10) return false;                                   // writes depth: part of the scene
-  if (std::memcmp(e.projection, &dc.xf_regs[0x20], sizeof e.projection) != 0) return false;   // another camera
-  const bool additive = ((dc.bp.blendmode() >> 5) & 7) == 1;         // destination factor ONE
-  // A fighter's model effects: the shield bubble and reflectors blend over the scene and always
-  // stay. No decorative particles also drops the additive glows of moves (Mario's tornado swirl),
-  // which kept drawing at that level.
-  if (dc.owner_player == kModelEffectOwner) return e.level >= 3 && additive;
-  if (additive || (e.level >= 2 && !(zmode & 1))) return true;
-  // No decorative particles (3): every other blended draw of the particle dispatchers as well, the
-  // smoke and dust that Reduced keeps and that can cover a fighter. Fighters with their shields,
-  // items (projectiles) and the stage do not carry that token and stay.
-  return e.level >= 3 && dc.owner_player == kEffectOwner;
-}
-
-// A fighter draw with its colour overlay on (hit flashes, charge glow, invincibility blink): ftMaterial
-// appends one last TEV stage after the material's own, either the light overlay CPREV + colour * RASA
-// (ftMaterial_800BF534) or the colour overlay lerp(CPREV, colour, ratio) (ftMaterial_800BF6BC), its
-// inputs a colour register or a constant. False when that stage adds nothing (ratio or colour 0).
-inline bool fighter_overlay_draw(const DrawCall& dc) {
-  if (dc.owner_player >= 6) return false;
-  const int n = (int)dc.bp.numtevstages();
-  const uint32_t cc = dc.bp.tev_color(n);
-  const uint32_t a = (cc >> 12) & 15, b = (cc >> 8) & 15, c = (cc >> 4) & 15, d = cc & 15;
-  auto reg = [](uint32_t sel) { return sel == 2 || sel == 4 || sel == 6 || sel == 14; };   // C0, C1, C2, konst
-  // The value an input of that stage reads (RGB summed, 0..765).
-  auto value = [&](uint32_t sel) -> int {
-    if (sel == 14) {
-      const int k = dc.bp.ksel_kc(n);
-      if (k < 8) return 765 - 96 * k;   // the fixed constants 1, 7/8, ... 1/8
-      if (k >= 12 && k < 16) return dc.tev_kcolors[k - 12][0] + dc.tev_kcolors[k - 12][1] + dc.tev_kcolors[k - 12][2];
-      if (k >= 16 && k < 32) return 3 * dc.tev_kcolors[(k - 16) & 3][(k - 16) >> 2];
-      return 0;
-    }
-    const int r = (int)sel / 2;   // C0 1, C1 2, C2 3
-    return dc.tev_colors[r][0] + dc.tev_colors[r][1] + dc.tev_colors[r][2];
-  };
-  if (a == 15 && reg(b) && c == 11 && d == 0) return value(b) > 6;          // light overlay
-  if (a == 0 && reg(b) && reg(c) && d == 15) return value(c) > 6;           // colour overlay
-  return false;
-}
-
-// One of the scene's effects: a particle, one of the game's effect objects, or an item or model effect
-// (a projectile's glow, the shield bubble) that blends or does not write depth. The path tracer makes
-// the bright ones light the scene (gx_fx_lights.h).
-inline bool scene_effect_draw(const DrawCall& dc) {
-  if (dc.xf_regs[0x26] != 0) return false;   // orthographic: the HUD's
-  const bool particle = dc.rtx.pass == 1;   // MU_RTX_PASS_PARTICLES (abi/mu_rtx_tokens.h)
-  const bool effect_owner = dc.owner_player == kEffectOwner || dc.owner_player == kModelEffectOwner ||
-                            dc.owner_player == kGameplayOwner;
-  if (!particle && !effect_owner) return false;
-  const uint32_t zm = dc.bp.zmode();
-  const bool writes_depth = (zm & 1) && ((zm >> 4) & 1);
-  return (dc.bp.blendmode() & 1) || !writes_depth;
-}
-// The RTX Remix bridge leaves these out of Remix's scene; the renderer composes them, exactly as the
-// game drew them, into the layer laid over Remix's picture (fireballs, sparks, flashes, shields).
-inline bool remix_effect_draw(const DrawCall& dc) { return scene_effect_draw(dc); }
-
-// "Lightweight" (RenderOptions::lightweight, 0 to 5): one ladder of display-only savings for weak
-// PCs, each level including the ones below it. 1 low poly fighters, 2 no stage backgrounds, 3 flat
-// shading (no textures, Visual effects at Minimal), 4 the lowest image settings, 5 wireframe.
-// Only draws of the world camera in a running match are touched, with the same gate Visual effects
-// uses, so menus, the HUD and the pause screen always draw as the game made them. Guest memory is
-// never written here, so online play, replays and the state digest are the same at every level.
-constexpr int kLightweightLevels = 6;
-void set_lightweight_level(int level);
-int lightweight_level();
-// What the last finished match frame drew and skipped (all backends), for the settings hint.
-struct LightweightCounts { uint32_t drawn = 0, skipped = 0; };
-LightweightCounts lightweight_last_counts();
-void lightweight_count(bool skipped);
-void lightweight_publish_counts();
-
-struct LightweightFilter {
-  int level = 0;                // 0 = nothing changes this frame
+// Per-frame match scene filter for the Arcade look's 2D camera and plain/grid backdrop.
+// Only draws of the world camera in a running match are touched, so menus, the HUD and the pause
+// screen always draw as the game made them. Display only: guest memory is untouched.
+struct MatchSceneFilter {
   uint32_t projection[6] = {};  // XF 0x1020..0x1025 of the world camera
   float fighter_far = 0;        // the farthest fighter's view-space z (negative, the camera looks down -z)
   bool have_fighters = false;
-  bool in_match = false;        // a running match with a world camera (projection is set): looks apply to it
+  bool in_match = false;        // a running match with a world camera (projection is set)
   float plane_z = 0;            // Arcade look "2D camera": the fighters' view-space z (median of their bones), 0 = none yet
-  bool backdrop_off = false;    // stage backdrops are skipped: Lightweight 2 and up, or the Arcade look's background
+  bool backdrop_off = false;    // stage backdrops are skipped for the Arcade look's grid backdrop
 };
 // Arcade look "2D camera" (gx_shader.cpp build_projection): the world camera becomes orthographic,
-// matching the perspective picture on the plane the fighters stand on. Display only. Header only, like
-// look_filter_slot: tests link the frame filter without the rest of gx.
+// matching the perspective picture on the plane the fighters stand on. Display only. Header only:
+// tests link the frame filter without the rest of gx.
 inline std::atomic<bool>& arcade_camera_2d_slot() { static std::atomic<bool> on{false}; return on; }
 inline void set_arcade_camera_2d(bool on) { arcade_camera_2d_slot().store(on, std::memory_order_relaxed); }
 inline bool arcade_camera_2d_active() { return arcade_camera_2d_slot().load(std::memory_order_relaxed); }
-// Arcade look "Background" (0 the stage's own, 1 plain colour): the backdrop skip of Lightweight level 2
-// on its own, with the colour (gx_retro.h look_clear_colour) behind. Display only.
-inline std::atomic<uint8_t>& arcade_backdrop_slot() { static std::atomic<uint8_t> mode{0}; return mode; }
+// The Arcade preset's grid and backdrop colors.
+constexpr uint32_t kArcadeGridColor = 0x3A4458, kArcadeBackdropColor = 0x1E2430;
+inline std::atomic<bool>& arcade_backdrop_enabled() { static std::atomic<bool> on{false}; return on; }
+inline void publish_arcade_look(bool on) {
+  set_arcade_display(ArcadeSource::Settings, on ? kArcadeGameBits | kArcadeCamera2d | kArcadeComboCounter : 0u);
+  arcade_backdrop_enabled().store(on, std::memory_order_relaxed);
+}
+inline uint32_t arcade_clear_colour(bool in_match, uint32_t colour) {
+  if (in_match && arcade_backdrop_enabled().load(std::memory_order_relaxed))
+    return (colour & 0xFF000000u) | kArcadeBackdropColor;
+  return colour;
+}
 // A stage piece counts as background when all of it lies this many world units behind the
 // farthest fighter. Melee plays on the z = 0 plane: platforms, ledges and walls sit within a few
 // units of it, scenery is tens to thousands of units back.
-constexpr float kLightweightBackgroundDepth = 60.0f;
+constexpr float kArcadeBackdropDepth = 60.0f;
 
-// The view-space z of a vertex: row 2 of its position matrix (GX keeps model-view matrices).
-inline float lightweight_view_z(const DrawCall& d, const Vertex& v) {
-  const int row = (int)(v.posmtx & 0x3F);
-  if (row + 2 >= 64) return 0;
-  const float* m = &d.posMatrices[(row + 2) * 4];
-  return m[0] * v.pos[0] + m[1] * v.pos[1] + m[2] * v.pos[2] + m[3];
-}
-// MELEE_TEST_LIGHTWEIGHT_LOG=1 (tests): every 600th match frame, the depths the background rule sees.
-void lightweight_debug(const Frame& f, const LightweightFilter& e);
 // MELEE_TEST_ARCADE_LOG=1 (tests): on the 200th match frame with the 2D camera on, every draw of the
 // world camera's projection with its depth, so the draws the camera must leave alone can be told apart.
-void arcade_debug(const Frame& f, const LightweightFilter& e);
-inline bool lightweight_world_draw(const LightweightFilter& e, const DrawCall& d) {
-  return (e.level > 0 || e.backdrop_off) && d.xf_regs[0x26] == 0 &&
+void arcade_debug(const Frame& f, const MatchSceneFilter& e);
+inline bool match_world_draw(const MatchSceneFilter& e, const DrawCall& d) {
+  return e.backdrop_off && d.xf_regs[0x26] == 0 &&
          std::memcmp(e.projection, &d.xf_regs[0x20], sizeof e.projection) == 0;
 }
-inline LightweightFilter lightweight_filter_build(const Frame& f, int level) {
-  lightweight_publish_counts();
-  LightweightFilter e;
+inline MatchSceneFilter match_scene_filter_build(const Frame& f) {
+  MatchSceneFilter e;
   if (!frame_in_match(f)) return e;
   const DrawCall* scene = frame_scene_draw(f);
   if (!scene) return e;
-  // The world camera is known in every match, so looks (gx_retro.h) can tell fighters and stage from menus even
-  // with the Lightweight level at 0.
+  // The world camera is known in every match, for Arcade's 2D camera and backdrop.
   std::memcpy(e.projection, &scene->xf_regs[0x20], sizeof e.projection);
   e.in_match = true;
   if (arcade_camera_2d_active()) {
@@ -608,68 +471,52 @@ inline LightweightFilter lightweight_filter_build(const Frame& f, int level) {
     e.plane_z = last_plane;
     arcade_debug(f, e);
   }
-  e.backdrop_off = level >= 2 || arcade_backdrop_slot().load(std::memory_order_relaxed) != 0;
-  if (level <= 0 && !e.backdrop_off) return e;
-  e.level = std::max(level, 0);
-  if (e.backdrop_off) {
-    // The play plane's depth: the nearest skinned model of the world camera, which is a fighter
-    // (draw owners are only tracked for the L-cancel indicator, so they cannot be relied on here).
-    // A skinned piece of scenery further back (Whispy, a crowd) only moves this nearer the camera
-    // if nothing else is skinned, and then the rule skips less, never more.
-    for (const auto& d : f.draws) {
-      if (!d.skinned || !lightweight_world_draw(e, d)) continue;
-      const int row = (int)(d.matrix_index_a & 0x3F);
-      if (row + 2 >= 64) continue;
-      const float z = d.posMatrices[(row + 2) * 4 + 3];
-      if (!std::isfinite(z)) continue;
-      if (!e.have_fighters || z > e.fighter_far) e.fighter_far = z;
-      e.have_fighters = true;
-    }
+  e.backdrop_off = arcade_backdrop_enabled().load(std::memory_order_relaxed);
+  if (!e.backdrop_off) return e;
+  // The play plane's depth: the nearest skinned model of the world camera, which is a fighter.
+  // A skinned piece of scenery further back (Whispy, a crowd) only moves this nearer the camera
+  // if nothing else is skinned, and then the rule skips less, never more.
+  for (const auto& d : f.draws) {
+    if (!d.skinned || !match_world_draw(e, d)) continue;
+    const int row = (int)(d.matrix_index_a & 0x3F);
+    if (row + 2 >= 64) continue;
+    const float z = d.posMatrices[(row + 2) * 4 + 3];
+    if (!std::isfinite(z)) continue;
+    if (!e.have_fighters || z > e.fighter_far) e.fighter_far = z;
+    e.have_fighters = true;
   }
-  lightweight_debug(f, e);
   return e;
 }
-// The filter of the frame being drawn, for the pixel constants (gx_shader.cpp fill_ps_constants), which only
-// see the draw. Set by lightweight_filter on the renderer's thread.
-inline LightweightFilter& look_filter_slot() { static LightweightFilter f; return f; }   // header only: tests link gx_shader alone
-inline void set_look_filter(const LightweightFilter& e) { look_filter_slot() = e; }
-inline const LightweightFilter& look_filter() { return look_filter_slot(); }
-inline LightweightFilter lightweight_filter(const Frame& f, int level) {
-  const LightweightFilter e = lightweight_filter_build(f, level);
-  set_look_filter(e);
+// The filter of the frame being drawn, for gx_shader.cpp build_projection (2D camera).
+// Set by match_scene_filter on the renderer's thread.
+inline MatchSceneFilter& match_scene_filter_slot() { static MatchSceneFilter f; return f; }   // header only: tests link gx_shader alone
+inline void set_match_scene_filter(const MatchSceneFilter& e) { match_scene_filter_slot() = e; }
+inline const MatchSceneFilter& match_scene_filter_current() { return match_scene_filter_slot(); }
+inline MatchSceneFilter match_scene_filter(const Frame& f) {
+  const MatchSceneFilter e = match_scene_filter_build(f);
+  set_match_scene_filter(e);
   return e;
 }
-// Level 2 and up: a piece of the stage that lies wholly behind the play plane. Fighters and items
-// (they have an owner or are skinned) never count, nor does anything off the world camera. With no
-// fighter in view (a cut-in, the results walk-off) nothing is skipped.
-inline bool lightweight_background(const LightweightFilter& e, const Frame& f, const DrawCall& d) {
+// Arcade plain/grid background: a piece of the stage that lies wholly behind the play plane.
+// Fighters and items (they have an owner or are skinned) never count, nor does anything off the
+// world camera. With no fighter in view (a cut-in, the results walk-off) nothing is skipped.
+inline bool arcade_backdrop_draw(const MatchSceneFilter& e, const Frame& f, const DrawCall& d) {
   // Scenery the game itself names (Whispy, Fountain of Dreams' trees, Yoshi's Story's clouds): off
   // whatever its depth, which on those stages is the fighters' own.
-  if (e.backdrop_off && e.have_fighters && d.stage_map != 0xFF && (d.stage_map & 0x80) && lightweight_world_draw(e, d)) return true;
-  if (!e.backdrop_off || !e.have_fighters || d.owner_player != 0xFF || d.skinned || !lightweight_world_draw(e, d)) return false;
+  if (e.backdrop_off && e.have_fighters && d.stage_map != 0xFF && (d.stage_map & 0x80) && match_world_draw(e, d)) return true;
+  if (!e.backdrop_off || !e.have_fighters || d.owner_player != 0xFF || d.skinned || !match_world_draw(e, d)) return false;
   // The frame's own vertices: a stage piece is rigid, so the sub-frame solver never rewrites them.
   const Vertex* v = d.first_vertex + (size_t)d.vertex_count <= f.vertices.size() ? f.vertices.data() + d.first_vertex : nullptr;
   if (!v || d.vertex_count == 0) return false;
-  // Only what the camera can see counts: stage backdrops are domes and planes thousands of units
-  // across that pass beside and behind the camera, so their far edges say nothing. A vertex is in
-  // view when it is in front of the camera and inside a cone wider than any Melee lens.
-  // Level 5 (wireframe) keeps only what touches the play plane: a band 20 units behind to 30 in front of the
-  // fighters (platforms, floors, walls, ledges). Scenery further back or in front (trees, poles, building fronts,
-  // foreground props) goes too, so the lines stay readable and there are fewer draws.
-  const bool band = e.level >= 5;
   // A stage map the game marks as holding props close behind the floor (token 0xF7, bit 0x40): those
   // props go from 8 units behind the fighters (Yoshi's Story's trees, Fountain of Dreams' tower).
   const bool tight = d.stage_map != 0xFF && (d.stage_map & 0x40);
-  const float limit = e.fighter_far - (tight ? 8.0f : band ? 20.0f : kLightweightBackgroundDepth);
-  const float front = e.fighter_far + 30.0f;
+  const float limit = e.fighter_far - (tight ? 8.0f : kArcadeBackdropDepth);
   bool seen = false;
   float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
   // The piece's extent first. A piece that surrounds the camera (Battlefield's sky sphere, about 1100
   // units across with the camera inside it) is scenery whatever the depth of the point that happens
-  // to be in a corner of the view: its inner wall passes within the play plane's depth there, and as
-  // the camera moved the whole sky drew for a few frames at a time (a player's replay: 33 flashes of
-  // Battlefield's sky through the Arcade look's plain background in one game). No stage floor, wall
-  // or platform surrounds the camera.
+  // to be in a corner of the view. No stage floor, wall or platform surrounds the camera.
   for (uint32_t i = 0; i < d.vertex_count; ++i) {
     const int row = (int)(v[i].posmtx & 0x3F);
     if (row + 2 >= 64) return false;
@@ -688,53 +535,30 @@ inline bool lightweight_background(const LightweightFilter& e, const Frame& f, c
     const float z = p[2];
     if (z >= 0 || std::abs(p[0]) > -z * 1.5f || std::abs(p[1]) > -z * 1.5f) continue;   // out of view
     seen = true;
-    if (z >= limit && (!band || z <= front)) return false;   // something visible is on the play plane: keep it
+    if (z >= limit) return false;   // something visible is on the play plane: keep it
   }
   if (seen) return true;
-  // Nothing of it in view by its corners: background when all of it lies behind the play plane (in
-  // the band, also wholly in front), or it is a dome or backdrop plane far larger than any stage
-  // floor (a floor spanning the screen keeps drawing). Without the depth test a backdrop smaller
-  // than that, such as Yoshi's Story's sky, was skipped while a corner was in view and drawn while
-  // none was, so it flickered on and off as the camera zoomed.
-  if (hi[2] < limit || (band && lo[2] > front)) return true;
+  // Nothing of it in view by its corners: background when all of it lies behind the play plane,
+  // or it is a dome or backdrop plane far larger than any stage floor (a floor spanning the screen keeps drawing).
+  if (hi[2] < limit) return true;
   return hi[0] - lo[0] > 3000.0f || hi[1] - lo[1] > 3000.0f || hi[2] - lo[2] > 3000.0f;
 }
-// The answer of lightweight_background for draw `index` of frame `f`, remembered for that game frame: an
+// The answer of arcade_backdrop_draw for draw `index` of frame `f`, remembered for that game frame: an
 // uncapped display presents each game frame many times, and the test reads every vertex of a stage piece, so
 // it is decided once (the first present) and reused. -1: not decided yet. Renderer thread only.
-int8_t& lightweight_skip_slot(const Frame& f, size_t index, int level);
-// One call per draw in every backend: skip it or not, and count it for the settings hint.
-inline bool skip_for_lightweight(const LightweightFilter& e, const Frame& f, const DrawCall& d) {
-  if (e.level <= 0 && !e.backdrop_off) return false;
-  // The Arcade look's plain background also drops the planes made to fill the camera's view behind
-  // the stage (DrawCall::frustum_backdrop: a sky or gradient), which Lightweight keeps.
-  if (e.in_match && d.frustum_backdrop && arcade_backdrop_slot().load(std::memory_order_relaxed) != 0) {
-    lightweight_count(true);
-    return true;
-  }
+int8_t& arcade_backdrop_skip_slot(const Frame& f, size_t index);
+// One call per draw in every backend: skip stage backdrops when Arcade's plain/grid background is on.
+inline bool skip_for_arcade_backdrop(const MatchSceneFilter& e, const Frame& f, const DrawCall& d) {
+  if (!e.backdrop_off) return false;
+  if (e.in_match && d.frustum_backdrop) return true;
   const size_t index = (size_t)(&d - f.draws.data());
-  bool skip;
   if (index < f.draws.size()) {
-    int8_t& slot = lightweight_skip_slot(f, index, e.level + (e.backdrop_off ? 16 : 0));
-    if (slot < 0) slot = lightweight_background(e, f, d) ? 1 : 0;
-    skip = slot != 0;
-  } else {
-    skip = lightweight_background(e, f, d);   // a copy of a draw, not the frame's own
+    int8_t& slot = arcade_backdrop_skip_slot(f, index);
+    if (slot < 0) slot = arcade_backdrop_draw(e, f, d) ? 1 : 0;
+    return slot != 0;
   }
-  lightweight_count(skip);
-  return skip;
+  return arcade_backdrop_draw(e, f, d);   // a copy of a draw, not the frame's own
 }
-// Level 3 and up: no textures on world draws (every slot reads one white texel). A blended draw
-// that writes no depth (smoke, sparks, the stars of a KO) keeps its texture: its shape is the
-// texture's alpha, and with one white texel each one was drawn as a solid square.
-inline bool lightweight_flat(const LightweightFilter& e, const DrawCall& d) {
-  if ((d.bp.blendmode() & 1) && !(d.bp.zmode() & 0x10)) return false;
-  return d.owner_player != kGameplayOwner && d.owner_player != kModelEffectOwner && e.level >= 3 && lightweight_world_draw(e, d);
-}
-// Level 5: world draws as lines.
-inline bool lightweight_wire(const LightweightFilter& e, const DrawCall& d) { return d.owner_player != kGameplayOwner && d.owner_player != kModelEffectOwner && e.level >= 5 && lightweight_world_draw(e, d); }
-// Visual effects in force: Lightweight 3 and up holds them at Minimal.
-inline int lightweight_effects_level(int effects_level, int lightweight) { return lightweight >= 3 ? std::max(effects_level, 2) : effects_level; }
 
 // Marks the next finished frame as discontinuous. Called on the simulation thread when the game's
 // state is replaced wholesale (a rollback's savestate load), which only the host knows about.
@@ -764,11 +588,6 @@ struct Backend {
   virtual std::string profile_line() const { return {}; }
   virtual void set_present_deadline(double) {}
   virtual double presentation_wait_seconds() const { return 0; }
-  // NVIDIA Reflex pacing for the threaded renderer: reflex_pacing(cap_hz) applies Reflex's own frame
-  // limit (cap_hz, 0 = none) and says whether Reflex holds the frame rate; reflex_sleep() is then
-  // called once at the start of each presented frame, before its moment in time is chosen.
-  virtual bool reflex_pacing(double) { return false; }
-  virtual void reflex_sleep() {}
   // How long the latest measured shown frame took from the start of its recording here to the GPU
   // finishing it (seconds), with a serial that changes with every new measurement. Without V-Sync
   // that is when it reaches the screen. False where it is not measured.
@@ -789,10 +608,6 @@ struct Backend {
   // VK_GOOGLE_display_timing knows (Linux and macOS drivers); OpenGL and Direct3D say -1. Render thread.
   virtual uint64_t probe_present_id() { return 0; }
   virtual int probe_presented(uint64_t, double*) { return -1; }
-  // NVIDIA frame generation running now with a fixed multiplier (2 to 6): the presentation loop
-  // renders that many times fewer frames, and generation fills the rest up to the target rate.
-  // 1 when it is off or in Dynamic mode (NVIDIA picks the multiplier itself).
-  virtual int frame_generation_multiplier() const { return 1; }
   // The display's counts could be read at the last look (false while Windows composes the window).
   virtual bool display_counts_readable() const { return false; }
   // From the presentation loop, every frame: the monitor's nominal refresh rate (what the verdict
@@ -814,6 +629,8 @@ struct Backend {
   virtual void submit_frame(const Frame& frame, const DrawMatrices* overrides) { (void)overrides; submit_frame(frame); }
   // Drain mode: execute the frame's commands (copies, clears, uploads) but do not blit or present it.
   virtual void set_skip_present(bool) {}
+  // Offline recording: render to the output buffer and read RGB without a display present.
+  virtual bool record_frame(const Frame&, const DrawMatrices*, std::vector<uint8_t>&) { return false; }
   // A submit that may be cut short: while `cancel` is set, the renderer polls it between draws and,
   // once it answers true, records no more of the frame and does not present it (the frame's clears
   // still run, so the next frame starts from an empty EFB). Only for a repeated present of a frame
@@ -840,16 +657,14 @@ bool native_draw_audit_enabled();
 void set_native_pose_capture_enabled(bool enabled);
 bool native_pose_capture_enabled();
 // Whether the renderer is presenting authored sub-frames right now (set every loop by the render
-// thread). Pose capture feeds only that path, so at a 60 cap, or with sub-frames off, both the
-// native snapshots and the translated observer's captures are skipped instead of thrown away.
+// thread). Pose capture runs only when the renderer can use those snapshots.
 void set_authored_capture_wanted(bool wanted);
 bool authored_capture_wanted();
 void native_pose_snapshot(const ::MuNativePoseSnapshot* snapshot);
 std::shared_ptr<const AuthoredPose> active_native_authored_pose();
 bool active_native_scope_is_skinned();
-// The native game reports draw owners in the command stream (token 0xF1) instead of through the
-// render observer.
-void set_native_owner_source(bool native);
+// Reset draw owners and stage tags before starting the game.
+void reset_native_render_owners();
 // Predict ahead glides each fighter back as one piece, so it needs to know which draws are whose:
 // on, draw owners are tracked whatever the looks need (subframe.cpp).
 void set_predict_owners(bool on);

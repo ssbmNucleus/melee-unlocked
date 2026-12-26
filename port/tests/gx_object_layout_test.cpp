@@ -1,5 +1,5 @@
 // Platform-free mirrors of the SDK private layouts, with console-width integers.
-// gx_object_layout_test.py checks the corresponding declarations and casts in the patch.
+// The game sources keep their own size checks (_Static_assert, native builds).
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>

@@ -8,11 +8,13 @@
 //   server -> game  {"type":"get-ticket-resp","matchId","isHost","players":[{uid,displayName,
 //                    connectCode,port,isLocalPlayer,ipAddress,ipAddressLan}],"stages":[...]}
 // Direct (mode 2): two tickets that name each other's codes are a match. Teams (mode 3): four tickets
-// naming the same code (one of them its owner) are a match, in the order they came. Other modes are
-// refused (tests never queue Unranked or Ranked). A ticket naming a code nobody holds waits until
-// its client leaves, as the real server keeps searching.
+// naming the same code (one of them its owner) are a match, in the order they came; with
+// --teams-any-code four tickets naming the same code are a match whoever owns it (a doubles lobby's
+// code, which is nobody's connect code). Neither Teams rule is confirmed against Slippi's real service:
+// nothing the project recorded says which one it applies. Other modes are refused (tests never queue
+// Unranked or Ranked). A ticket that finds no match waits until its client leaves.
 //
-// usage: port_mm_standin <port> [--log file] [--reject-malformed]
+// usage: port_mm_standin <port> [--log file] [--reject-malformed] [--teams-any-code]
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <enet/enet.h>
 #include <nlohmann/json.hpp>
@@ -81,6 +83,7 @@ struct Ticket {
 std::map<ENetPeer*, Ticket> g_tickets;
 int g_match_count = 0;
 bool g_reject_malformed = false;
+bool g_teams_any_code = false;
 
 std::string external(ENetPeer* p) {
   char ip[64];
@@ -127,7 +130,7 @@ void try_match() {
     if (group.size() < 4) continue;
     bool owner = false;
     for (Ticket* t : group) owner |= t->code == code;
-    if (!owner) continue;
+    if (!owner && !g_teams_any_code) continue;
     group.resize(4);
     make_match(group, "teams");
   }
@@ -163,12 +166,16 @@ void on_message(ENetPeer* peer, const std::string& text) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc < 2) { std::fprintf(stderr, "usage: port_mm_standin <port> [--log file] [--reject-malformed]\n"); return 2; }
+  if (argc < 2) {
+    std::fprintf(stderr, "usage: port_mm_standin <port> [--log file] [--reject-malformed] [--teams-any-code]\n");
+    return 2;
+  }
   const int port = std::atoi(argv[1]);
   for (int i = 2; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--log" && i + 1 < argc) { FILE* f = std::fopen(argv[++i], "w"); if (f) g_log = f; }
     else if (a == "--reject-malformed") g_reject_malformed = true;
+    else if (a == "--teams-any-code") g_teams_any_code = true;
   }
   if (enet_initialize() != 0) { std::fprintf(stderr, "enet_initialize failed\n"); return 1; }
   ENetAddress addr;
@@ -176,7 +183,8 @@ int main(int argc, char** argv) {
   addr.port = (enet_uint16)port;
   ENetHost* host = enet_host_create(&addr, 64, 3, 0, 0);
   if (!host) { std::fprintf(stderr, "cannot listen on 127.0.0.1:%d\n", port); return 1; }
-  say("matchmaking stand-in listening on 127.0.0.1:%d", port);
+  say("matchmaking stand-in listening on 127.0.0.1:%d%s", port,
+      g_teams_any_code ? " (Teams: four tickets naming one code match, whoever owns it)" : "");
   for (;;) {
     ENetEvent ev;
     while (enet_host_service(host, &ev, 50) > 0) {

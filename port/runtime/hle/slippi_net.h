@@ -3,11 +3,15 @@
 // with the same wire formats, so the port can play against stock Slippi clients.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#include "slippi_address.h"
 #include "slippi_game_prep.h"
-#include "opponent_display.h"
 #include "slippi_mm_service.h"
+#include "slippi_online.h"
+#include "mu_content_wire.h"   // custom fighters online: the list of fighters this side sends
+#include "mu_effect_patch.h"
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -15,6 +19,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -22,25 +27,20 @@
 #include "early_input_rules.h"
 #include "../abi/mu_setup_hash.h"
 #include "../abi/mu_pick_preview.h"
-#include "../abi/mu_friends_lobby.h"
-#if MU_SQUAD
-// Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026)
-#include "yougame_squad.h"
-#endif
+#include "../abi/mu_build_capabilities.h"
 
 struct _ENetHost;
 struct _ENetPeer;
-namespace yougame::udp { struct EnetIngress; }
-namespace yougame { struct Search; struct Match; }
-namespace yougame::lobby { class Control; struct Plan; }
-namespace slippi { struct PortInputs; }
+
 
 namespace slippi {
+namespace skin_wire { struct Variants; }
 
 constexpr int ROLLBACK_MAX_FRAMES = 7;
 // How long a peer connection may take (NetplayClient::ThreadFunc), and how long a match setup
-// waits for every peer's setup hash before that peer counts as disconnected.
+// waits for the initial Item Switch snapshot or a peer's setup hash before counting it as disconnected.
 constexpr uint64_t kConnectTimeoutMs = 8000;
+constexpr uint64_t kBuildWaitMs = 3000;
 constexpr int ONLINE_LOCKSTEP_INTERVAL = 30;
 constexpr int REMOTE_PLAYER_MAX = 3;
 constexpr int PLAYER_COUNT_MAX = REMOTE_PLAYER_MAX + 1;
@@ -54,6 +54,8 @@ constexpr uint64_t DROP_REPORT_WAIT_MS = 300;
 constexpr int32_t DROP_DESPAWN_FRAMES = 16;
 constexpr uint8_t CHAT_MSG_CHAT_DISABLED = 0x10;
 extern const char* const SLIPPI_SEMVER;   // netplay version this port speaks
+// Whether the tests' matchmaking stand-in (MELEE_TEST_MM_HOST) answers in place of Slippi's servers.
+bool matchmaking_stand_in();
 
 enum NetMsg : uint8_t {
   NP_MSG_SLIPPI_PAD = 0x80, NP_MSG_SLIPPI_PAD_ACK = 0x81, NP_MSG_SLIPPI_MATCH_SELECTIONS = 0x82, NP_MSG_SLIPPI_CONN_SELECTED = 0x83,
@@ -62,17 +64,15 @@ enum NetMsg : uint8_t {
   NP_MSG_SLIPPI_PAD_SUGGESTION = 0x87, NP_MSG_SLIPPI_PLAYER_DROP = 0x88,
   // Melee Unlocked only: the sender's build (retail or a mod's identity). Slippi Dolphin logs an
   // unknown id and ignores it, so it is safe to send to anyone.
+  NP_MSG_MU_ROOM = 0xF0,
   NP_MSG_MU_BUILD = 0xE0,
   // Melee Unlocked only: an early input (early_input.h), sent only to a peer whose build message
   // said it takes them. A peer without that word (Slippi Dolphin, an older build) never gets one.
   NP_MSG_MU_EARLY_PAD = 0xE1,
   // Melee Unlocked only: a ping before the match (request or reply), sent only to a peer whose build
-  // message said it answers them, so auto delay has a ping when the match is set up.
+  // message said it answers them. Logged for connection diagnostics.
   NP_MSG_MU_PING = 0xE2,
-#if MU_SQUAD
-  // Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026)
-  NP_MSG_MU_SQUAD = 0xE3,
-#endif
+  NP_MSG_MU_LEGACY_ARENA = 0xE3,
   // Melee Unlocked only: the hash of the match setup this side built (mu_setup_hash.h). Sent to
   // every peer; only a peer whose build message carried MU_SETUP_HASH_CAP is waited for.
   NP_MSG_MU_SETUP_HASH = 0xE6,
@@ -80,31 +80,87 @@ enum NetMsg : uint8_t {
   // only to a peer whose build message carried MU_PICK_PREVIEW_CAP. Display only: the match is
   // still set up from 0x82 (and 0xE3).
   NP_MSG_MU_PICK_PREVIEW = MU_PICK_PREVIEW_MSG,
-  // Melee Unlocked only: arena room traffic (slippi_arena.h) on a room link, sent only to a peer
-  // whose build message said it takes it (MU_BUILD_CAPS2_ARENA). Never on a match connection's pads.
-  // Upstream numbers it 0xE3 and flags it with capability bit 0x10; this build already uses both
-  // (Squad Strike), so it rides 0xE7 and the second capability byte here.
+  // Reserved, never to be reused: Melee Unlocked's arena room traffic (MU_BUILD_CAPS2_ARENA;
+  // upstream's 0xE3 and capability bit 0x10). This build has no arena rooms: it neither sends
+  // nor advertises them, and drops one that arrives.
   NP_MSG_MU_ARENA = 0xE7,
   // Melee Unlocked only: Gecko codes offered, answered and agreed for the match (gecko_online.h),
   // sent only to a peer whose build message said it takes them (MU_BUILD_CAPS2_GECKO). Upstream
   // gives it this build's pick preview id and capability bit 0x40 (the setup hash here), so it
   // rides 0xE8 and the second capability byte here.
   NP_MSG_MU_GECKO = 0xE8,
-  // Melee Unlocked only: the sender went to warm up in Training while staying connected, or came back
-  // to the character select (slippi_warmup.h). Sent only to a peer whose build message said it takes
-  // it; anyone else just sees a player who has not picked yet. Melee Unlocked 0.9.215 and 0.9.216
-  // number it 0xE5 and flag it with first capability bit 0x80; this build already uses 0xE5 (machine
-  // pads, slippi_port_inputs.h), so between builds with the third capability byte it rides 0xE9 and
-  // caps3 bit 0x10, and toward those two releases 0xE5 (NP_MSG_MU_WARMUP_UPSTREAM).
+  // Reserved, never to be reused: the warm-up room's message (a player warming up in Training while
+  // staying connected; caps3 bit 0x10, and 0xE5 with first capability bit 0x80 from Melee Unlocked
+  // 0.9.215 and 0.9.216, NP_MSG_MU_WARMUP_UPSTREAM). This build has no warm-up room: it neither
+  // sends nor advertises it, and drops one that arrives.
   NP_MSG_MU_WARMUP = 0xE9,
+  // Melee Unlocked only: the skin the sender's player wears for the pick that follows (mu_skin_wire.h,
+  // host/opponent_skins.h), sent just before each 0x82 and only to a peer whose build message set
+  // MU_BUILD_CAPS3_SKINS. Cosmetic data stays outside the match setup hash.
+  NP_MSG_MU_SKINS = 0xEA,
+  // Nucleus only: the sender's Items choice (Direct and Teams, slippi_online.h items_option): 'M' 'U'
+  // 'I', version 1, sender port, choice (0 off, 1 on). Sent only to a peer whose build message set
+  // MU_BUILD_CAPS4_ITEMS: once its build arrives, on each change, and just before each 0x82, so a
+  // peer always has the choice that goes with a lock-in. Items are on only when every player sent 1.
+  NP_MSG_MU_ITEMS = 0xEB,
+  // Nucleus only: custom fighters online (mu_content_wire.h, host/online_fighters.h, docs/online-custom-
+  // content.md). The added fighters the sender has installed, by content hash with its own id for each.
+  // Sent only to a peer whose build message set MU_BUILD_CAPS4_CUSTOM_FIGHTERS.
+  NP_MSG_MU_CONTENT = 0xEC,
+  // Nucleus only: the sender's Squad Strike choice and lineup (Direct, slippi_online.h squad_option):
+  // 'M' 'U' 'Q', version 1, sender port, choice (0 off, 1 on), count (0-4), count * {kind, color} in
+  // fighting order (mu_squad_wire.h mu_squad_lineup_valid; 0: none picked yet). Sent only to a peer whose
+  // build message set MU_BUILD_CAPS4_SQUAD: once its build arrives, on each change, and just before each
+  // 0x82, so a peer always has the lineup that goes with a lock-in. Squads are on only when every player
+  // sent choice 1; the match then needs both lineups (the setup hash covers them).
+  NP_MSG_MU_SQUAD = 0xED,
+  NP_MSG_MU_ITEM_SWITCH = 0xEE,  // Direct/Teams item edits and snapshots on the selection channel
+  NP_MSG_MU_EFFECT_PATCH = effect_patch::kMessageId,
 };
 static_assert(NP_MSG_MU_SETUP_HASH == MU_SETUP_HASH_MSG, "one setup hash id");
 // The warm-up message's id on the wire toward (and from) Melee Unlocked 0.9.215 and 0.9.216, which have
-// no third capability byte. Only ever read as warm-up from such a peer and outside machine pads.
+// no third capability byte. Only interpreted as warm-up after negotiating that layout.
 constexpr uint8_t NP_MSG_MU_WARMUP_UPSTREAM = 0xE5;
 // MU_BUILD third capability byte (this build on): 0x01 Squad Strike, 0x02 its friend rooms, 0x04 pick
-// previews, 0x08 setup hash, 0x10 warm-up messages (NP_MSG_MU_WARMUP, 0xE9).
+// previews, 0x08 setup hash, 0x10 warm-up messages (NP_MSG_MU_WARMUP, 0xE9; reserved, no longer set).
 constexpr uint8_t MU_BUILD_CAPS3_WARMUP = 0x10;
+// 0x20: this side decides Direct pausing from every player's 0x40 (1.0.1 on); 0x40: this player turned
+// pausing off. A pause rule only one side applies would split the game at the first Start press, so
+// pausing goes off only when every peer sends 0x20 (and the setup hash covers the pause bit anyway).
+constexpr uint8_t MU_BUILD_CAPS3_PAUSE_RULE = 0x20;
+constexpr uint8_t MU_BUILD_CAPS3_NO_PAUSE = 0x40;
+// 0x80: this side takes skins messages (NP_MSG_MU_SKINS); set only while the "opponentskins" setting is on.
+constexpr uint8_t MU_BUILD_CAPS3_SKINS = 0x80;
+// MU_BUILD fourth capability byte ("caps4"), after the product and its version (Nucleus 1.0.6 on; older
+// builds stop reading at the version). One byte, every bit set in SendBuild and read in OnData:
+// 0x01 this side decides Direct and Teams items from every player's NP_MSG_MU_ITEMS choice. Absent
+// (Slippi Dolphin, Melee Unlocked, older Nucleus): that player's game has no such rule, so items stay off.
+constexpr uint8_t MU_BUILD_CAPS4_ITEMS = 0x01;
+// 0x02 this side takes custom fighters online (NP_MSG_MU_CONTENT); 0x04 reserved for custom stages.
+constexpr uint8_t MU_BUILD_CAPS4_CUSTOM_FIGHTERS = 0x02;
+constexpr uint8_t MU_BUILD_CAPS4_CUSTOM_STAGES = 0x04;  // takes stage manifests and tokens in Direct or Teams
+// 0x08: this side plays Squad Strike in Direct from every player's NP_MSG_MU_SQUAD (choice and lineup;
+// builds with Squad Strike only). Absent: that player's game has no such option, so a Direct match
+// there is a normal one.
+constexpr uint8_t MU_BUILD_CAPS4_SQUAD = 0x08;
+constexpr uint8_t MU_BUILD_CAPS4_AUTO_LCANCEL = 0x10;  // reads Auto L-cancel in the Items choice message
+// 0x20 was the Item Switch review build, before editor readiness was part of the protocol.
+// That bit is retired and must never be reused.
+constexpr uint8_t MU_BUILD_CAPS4_ITEM_SWITCH = 0x40;
+constexpr uint8_t MU_BUILD_CAPS4_TEAMS_AUTO_LCANCEL = 0x80;  // same agreement and setup hash in Teams
+
+// MU_BUILD fifth capability byte ("caps5"), appended after caps4.
+constexpr uint8_t MU_BUILD_CAPS5_SQUAD_REPEATS = 0x01;  // accepts repeated fighters in a Direct squad
+constexpr uint8_t MU_BUILD_CAPS5_STAGE_REFRESH = 0x02;
+constexpr uint8_t MU_BUILD_CAPS5_FRESH_MATCH_INFO = 0x04;
+constexpr uint8_t MU_BUILD_CAPS5_EFFECT_PICKS = 0x08;  // reads the effects trailer on NP_MSG_MU_SKINS
+// 0x10 was the V1 effect patch capability. V2 renumbers slots and pins their schema.
+constexpr uint8_t MU_BUILD_CAPS5_EFFECT_PATCH = 0x20;
+constexpr uint8_t MU_BUILD_CAPS5_SKIN_VOICES = 0x40;
+constexpr uint8_t MU_BUILD_CAPS5_WIDE_EFFECTS = 0x80;
+constexpr uint8_t MU_BUILD_CAPS6_ARTICLE_COLORS = 0x01;
+
+enum class ChoiceRule : uint8_t { Items = 1, AutoLcancel = 2 };
 // First capability byte bit Melee Unlocked 0.9.215 and 0.9.216 read as warm-up (their 0xE5 messages).
 constexpr uint8_t MU_BUILD_CAPS_UPSTREAM_WARMUP = 0x80;
 
@@ -118,6 +174,7 @@ class Packet {
   size_t size() const { return buf_.size(); }
   bool ok() const { return ok_; }
   explicit operator bool() const { return ok_; }
+  std::shared_ptr<const skin_wire::Variants> typed_effects;
   Packet& operator<<(uint8_t v);
   Packet& operator<<(bool v) { return *this << (uint8_t)(v ? 1 : 0); }
   Packet& operator<<(uint16_t v);
@@ -146,12 +203,15 @@ struct Pad {
   Pad(int32_t f, int32_t cf, uint32_t c, const uint8_t* data) : Pad(f, data) { checksum_frame = cf; checksum = c; }
 };
 
+struct SyncedFighterState { uint8_t stocks_remaining = 4; uint16_t current_health = 0; };
+struct SyncedGameState { std::string match_id; uint32_t game_index = 0, tiebreak_index = 0, seconds_remaining = 480; SyncedFighterState fighters[4]; };
+struct DesyncRecoveryResp { bool is_recovering = false, is_waiting = false, is_error = false; SyncedGameState state; };
+
 struct RemotePadOutput {
   int32_t latest_frame = 0, checksum_frame = 0;
   uint32_t checksum = 0;
   uint8_t player_idx = 0;
   bool is_disconnected = false;
-  bool checksum_primary = true; // compare once per machine, though every port carries the checksum
   int32_t despawn_frame = 0;   // the frame a dropped player's fighter despawns on, 0 until settled
   std::vector<uint8_t> data;
 };
@@ -193,16 +253,7 @@ struct UserInfo {
 // The user record written by the Slippi Launcher (user.json in the Slippi user folder).
 class User {
  public:
-  // slippi_only loads a Slippi login without replacing the menu's YouGame identity.
-  // Under YouGame this reads only its explicit grant; standalone keeps upstream discovery.
-  explicit User(std::string user_dir, bool slippi_only = false);
-  // Every YouGame Slippi path uses only the account explicitly granted by its app.
-  // No ambient launcher discovery or server request when the grant is absent.
-  static std::unique_ptr<User> GrantedSlippiUser(const std::string& user_dir);
-  // A search's own copy of the menu's signed-in Slippi login (the launcher's Both Unranked): the same
-  // account with its own version check, read from no file and refreshed from no server. Null when
-  // `from` is not signed in.
-  static std::unique_ptr<User> SearchCopy(const User& from);
+  explicit User(std::string user_dir);
   bool AttemptLogin(bool rediscover = false);  // Log In rechecks shared launcher folders too.
   bool IsLoggedIn() const { return logged_in_; }
   UserInfo GetUserInfo() const { std::lock_guard<std::mutex> lock(mutex_); return info_; }
@@ -227,14 +278,12 @@ class User {
   int PollOnlineCompatibility(std::string* error, VersionFetch fetch = nullptr);
   void ResetOnlineCompatibility() { ++compatibility_generation_; compatibility_done_ = false; }
  private:
-  struct Copy {};
-  User(Copy, const User& from);
   std::string dir_;
-  bool slippi_only_ = false;
   std::string account_file_;
   bool account_discovered_ = false;
   UserInfo info_;
   bool logged_in_ = false;
+  bool chat_from_server_ = false;
   mutable std::mutex mutex_;
   std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
   bool compatibility_done_ = false, compatibility_ok_ = false;
@@ -265,64 +314,52 @@ class DirectCodes {
   std::vector<std::string> codes_;
 };
 
+struct RoomProof {
+  std::string binding, proof, fingerprint;
+};
+
 class NetplayClient {
  public:
   enum class ConnectStatus { UNSET, INITIATED, CONNECTED, FAILED, DISCONNECTED };
   enum class DisconnectReason : uint32_t { UNSPECIFIED = 0, POOR_PERFORMANCE = 1
-#if MU_SQUAD
-    // Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026)
-    , SQUAD_PROTOCOL = 2
-#endif
   };
 
   NetplayClient(std::vector<std::string> addrs, std::vector<uint16_t> ports, uint8_t remote_player_count, uint16_t local_port,
-                bool is_decider, uint8_t player_idx, bool own_udp = false, std::vector<std::string> public_fallbacks = {}
-#if MU_SQUAD
-                // Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026)
-                , bool squad_search = false, MuSquadSide squad_side = {}, bool squad_friend_room = false
-#endif
-                , const yougame::lobby::Plan* lobby_plan = nullptr);
+                bool is_decider, uint8_t player_idx, std::vector<std::string> public_fallbacks = {}, int mode = -1,
+                std::vector<TicketSeat> ticket_seats = {}, RoomProof room = {});
+  void ProveRematch(RoomProof room);
+  int RoomVerified();
   ~NetplayClient();
 
   bool IsDecider() const { return is_decider_; }
   uint8_t LocalPlayerPort() const { return player_idx_; }
   ConnectStatus GetSlippiConnectStatus() const { return status_.load(std::memory_order_acquire); }
-  // The opponent came from YouGame's rooms: SendBuild's first capability byte keeps YouGame's meanings.
-  void set_yougame_peer(bool on) { yougame_peer_.store(on); }
-  bool OwnUDPPortUnavailable() const { return own_udp_port_unavailable_; }
   std::vector<int> GetFailedConnections() const { return failed_connections_; }
+  bool HasAllRemotePlayers(size_t required) const;
   void StartSlippiGame();
-  void SendSlippiPad(std::unique_ptr<Pad> pad, std::unique_ptr<Pad> partner = nullptr);
+  void SendSlippiPad(std::unique_ptr<Pad> pad);
   int RemoteMachineCount() const { return remote_player_count_; }
-  int RemotePortCount() const;
-  int SecondLocalPort() const;
-  bool IsLocalVirtualPort(int index) const;
+  int RemotePortCount() const { return remote_player_count_; }
   void SetMatchSelections(PlayerSelections& s);
-#if MU_SQUAD
-  // Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026)
-  void SetSquadSelection(const MuSquadSide& side);
-  bool SquadSetup(MuSquadSetup* out);
-  bool SquadCancelled() const { return squad_cancelled_.load(); }
-  // A friend room this side joined in Squad Strike because the friend picked it (their MU_BUILD came
-  // with MU_SQUAD_CAP); the game's character select asks for it with MU_SQUAD_OP_FRIEND.
-  bool SquadAdopted() const { return squad_adopted_.load(); }
-  // A friend room whose friend's build has not arrived yet: it may still turn the room into Squad
-  // Strike, so nobody locks in until it does (the joiner's lock-in is held, never sent plain).
-  // Reads the build mark before squad_search_: an adoption stores squad_adopted_, squad_search_, then
-  // the mark, so "not waiting" here always comes with the adoption already visible.
-  bool SquadFriendWaiting() const { return squad_friend_room_ && !squad_peer_build_.load() && !squad_search_.load(); }
-  // This game can't load Squad Strike (memory, disc identity): a build without either squad bit
-  // tells the friend, whose game cancels the room on screen.
-  void SquadFriendRefuse();
-  // What the player is told when a squad match is refused (set before CancelSquad).
-  const char* SquadCancelText() const { return squad_cancel_text_.load(); }
-  void CancelSquad(const char* reason);
-  // Cancel with this text for the player (a static string) instead of the generic one.
-  void RefuseSquad(const char* text, const char* reason);
-  bool SquadPeerDisconnect(uint32_t reason);
-#endif
   void ResendSelections();   // the same selection again, with a fresh Gecko lock
-  std::unique_ptr<RemotePadOutput> GetSlippiRemotePad(int index, int max_frame_count, int32_t frame = INT32_MAX);
+  using StageChoice = content_wire::StageChoice;
+  void RefreshStages();
+  std::vector<StageChoice> StageChoices();
+  StageChoice::Status StageStatus(const content_wire::Stage& stage);
+  StageChoice::Status SelectStage(const content_wire::Stage& stage);
+  bool ResolveStage(uint8_t picker, uint16_t token, content_wire::Stage* stage);
+  // Custom fighters online (host/online_fighters.h). EveryRemoteTakesCustomFighters: every remote's build
+  // set MU_BUILD_CAPS4_CUSTOM_FIGHTERS. CustomPickMasked: this side's last 0x82 hid a custom pick (sent
+  // as "no character locked") because it was not selectable for every player then. UnlockLocalCharacter:
+  // the local pick is no longer locked (an added fighter not every player has); nothing is sent.
+  // SendFighterListIfDue: this side's list of added fighters to every remote that takes them, when one
+  // has not had the current list yet (host thread, every frame the online select polls).
+  bool EveryRemoteTakesCustomFighters();
+  bool CustomPickMasked() const { return custom_masked_.load(std::memory_order_acquire); }
+  void UnlockLocalCharacter();
+  void SendFighterListIfDue();
+  std::unique_ptr<RemotePadOutput> GetSlippiRemotePad(int index, int max_frame_count,
+                                                      int32_t through_frame = INT32_MAX);
   void DropOldRemoteInputs(int32_t finalized_frame);
   std::unordered_map<uint8_t, bool> GetActivePlayerIndices() const;
   void ForceDisconnectPlayer(uint8_t player_idx);
@@ -342,52 +379,63 @@ class NetplayClient {
     return index >= 0 && index < REMOTE_PLAYER_MAX ? (int)remote_ping_ms_[index].load(std::memory_order_relaxed) : 0;
   }
   int RemoteCount() const { return (int)remote_count_seen_.load(std::memory_order_relaxed); }
-  // The median of the last pre-match pings (NP_MSG_MU_PING) to the first opponent, 0 if none yet.
-  int PreMatchPingMs() const { return (int)(prematch_ping_ms_.load(std::memory_order_relaxed)); }
   void SendChatMessage(int message_id);
+  void SendSyncedGameState(const SyncedGameState&);
+  DesyncRecoveryResp GetDesyncRecoveryState();
   void SendGamePrepStep(const GamePrepStep& step);
   std::array<uint8_t, 6> FetchGamePrepStep(uint8_t index) { return game_prep_.fetch(index); }
   void SendAsync(std::unique_ptr<Packet> packet);
   uint8_t remote_sent_chat_message_id = 0;
   // The opponents' builds (NP_MSG_MU_BUILD), and when the connection completed. early_pads: the
   // build takes early inputs (a trailing byte older builds never sent and never read).
-  struct RemoteBuild { bool received = false, mod_view = false; std::string fingerprint, name; bool early_pads = false, pings = false;
+  struct RemoteBuild { bool received = false, incompatible_content = false; bool early_pads = false, pings = false;
                        uint32_t shield_rgb = 0;   // their own shield colour, 0x1000000 | RGB, 0 none sent
                        uint8_t port = 0xFF;
-                       bool static_engine = false; std::string ranked_rules_digest;   // their in-game slot
+                       std::string ranked_rules_digest;
                        bool setup_hash = false;   // they send NP_MSG_MU_SETUP_HASH and wait for ours
                        bool pick_previews = false;   // takes NP_MSG_MU_PICK_PREVIEW
-                       uint8_t caps2 = 0;   // the second capability byte (mu_friends_lobby.h), 0 when absent
+                       uint8_t caps2 = 0;   // the second capability byte (mu_build_capabilities.h), 0 when absent
                        // Which MU_BUILD layout the peer speaks: 0 Melee Unlocked 0.9.200 to 0.9.216 (one byte:
                        // 0x10 arena, 0x20 automatic L-cancel, 0x40 Gecko, 0.9.215 on 0x80 warm-up; arena, Gecko and
-                       // warm-up ride ids 0xE3, 0xE4 and 0xE5), 1 YouGame builds 1xx (two bytes, no warm-up),
+                       // warm-up ride ids 0xE3, 0xE4 and 0xE5), 1 legacy 1xx builds (two bytes, no warm-up),
                        // 2 this build and later (three bytes; warm-up when caps3 has MU_BUILD_CAPS3_WARMUP).
                        uint8_t layout = 2;
-                       bool arena = false;         // takes arena room messages
                        bool auto_lcancel = false;     // presses for L-cancels this session (automatic L-cancel)
                        bool gecko = false;            // takes Gecko code messages (NP_MSG_MU_GECKO)
-                       bool warmup = false; };        // takes and sends warm-up messages (NP_MSG_MU_WARMUP)
-  // Warm-up (slippi_warmup.h): tell every opponent whose build takes it that this player is warming up
-  // in Training (true) or on the character select (false), and the character picked there (Slippi's
-  // external id and costume, 0xFF none: Slippi itself sends a pick only at the lock-in). Any thread.
-  void SendWarmup(bool warming, uint8_t character = 0xFF, uint8_t costume = 0);
-  // Remote `index`'s pick as its last warm-up message said: character << 8 | costume, -1 none.
-  int RemotePick(int index) const {
-    return index >= 0 && index < REMOTE_PLAYER_MAX ? (int)remote_pick_[index].load(std::memory_order_relaxed) : -1;
-  }
-  // What remote `index` last said: 1 warming up, 0 on the character select, -1 never said (an older
-  // build or Slippi Dolphin). UI thread safe.
-  int RemoteWarmup(int index) const {
-    return index >= 0 && index < REMOTE_PLAYER_MAX ? (int)remote_warmup_[index].load(std::memory_order_relaxed) : -1;
-  }
+                       bool warmup = false;           // sends warm-up messages (NP_MSG_MU_WARMUP; read and dropped)
+                       bool pause_rule = false, no_pause = false;   // MU_BUILD_CAPS3_PAUSE_RULE / _NO_PAUSE
+                       int8_t port_colour[2] = {-1, -1};   // their port colour choices (1.0.2 on), -1 none
+                       bool skins = false, effect_picks = false, effect_patch = false, wide_effects = false, skin_voices = false;
+                       bool article_colors = false;
+                       // The product it says it is (product_identity.h kWireName, "nucleus"; "netlee" before the rename) and its version,
+                       // after the port colours; empty from Melee Unlocked, which sends none.
+                       std::string product, product_version;
+                       // Items (MU_BUILD_CAPS4_ITEMS): it reads the rule; its last choice (NP_MSG_MU_ITEMS), -1 none yet.
+                       bool items_rule = false;
+                       int8_t items_choice = -1;
+                       bool item_switch = false;
+                       bool auto_lcancel_rule = false;
+                       // Custom fighters online (MU_BUILD_CAPS4_CUSTOM_FIGHTERS from a "nucleus" build).
+                       bool custom_fighters = false;
+                       bool custom_stages = false;
+                       // Squad Strike in Direct (MU_BUILD_CAPS4_SQUAD): it plays it; its last choice and lineup
+                       // (NP_MSG_MU_SQUAD; choice -1 none yet, lineup count 0 none picked).
+                       bool squad_rule = false;
+                       bool squad_repeats = false;  // MU_BUILD_CAPS5_SQUAD_REPEATS
+                       bool fresh_match_info = false;  // rebuilds match info before hashing it
+                       int8_t squad_choice = -1;
+                       uint8_t squad_count = 0;
+                       uint8_t squad_lineup[8] = {}; };
   // The shield colour the opponent on in-game `slot` sent (0 none).
   uint32_t RemoteShieldColor(int slot);
   RemoteBuild GetRemoteBuild(int index);
+  bool UsesFreshMatchInfo();
   // Whether every remote machine has sent NP_MSG_MU_BUILD, which plain Slippi Dolphin never does.
   bool EveryRemoteReadsGoneOwnFrames();
   // The match setup hash (mu_setup_hash.h). SendSetupHash queues ours for every peer (any thread);
   // GetSetupHash gives remote `index`'s latest one.
   struct PeerSetupHash { bool received = false; MuSetupHash value{}; };
+  bool WaitingForMatchFiles();
   void SendSetupHash(uint64_t inputs, uint64_t setup);
   PeerSetupHash GetSetupHash(int index);
   uint64_t ConnectedAtMs() const { return connected_at_ms_.load(std::memory_order_acquire); }
@@ -396,7 +444,7 @@ class NetplayClient {
   // `latest`; older entries are dropped), for the game's prediction.
   void SendEarlyPad(int32_t target, const uint8_t pad[host::early_input::kPadBytes]);
   // Slippi 3.7.0 input suggestion: this side's newest input between frames, for the players that do
-  // not take this build's early pads (Slippi Dolphin, and the Static Recomp). Any thread: it only queues.
+  // not take this build's early pads (such as Slippi Dolphin). Any thread: it only queues.
   void SendSlippiPadSuggestion(int32_t target_frame, uint32_t seq, const uint8_t pad[host::early_input::kPadBytes]);
   void EarlyPads(int index, int32_t latest, std::vector<host::early_input::Entry>& out);
   // Live pick previews (display only). SendPickPreview: the game thread, every CSS frame; sends
@@ -405,12 +453,52 @@ class NetplayClient {
   // port, false when none arrived since the last game start or that player is gone.
   void SendPickPreview(const MuPickPreview& pick, uint32_t frame);
   bool RemotePickPreview(int index, MuPickPreview* out, uint8_t* port);
-  // Arena room links (one remote). SendArena queues one message for a peer that takes them (false
-  // when it does not, or before its build message arrived); `bulk` sends it on its own reliable
-  // channel so the live feed never holds up room messages. PopArena takes the oldest received.
-  bool ArenaReady();
-  bool SendArena(const uint8_t* data, size_t size, bool bulk);
-  bool PopArena(std::vector<uint8_t>& out);
+  // Direct pausing is off for this match: someone turned it off and every peer's build reads the rule.
+  bool PauseOff();
+  // NP_MSG_MU_ITEMS queues the Items and Auto L-cancel choices for peers that read them (any thread).
+  // Choice returns what the match uses, from the choice this side
+  // last sent and each remote's last one: on only when every one of them is 1. `blocker` is the port of
+  // the first player keeping it off (-1: this player, or nobody), `unsupported` whether that player's
+  // game has no such rule (or sent no build). Auto L-cancel is pending until the build and choice
+  // are known. LocalLocked: this player's last 0x82 was a lock-in.
+  struct ChoiceVerdict { bool on = false, unsupported = false; int blocker = -1; bool pending = false; };
+  void SendItemsChoice();
+  ChoiceVerdict Choice(ChoiceRule rule);
+  bool LocalLocked();
+  // This side wants a rule and a peer that reads it has not sent its choice yet: the match is not
+  // set up until it is here (as SquadPending). Its 0xEB can trail its pick right after connecting: a
+  // pick made before our build reached it goes out alone (Send passes 0xEB only to peers whose build it
+  // has), and the choice follows when our build arrives there.
+  bool ItemsPending();
+  struct ItemSwitchSettings {
+    uint8_t frequency = 2;
+    uint32_t mask = UINT32_MAX;
+  };
+  struct ItemSwitchMatchState {
+    ItemSwitchSettings settings;
+    uint32_t revision = 0;
+    bool busy = false;
+    bool awaiting_snapshot = false;
+  };
+  bool ItemSwitchSupported();
+  void SetItemSwitchEditor(bool open);
+  void EditItemSwitch(ItemSwitchSettings settings);
+  ItemSwitchSettings GetItemSwitchEditorSettings();
+  ItemSwitchMatchState GetItemSwitchMatchState();
+  // Squad Strike in Direct (NP_MSG_MU_SQUAD), as Items: SendSquad queues this player's choice
+  // (online::squad_choice(), Off where it is not offered) and lineup (online::squad_local_lineup) for every peer that plays it. Squad:
+  // on only in a 1v1 when every peer plays it and this side and the peer sent choice 1. SquadLineups:
+  // when on, the lineup this side last sent and the peer's, on their ports (count 0 where none yet).
+  struct SquadVerdict { bool on = false, unsupported = false; int blocker = -1; };
+  void SendSquad();
+  bool SquadRepeatsAllowed();
+  SquadVerdict Squad();
+  bool SquadLineups(uint8_t counts[2], uint8_t lineups[2][8]);
+  // This side has Squad Strike on and a peer that plays it has not sent its choice yet (its message can
+  // trail its pick right after connecting): the match is not set up until it is here.
+  bool SquadPending();
+  // The port colour choices this side sent and remote 0's (1v1), -1 none. False before both are known.
+  bool PortColours(int8_t mine[2], int8_t theirs[2]);
   // Gecko codes for the match (one remote): SendGecko queues one gecko_online message for a peer that
   // takes them (false otherwise); PopGecko takes the oldest received.
   bool SendGecko(const std::vector<uint8_t>& message);
@@ -427,7 +515,9 @@ class NetplayClient {
     return REMOTE_PLAYER_MAX;
   }
   int SenderPort(_ENetPeer* peer) const;
+  bool CheckPadSeat(_ENetPeer* peer, uint8_t claimed, NetMsg message);
   void OnData(Packet& packet, _ENetPeer* peer);
+  void OnTransportData(const uint8_t* data, size_t size, _ENetPeer* peer);
   void Send(Packet& packet);
   void Disconnect();
   void ThreadFunc();
@@ -439,10 +529,25 @@ class NetplayClient {
   void AddPlayerDropReportInputs(uint8_t port, int32_t last_frame, uint8_t count, const uint8_t* inputs);
   bool AreAllConnectionsDisconnected();
   void WriteSelections(Packet& p, const PlayerSelections& s);
-  std::unique_ptr<PlayerSelections> ReadSelections(Packet& p);
   std::unique_ptr<PlayerSelections> ReadChatMessage(Packet& p);
 
   GamePrepQueue game_prep_;
+  std::atomic<bool> sent_no_pause_{false};
+  std::atomic<bool> sent_fresh_match_info_{false};
+  // The choices last queued for the peers, as a bitmask. items_mutex_ makes reading the choices and
+  // queueing them one step, so the last values queued are the ones recorded; it is held only around
+  // SendAsync (async_mutex_, a leaf).
+  std::mutex items_mutex_;
+  std::atomic<uint8_t> sent_choices_{0};
+  // Squad Strike in Direct: the choice and lineup last queued for the peers (sent_squad_choice_ -1 none),
+  // under squad_mutex_ (held around SendAsync only, as items_mutex_).
+  std::mutex squad_mutex_;
+  uint8_t sent_squad_count_ = 0, sent_squad_lineup_[8] = {};
+  std::atomic<int> sent_squad_choice_{-1};
+  std::atomic<int> sent_port_colour_{-1};
+  std::mutex sync_mutex_;
+  SyncedGameState remote_sync_states_[REMOTE_PLAYER_MAX], local_sync_state_;
+  bool recovering_ = false;
   std::mutex pad_mutex_, ack_mutex_, async_mutex_;
   // timing_mutex_: last_frame_timing_, has_game_started_, frame_offset_data_ (network thread and game
   // thread). chat_mutex_: remote_chat_message_selection_. selection_mutex_: match_info_ (the network
@@ -456,24 +561,16 @@ class NetplayClient {
   // SetMatchSelections also queues a lock-in's pick preview under selection_mutex_; that takes the
   // leaves build_mutex_ and pick_mutex_ one at a time, never selection_mutex_ under them.
   std::mutex timing_mutex_, chat_mutex_, selection_mutex_;
-#ifdef YOUGAME_AGENT_TEST_HOOK
-  struct AsyncPacket {
-    std::unique_ptr<Packet> packet;
-    uint64_t enqueued_ms, generation;
-  };
-  std::deque<AsyncPacket> async_queue_;
-  std::atomic<uint64_t> net_test_generation_{0};
-  // Serializes generation changes against due sends. May precede build_mutex_
-  // via Send(), and is never held with async_mutex_.
-  std::mutex net_test_generation_mutex_;
-#else
   std::deque<std::unique_ptr<Packet>> async_queue_;
-#endif
   _ENetHost* client_ = nullptr;
-  std::unique_ptr<yougame::udp::EnetIngress> own_udp_ingress_;
-  bool own_udp_port_unavailable_ = false;
   std::vector<_ENetPeer*> server_;
   std::vector<std::string> public_fallbacks_; // parallel to remote seats, never additional players
+  const std::vector<TicketSeat> ticket_seats_;
+  // Network thread only, for the lifetime of this matchmaking ticket.
+  bool logged_unknown_pad_seat_ = false;
+  std::array<bool, PLAYER_COUNT_MAX> logged_pad_seat_{};
+  uint64_t wrong_seat_pads_ = 0, wrong_seat_acks_ = 0;
+  uint64_t unchecked_pad_traffic_ = 0, retired_pad_traffic_ = 0;
   std::thread thread_;
   uint8_t remote_player_count_ = 0; // real remote machines: server_, ACKs, clocks, builds and setup hashes
   std::atomic<bool> do_loop_{true};
@@ -483,10 +580,9 @@ class NetplayClient {
   std::unordered_map<std::string, std::map<_ENetPeer*, ActiveConnectionInfo>> active_connections_;
   std::atomic<bool> player_active_[PLAYER_COUNT_MAX] = {};
   std::deque<std::unique_ptr<Pad>> local_pad_queue_;
-  std::unique_ptr<PortInputs> port_inputs_;
-  bool machine_pad_format_ = false;
+  std::deque<std::unique_ptr<Pad>> remote_pads_[PLAYER_COUNT_MAX];
   // Each remote port's latest inputs, newest first: what another client may be missing if the
-  // player drops (Slippi 3.7.0). By port, like port_inputs_->pads; under pad_mutex_.
+  // player drops (Slippi 3.7.0). By port, like remote_pads_; under pad_mutex_.
   std::deque<Pad> remote_pad_history_[PLAYER_COUNT_MAX];
   std::atomic<int32_t> despawn_frames_[PLAYER_COUNT_MAX] = {};   // by port, 0 until settled
   uint64_t player_drop_times_ms_[PLAYER_COUNT_MAX] = {};         // network thread only
@@ -507,20 +603,68 @@ class NetplayClient {
   std::atomic<uint32_t> pending_disconnect_reason_{0}, disconnect_reason_{0};
   std::vector<int> failed_connections_;
   MatchInfo match_info_;
+  const int mode_;
   std::unique_ptr<PlayerSelections> remote_chat_message_selection_;
   std::mutex build_mutex_;
   RemoteBuild remote_build_[REMOTE_PLAYER_MAX];
+  ChoiceVerdict ChoiceLocked(ChoiceRule rule);  // caller holds build_mutex_
+  // The lowest seat orders edits for the lobby. Its snapshots and proposals to it are reliable.
+  // A non-ordering seat previews its own latest edit until the snapshot acknowledging it arrives.
+  uint8_t ItemSwitchCoordinator() const;
+  void ReceiveItemSwitch(Packet&, _ENetPeer*);
+  void SendItemSwitch(uint8_t kind, uint8_t author, uint32_t sequence, ItemSwitchSettings settings);
+  void UpdateItemSwitchEditor(uint8_t port, uint32_t sequence, bool open);
+  void ApplyItemSwitchEdit(uint8_t port, uint32_t sequence, ItemSwitchSettings settings);
+  std::mutex item_switch_mutex_;
+  ItemSwitchSettings item_switch_, item_switch_preview_;
+  uint32_t item_switch_revision_ = 0;
+  uint32_t item_switch_sent_ = 0, item_switch_acked_ = 0, item_switch_preview_sequence_ = 0;
+  uint8_t item_switch_editors_ = 0;
+  bool item_switch_local_open_ = false, item_switch_snapshot_received_ = false;
+  // Direct choices on the reliable selection channel. A new game starts with no confirmed choice.
+  struct AutoLcancelSelection {
+    int8_t preview = -1, confirmed = -1;
+    bool fresh = false, timed_out = false;
+    uint64_t locked_at_ms = 0;
+    void CheckDeadline();
+  } auto_lcancel_[REMOTE_PLAYER_MAX];   // under build_mutex_
+  bool auto_lcancel_first_game_ = true;   // under build_mutex_
+  std::optional<uint64_t> cosmetic_wait_ms_;   // game thread: unset until first setup, zero once released
   PeerSetupHash setup_hash_[REMOTE_PLAYER_MAX];   // under build_mutex_
   std::atomic<uint64_t> connected_at_ms_{0};
   host::early_input::Buffer early_pads_[REMOTE_PLAYER_MAX];   // under pad_mutex_
-  std::mutex arena_mutex_;                       // arena_inbox_ (network thread in, game thread out)
-  std::deque<std::vector<uint8_t>> arena_inbox_;
   std::mutex gecko_mutex_;                       // gecko_inbox_ (network thread in, game thread out)
   std::deque<std::vector<uint8_t>> gecko_inbox_;
-  std::atomic<int8_t> remote_warmup_[REMOTE_PLAYER_MAX] = {-1, -1, -1};   // NP_MSG_MU_WARMUP, by remote index
-  std::atomic<bool> yougame_peer_{false};
-  std::atomic<int32_t> remote_pick_[REMOTE_PLAYER_MAX] = {-1, -1, -1};    // and the pick it carried
+  // Opponents' skins (NP_MSG_MU_SKINS): each remote's last skins message, checked and bound to its
+  // sender, waiting for that remote's next 0x82 (under build_mutex_; cleared at each game start).
+  std::vector<uint8_t> skins_pending_[REMOTE_PLAYER_MAX];
+  bool skins_pending_set_[REMOTE_PLAYER_MAX] = {};
+  effect_patch::Inbox effect_inbox_[REMOTE_PLAYER_MAX];  // under build_mutex_, paired with 0x82
+  effect_patch::SelectionRate selection_rate_[REMOTE_PLAYER_MAX + 1], skins_rate_[REMOTE_PLAYER_MAX + 1];
+  void SendLocalSkins(bool selected, uint8_t character, uint8_t costume);
+  // Custom fighters online (NP_MSG_MU_CONTENT): the list generation each remote was sent (0 none; under
+  // build_mutex_).
+  uint32_t fighter_list_sent_[REMOTE_PLAYER_MAX] = {};
+  // Availability replies belong to a single refresh. Pick identities live until setup is done,
+  // regardless of any later refresh, under the same build mutex.
+  std::optional<content_wire::StageList> local_stages_, remote_stages_[REMOTE_PLAYER_MAX];
+  std::optional<content_wire::Stage> local_stage_pick_, remote_stage_picks_[REMOTE_PLAYER_MAX];
+  uint32_t stage_request_id_ = 0;
+  std::condition_variable stage_refresh_;
+  bool AllStageSeatsConnected() const;
+  void ReceiveStageContent(Packet& packet, uint8_t kind, uint8_t sender, uint8_t index);
+  StageChoice::Status StageStatusLocked(const content_wire::Stage& stage);
+  std::atomic<bool> custom_masked_{false};
+  // The selection as it goes on the wire: a pick of an added fighter is hidden ("no character locked")
+  // until every player has that fighter (host::online_fighters::verdict).
+  PlayerSelections WireSelections(const PlayerSelections& s);
   void SendBuild();
+  std::unique_ptr<Packet> RoomPacket();
+  std::mutex room_mutex_;
+  const bool in_room_ = false;
+  RoomProof room_;
+  std::string peer_binding_, peer_fingerprint_;
+  uint64_t proof_since_ = 0;
   // Pick previews. pick_mutex_ is a leaf: never held while taking another lock (SendAsync and
   // build_mutex_ included). It guards everything below it here.
   void QueuePickPreview(MuPickPreview pick, uint32_t frame, bool locked_now);
@@ -533,52 +677,22 @@ class NetplayClient {
   MuPickPreview pick_remote_[REMOTE_PLAYER_MAX] = {};
   uint8_t pick_remote_port_[REMOTE_PLAYER_MAX] = {};
   bool pick_remote_set_[REMOTE_PLAYER_MAX] = {};
-#if MU_SQUAD
-  // Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026)
-  // squad_search_ starts as the chosen search; in a friend room it turns on (never off) when the
-  // friend's build arrives with MU_SQUAD_CAP, so it is read across threads.
-  std::atomic<bool> squad_search_{false};
-  bool squad_normal_logged_ = false, squad_friend_room_ = false;
-  std::atomic<bool> squad_advertised_{false}, squad_peer_cap_{false}, squad_cancelled_{false}, squad_adopted_{false};
-  // Friend rooms: the friend's build arrived (and whether it said it joins Squad Strike); a locked
-  // selection went either way or a game started (a late Squad Strike cancels, never adopts); this
-  // game refused Squad Strike (SquadFriendRefuse).
-  std::atomic<bool> squad_peer_build_{false}, squad_peer_friend_cap_{false}, squad_locked_seen_{false},
-      squad_refused_{false};
-#ifdef YOUGAME_AGENT_TEST_HOOK
-  // Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026)
-  bool squad_test_late_lineup_ = false; // guarded by selection_mutex_
-#endif
-  MuSquadSide squad_local_{}, squad_transmitted_{}, squad_peer_{}, squad_incoming_{}; // selection_mutex_
-  bool squad_peer_pending_ = false, squad_peer_selected_ = false;
-  bool squad_peer_other_version_ = false; // the peer's last 0xE3 was another MU_SQUAD_VERSION; selection_mutex_
-  std::atomic<const char*> squad_cancel_text_{"Squad Strike setup didn't match. Match not started."};
-#endif
 };
 
 class Matchmaking {
  public:
-  // Slippi's mode ids. Ranked is backed by YouGame when launched by its app.
   enum OnlinePlayMode { RANKED = 0, UNRANKED = 1, DIRECT = 2, TEAMS = 3, PARTY = 4 };
   enum ProcessState { IDLE, INITIALIZING, MATCHMAKING, OPPONENT_CONNECTING, CONNECTION_SUCCESS, ERROR_ENCOUNTERED };
-  struct MatchSearchSettings { OnlinePlayMode mode = UNRANKED; std::string connect_code; std::vector<std::string> blocked_codes; std::string friend_room;
-    // The 4-player Friends lobby (yougame_lobby.h): a YouGame room held by the host or joined from an
-    // invite (lobby_room), driven by the 4-door select through lobby_control. Never a Slippi search.
-    bool friends_lobby = false;
-    std::string lobby_room;
-    std::shared_ptr<yougame::lobby::Control> lobby_control;
-#if MU_SQUAD
-    // Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026)
-    bool squad = false;
-    MuSquadSide squad_side{};
-    std::string squad_budget;
-#endif
-    // Slippi's Unranked plays this game's gameplay (vanilla, native_online_policy.h); set by the
-    // online menu's search. Only the launcher's Both Unranked reads it: false searches YouGame alone.
-    bool slippi_gameplay = false;
-    // An arena game under YouGame (slippi_arena.h): the arena's own room carries it, and these are its
-    // fighters' YouGame player ids in ring order (2 or 4). Empty for every other search.
-    std::vector<std::string> arena_fighters;
+  struct RotationPair {
+    RoomProof room;
+    std::string lineup;  // room UUID and ordered member IDs, never a Direct code
+    uint16_t port[2]{};
+    std::string name[2];
+    int local = 0;
+    uint32_t round = 0;
+  };
+  struct MatchSearchSettings { OnlinePlayMode mode = UNRANKED; std::string connect_code; std::vector<std::string> blocked_codes;
+    RotationPair pair;
   };
   // True when an opponent in the match is on the Unranked block list (codes compared ignoring case
   // and spaces). Public for the unit test.
@@ -595,6 +709,7 @@ class Matchmaking {
     std::vector<UserInfo> players;          // in the ticket's order
     int local_player_index = 0;             // the local player's port - 1
     std::vector<std::string> remote_ips;    // "ip:port" per remote, in the ticket's order
+    std::vector<TicketSeat> ticket_seats;
     std::vector<std::string> public_fallbacks; // same shape; empty when no same-router fallback
     bool is_host = false;
     std::vector<uint16_t> stages;
@@ -615,16 +730,17 @@ class Matchmaking {
 
   explicit Matchmaking(User* user);
   ~Matchmaking();
-  void FindMatch(MatchSearchSettings settings);
-  // This search's own local port (arena room links), instead of forced_port or a random one.
-  void SetLocalPort(uint16_t port) { port_override_ = port; }
+  void FindMatch(MatchSearchSettings settings,
+                 std::shared_future<void> previous_cleanup);
   ProcessState GetMatchmakeState() const { return state_; }
   std::string GetErrorMessage() const { std::lock_guard<std::mutex> lk(result_mutex_); return error_msg_; }
   bool IsSearching() const { return state_ == INITIALIZING || state_ == MATCHMAKING || state_ == OPPONENT_CONNECTING; }
+  bool HasLiveConnection() const;
   std::unique_ptr<NetplayClient> GetNetplayClient() { std::lock_guard<std::mutex> lk(result_mutex_); return std::move(netplay_client_); }
   int LocalPlayerIndex() const { std::lock_guard<std::mutex> lk(result_mutex_); return local_player_index_; }
   std::vector<UserInfo> GetPlayerInfo() const { std::lock_guard<std::mutex> lk(result_mutex_); return player_info_; }
-  display::Provider DisplayProvider() const { return display_provider_.load(); }
+  // Changes with every ticket taken in; 0 before the first one and after a refused one.
+  uint32_t ChatTicketRevision() const { std::lock_guard<std::mutex> lk(result_mutex_); return chat_ticket_revision_; }
   std::string GetPlayerName(uint8_t port) const;
   std::vector<uint16_t> GetStages() const { std::lock_guard<std::mutex> lk(result_mutex_); return allowed_stages_; }
   // Never more than REMOTE_PLAYER_MAX: callers index fixed per-remote arrays with it.
@@ -640,8 +756,6 @@ class Matchmaking {
     return true;
   }
   MatchmakeResult GetMatchmakeResult() const { std::lock_guard<std::mutex> lk(result_mutex_); return mm_result_; }
-  // As Slippi's: Ranked plays Unranked's rules (legal characters, the stage list). Standalone Melee
-  // Unlocked never reaches Ranked (native_online_policy.h); YouGame mode does.
   static bool IsFixedRulesMode(OnlinePlayMode m) { return m == UNRANKED || m == RANKED || m == PARTY; }
   static LocalPeer local_peer;          // set from the command line for local 2-4 instance tests
   static uint16_t forced_port;          // 0 = random 41000..50999
@@ -652,16 +766,7 @@ class Matchmaking {
  private:
   void MatchmakeThread();
   void startMatchmaking();
-  // status: the Unranked status line while it searches (yougame_blend.h kSearch*); null for "searching".
-  void startYouGameMatchmaking(const char* status = nullptr);
-  bool youGameSearch(yougame::Search* search);     // false: the search has failed (an unreadable code)
-  void takeYouGameMatch(const yougame::Match& match);
-  // Blended Unranked (yougame_blend.h): YouGame's and Slippi's searches at once, first opponent wins.
-  void blendMatchmaking();
-  // Slippi's matchmaking client up to a queued ticket: "" once queued, else why not. `stop` ends it
-  // early; `avoid` is a port it must not take (the blend's YouGame port).
-  std::string openSlippiTicket(const UserInfo& me, const std::function<bool()>& stop, int avoid);
-  void dropSlippi();                       // ends Slippi's matchmaking client now
+  std::string openSlippiTicket(const UserInfo& me);
   void handleMatchmaking();
   void handleConnecting();
   void disconnectFromServer();
@@ -671,10 +776,7 @@ class Matchmaking {
   void fail(const std::string& message);      // the search ends with this error text
 
   User* user_;
-  // Separate from the menu's YouGame identity; never passed to YouGame's bridge or reporter.
-  std::unique_ptr<User> slippi_user_;
   // Matchmaking thread publishes the selected route; only display code consumes it.
-  std::atomic<display::Provider> display_provider_{display::Provider::Unknown};
   _ENetHost* client_ = nullptr;
   _ENetPeer* server_ = nullptr;
   bool is_mm_connected_ = false;
@@ -694,7 +796,8 @@ class Matchmaking {
   MatchSearchSettings search_settings_;
   std::atomic<ProcessState> state_{IDLE};
   // result_mutex_: what the game thread reads of a search while the matchmaking thread works:
-  // error_msg_, local_player_index_, mm_result_, player_info_, allowed_stages_, netplay_client_.
+  // error_msg_, local_player_index_, chat_ticket_revision_, mm_result_, player_info_, allowed_stages_,
+  // netplay_client_.
   // The matchmaking thread builds a result aside and swaps it in complete, and stores the error text
   // before the state that announces it. It is a leaf lock: nothing else is taken while it is held
   // (not the user record's mutex, none of the netplay client's), and no netplay client is created or
@@ -703,25 +806,25 @@ class Matchmaking {
   mutable std::mutex result_mutex_;
   std::string error_msg_;
   int local_player_index_ = 0;
+  uint32_t chat_ticket_revision_ = 0;
   MatchmakeResult mm_result_;
   std::vector<UserInfo> player_info_;
   std::vector<uint16_t> allowed_stages_;
   std::unique_ptr<NetplayClient> netplay_client_;
   // Matchmaking thread only.
   int host_port_ = 0;
-  uint16_t port_override_ = 0;
   std::vector<std::string> remote_ips_;
+  std::vector<TicketSeat> ticket_seats_;
   std::vector<std::string> public_fallbacks_;
   bool is_host_ = false;
 };
 
-// Launched by the app on the base listing: tells it whether Unranked can use a Slippi login when the
-// online menu first opens (yougame::slippi_link), read once off the game thread. Remixes send nothing.
-void announce_slippi_link(const std::string& user_dir);
 
 // Helpers shared with the EXI device.
 uint64_t time_us();
 uint64_t time_ms();
+std::string normalize_history_code(const std::string& code);
+std::string history_code_for_name_entry(const std::string& code);
 std::string utf8_to_shiftjis(const std::string& s);
 std::string shiftjis_to_utf8(const std::string& s);
 std::string convert_string_for_game(const std::string& input, int length);

@@ -5,21 +5,24 @@ that lists them in a different order still works there. On x64 every argument ha
 slot, so the classes must match position by position. Reports each function whose argument or
 return classes differ, or whose MexTK prototype has fewer arguments than the function reads.
 
-usage: python tools/tmce/check_signatures.py <decomp_info.json> <tmce module objects...>
+usage: python tools/tmce/check_signatures.py [--upstream <checkout>] <decomp_info.json> <tmce module objects...>
+(nm: TMCE_NM, else the one on PATH)
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import tmce_upstream as U  # noqa: E402
 import mextk_layout as M  # noqa: E402
 from pycparser import c_ast  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(HERE))
-MEXTK = os.path.join(ROOT, 'run-source', 'tmce-src', 'MexTK')
-NM = 'C:/Users/user/toolchains/winlibs-gcc-15.3/mingw64/bin/nm.exe'
+MEXTK = os.path.join(U.checkout(sys.argv), 'MexTK')
+NM = os.environ.get('TMCE_NM') or shutil.which('nm') or 'nm'
 
 
 def cls(model, t):

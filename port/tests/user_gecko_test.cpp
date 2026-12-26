@@ -6,8 +6,10 @@
 // user_gecko.cpp is included, not linked, so the image below stands in for the generated table
 // (USER_GECKO_TEST_TARGETS) and the game library is a map of console bytes.
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -47,17 +49,17 @@ static const FunctionRow kFunctionRows[] = {{0x80100040u, 0x19u}, {0xFFFFFFFFu, 
 
 #include <map>
 
-// What user_gecko.cpp asks of the host. The Static Recomp's console memory is not under test.
 namespace host {
 void log(const char*, ...) {}
-uint8_t rd8(uint32_t) { return 0; }
-void wr8(uint32_t, uint8_t) {}
-void wr16(uint32_t, uint16_t) {}
-void wr32(uint32_t, uint32_t) {}
+[[noreturn]] void die(const char* format, ...) {
+  va_list args;
+  va_start(args, format);
+  std::vfprintf(stderr, format, args);
+  va_end(args);
+  std::fputc('\n', stderr);
+  std::abort();
+}
 }  // namespace host
-namespace ppc {
-bool redirect_function_at(uint32_t) { return false; }
-}  // namespace ppc
 
 namespace user_gecko {
 namespace {
@@ -612,16 +614,14 @@ void test_slippi_required() {
   for (const char* name : {"Required: Slippi Online", "required: General Codes", "Required: Slippi Recording"}) {
     Code c; c.name = name; c.lines = {{0x00400030u, 0x000000ABu}};
     classify(c);
-    CHECK(!c.supported && c.reason == "is one of Slippi's required codes, which Melee Unlocked already runs");
+    CHECK(!c.supported && c.reason == "is one of Slippi's required codes, which Nucleus Unlocked already runs");
   }
   Code ok; ok.name = "Recommended: Lagless FoD"; ok.lines = {{0x00400030u, 0x000000ABu}};
   classify(ok);
   CHECK(ok.supported);
 }
 
-// A code switched on for the Static Recomp that the Source Port cannot run: loaded here it stays
-// wanted (so the Source Port's settings save keeps it on) but does not run; a code that runs here
-// is both.
+// An unsupported code loaded from a shared file keeps its saved switch.
 void test_wanted_kept() {
   fresh();
   const std::string path = (std::filesystem::temp_directory_path() / "mu_user_gecko_wanted_test.ini").string();
@@ -634,9 +634,9 @@ void test_wanted_kept() {
   CHECK_EQ((uint32_t)codes().size(), 2u);
   if (codes().size() == 2) {
     const Code& runs = codes()[0];
-    const Code& static_only = codes()[1];
+    const Code& unsupported = codes()[1];
     CHECK(runs.supported && runs.enabled && runs.wanted);
-    CHECK(!static_only.supported && !static_only.enabled && static_only.wanted);
+    CHECK(!unsupported.supported && !unsupported.enabled && unsupported.wanted);
   }
   load(path, {}, true);   // the file is gone: nothing listed, nothing wanted
   CHECK(codes().empty());
@@ -657,30 +657,41 @@ bool fake_dol(uint32_t addr, void* dst, uint32_t size) {
   }
   return true;
 }
-uint8_t g_native_getter[16] = {0x55, 0x48, 0x89, 0xE5, 0x90, 0x90, 0x90, 0x90, 0xC3};
-const NativeFunction kNativeFunctions[] = {{0x80100040u, 0x19u, g_native_getter}};
-
 void test_function_patches() {
   fresh();
-  const uint8_t original[6] = {0x55, 0x48, 0x89, 0xE5, 0x90, 0x90};
+  const uint8_t stub[16] = {0x55, 0x48, 0x89, 0xE5, 0x90, 0x90, 0x90, 0x90, 0xC3};
+  constexpr size_t patch_size = 6;
+#ifdef _WIN32
+  static uint8_t storage[sizeof stub];
+  uint8_t* getter = storage;
+#else
+  // The patcher restores Linux game code pages to RX. Use a dedicated mapping,
+  // so the test cannot change the protection on its own writable globals.
+  void* mapping = mmap(nullptr, sizeof stub, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  CHECK(mapping != MAP_FAILED);
+  if (mapping == MAP_FAILED) return;
+  auto* getter = static_cast<uint8_t*>(mapping);
+#endif
+  std::memcpy(getter, stub, sizeof stub);
+  const NativeFunction functions[] = {{0x80100040u, 0x19u, getter}};
   // Loaded before the disc can be read: taken, judged once it can.
   codes().push_back(compiled({{0x04100060u, 0x38600000u}}));
   Code& off = codes().back();
   CHECK(off.supported && off.fn_bytes.size() == 4 && !off.fn_judged);
-  set_native_functions(kNativeFunctions, 1, fake_dol);
+  set_native_functions(functions, 1, fake_dol);
   CHECK(off.fn_judged && off.fn_patches.size() == 1);
   if (off.fn_patches.size() == 1) CHECK(off.fn_patches[0].value == 0u && off.fn_patches[0].kind == 0x19u);
   off.enabled = true;
   apply();
-  const uint8_t patched[6] = {0xB8, 0, 0, 0, 0, 0xC3};
-  CHECK(std::memcmp(g_native_getter, patched, 6) == 0);
+  const uint8_t patched[patch_size] = {0xB8, 0, 0, 0, 0, 0xC3};
+  CHECK(std::memcmp(getter, patched, patch_size) == 0);
   suspend_function_patches();   // online or a replay
-  CHECK(std::memcmp(g_native_getter, original, 6) == 0);
+  CHECK(std::memcmp(getter, stub, patch_size) == 0);
   apply();
-  CHECK(std::memcmp(g_native_getter, patched, 6) == 0);
+  CHECK(std::memcmp(getter, patched, patch_size) == 0);
   codes().back().enabled = false;
   apply();
-  CHECK(std::memcmp(g_native_getter, original, 6) == 0);
+  CHECK(std::memcmp(getter, stub, patch_size) == 0);
   // li r3,1 + blr at the start: returns 1 (true) at once.
   codes().push_back(compiled({{0x06100040u, 0x00000008u}, {0x38600001u, 0x4E800020u}}));
   CHECK(codes().back().supported && codes().back().fn_patches.size() == 1);
@@ -691,7 +702,7 @@ void test_function_patches() {
   CHECK(codes()[0].enabled && !codes()[1].enabled && codes()[1].reason.find("another number") != std::string::npos);
   codes()[0].enabled = false;
   apply();
-  CHECK(std::memcmp(g_native_getter, original, 6) == 0);
+  CHECK(std::memcmp(getter, stub, patch_size) == 0);
   // A rewrite that leaves the answer open (0 on the early returns, 2 at the end) is refused with why.
   Code mixed = compiled({{0x04100060u, 0x38600002u}});
   CHECK(!mixed.supported && mixed.reason.find("rewrites ftCo_Getter so that it still does not always return the same number") == 0);
@@ -699,11 +710,13 @@ void test_function_patches() {
   Code conditional = compiled({{0x20400034u, 0x00000001u}, {0x04100060u, 0x38600000u}, {0xE2000001u, 0x00000000u}});
   CHECK(!conditional.supported && conditional.reason == "rewrites ftCo_Getter only under a condition");
   set_native_functions(nullptr, 0, nullptr);
+#ifndef _WIN32
+  munmap(mapping, sizeof stub);
+#endif
   codes().clear();
 }
 
 int run_all() {
-  set_code_patches_allowed(false);   // the Source Port
   set_native_writer(fake_write);
   set_native_reader(fake_read);
   test_writes();

@@ -1,0 +1,115 @@
+[
+  {
+    "tool": "vulture",
+    "file": "port/tests/coin_flags_test.py",
+    "rule": "class",
+    "messages": ["unused class 'CoinFlags'"],
+    "reason": "unittest.main discovers this TestCase."
+  },
+  {
+    "tool": "vulture",
+    "file": "port/tests/results_sjis_labels_test.py",
+    "rule": "class",
+    "messages": ["unused class 'ResultsLabels'"],
+    "reason": "unittest.main discovers this TestCase."
+  },
+  {
+    "tool": "vulture",
+    "file": "tools/test_crash_report_text.py",
+    "rule": "class",
+    "messages": ["unused class 'CrashReportPrivacyVectors'"],
+    "reason": "unittest.main discovers this TestCase."
+  },
+  {
+    "tool": "vulture",
+    "file": "tools/test_runner_modes.py",
+    "rule": "class",
+    "messages": ["unused class 'RunnerModes'", "unused class 'FrameReplayFailure'"],
+    "reason": "unittest.main discovers these TestCases."
+  },
+  {
+    "tool": "vulture",
+    "file": "tools/general_ini.py",
+    "rule": "function",
+    "messages": ["unused function 'write_general_ini'"],
+    "reason": "The macOS packager calls it from outside Vulture's scan scope."
+  },
+  {
+    "tool": "ruff",
+    "file": "port/tests/game_launch.py",
+    "rule": "F401",
+    "messages": [
+      "`run_tests.shared_shader_dir` imported but unused",
+      "`run_tests.shared_sysgen_dir` imported but unused"
+    ],
+    "reason": "Re-exports imported by the game test scripts."
+  },
+  {
+    "tool": "vulture",
+    "file": "port/tests/history_regressions_test.py",
+    "rule": "method",
+    "messages": [
+      "unused method 'legacy_mod_browser_refuses_install'",
+      "unused method 'training_queue_notice_baselines'",
+      "unused method 'item_switch_uses_css_names'",
+      "unused method 'ordinary_online_picks_stay_hidden'",
+      "unused method 'hud_keeps_roster_snapshot'",
+      "unused method 'ranked_setup_move_sound'",
+      "unused method 'ranked_setup_dome_loops'",
+      "unused method 'online_nameplate_fits_the_name'",
+      "unused method 'slow_frame_reports_are_throttled'"
+    ],
+    "reason": "CTest case names are dispatched through getattr."
+  },
+  {
+    "tool": "vulture",
+    "file": "port/tests/priority_regressions_test.py",
+    "rule": "method",
+    "messages": [
+      "unused method 'sysgen_cross_volume'",
+      "unused method 'adapter_preview_is_optional'",
+      "unused method 'settings_rejects_recycled_pid'",
+      "unused method 'd3d11_present_requests_restart'",
+      "unused method 'knockback_keeps_positive_zero'",
+      "unused method 'stage_points_stay_in_table'",
+      "unused method 'kirby_copies_clone_donor'",
+      "unused method 'public_match_logs_hide_connect_codes'"
+    ],
+    "reason": "CTest case names are dispatched through getattr."
+  },
+  {
+    "tool": "vulture",
+    "file": "port/tests/menu_archive_behavior_test.py",
+    "rule": "method",
+    "messages": ["unused method 'gates'"],
+    "reason": "The gates case is registered in source_game.cmake and dispatched through getattr."
+  },
+  {
+    "tool": "vulture",
+    "file": "port/tests/menu_archive_site.py",
+    "rule": "method",
+    "messages": ["unused method 'log_message'", "unused method 'do_GET'"],
+    "reason": "BaseHTTPRequestHandler calls these overrides when serving the loopback fixture."
+  },
+  {
+    "tool": "vulture",
+    "file": "port/tests/new_stage_behavior_test.py",
+    "rule": "method",
+    "messages": ["unused method 'log_message'", "unused method 'do_GET'"],
+    "reason": "BaseHTTPRequestHandler calls these overrides when serving the loopback fixture."
+  },
+  {
+    "tool": "vulture",
+    "file": "port/tests/new_stage_behavior_test.py",
+    "rule": "method",
+    "messages": ["unused method 'sudden'"],
+    "reason": "The sudden case is registered in source_game.cmake and dispatched through getattr."
+  },
+  {
+    "tool": "vulture",
+    "file": "tools/skin_fetch_standin.py",
+    "rule": "method",
+    "messages": ["unused method 'log_message'", "unused method 'do_GET'"],
+    "reason": "BaseHTTPRequestHandler calls these overrides when serving skins on loopback."
+  }
+]

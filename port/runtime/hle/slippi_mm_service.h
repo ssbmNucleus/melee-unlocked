@@ -43,6 +43,7 @@ struct Request {
   uint16_t netplay_port = 0;              // local UDP port the netplay socket is bound to
   std::string lan_addr;                   // "ip:port" on the local network, or empty
   StunObservation stun[2];                // two servers' answers, in the order they were asked
+  bool room = false;
   std::string uid, play_key, connect_code_self, display_name, app_version;   // app_version e.g. "3.7.0"
 };
 

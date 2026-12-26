@@ -1,6 +1,8 @@
 // Snapshot spans, Slippi savestate slot semantics and the determinism hash.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "native_savestate.h"
+#include <algorithm>
+#include <array>
 #include <cstdio>
 #include <chrono>
 #include <cstring>
@@ -19,6 +21,118 @@ using namespace native_savestate;
 namespace {
 MuStateRegion reg(uint8_t* base, uint32_t off, uint32_t size) { return {base + off, size}; }
 
+enum class RingRule { Tags, Load, Miss };
+
+Engine g_savestates;
+uint8_t game_byte;
+int match_preparations;
+void log_savestate_stats(const char*) {}
+void begin_native_savestates() {
+  ++match_preparations;
+  g_savestates.begin({{&game_byte, 1}}, 7);
+}
+
+#include "online_checkpoint_fixture.inc"
+
+int range_and_capacity_boundaries() {
+  std::array<uint8_t, 24> live{};
+  const auto flush = [&](const std::vector<MuStateRegion>& ranges,
+                         const std::vector<MuStateRegion>& holes) {
+    return subtract(ranges, holes);
+  };
+  // Excluding the first or last bytes leaves only nonempty spans. Touching
+  // input regions become one span, so the hash has stable span boundaries.
+  auto span = flush({reg(live.data(), 0, 24)}, {reg(live.data(), 0, 4), reg(live.data(), 20, 4)});
+  CHECK(span.size() == 1 && span[0].address == live.data() + 4 && span[0].size == 16);
+  CHECK(flush({reg(live.data(), 0, 24)}, {reg(live.data(), 0, 24)}).empty());
+  span = flush({reg(live.data(), 5, 8), reg(live.data(), 0, 5)}, {});
+  CHECK(span.size() == 1 && span[0].address == live.data() && span[0].size == 13);
+  Engine disabled;
+  disabled.begin(span, 0);
+  disabled.capture(7);
+  CHECK(disabled.kept() == 0 && !disabled.has(7) && disabled.stats().captures == 0);
+  return 0;
+}
+
+int frame_one_rematch() {
+  for (int game = 1; game <= 4; ++game) {
+    online_checkpoint_command(true);
+    CHECK(!g_savestates.has(1));
+    game_byte = static_cast<uint8_t>(game);
+    online_checkpoint_command(false);   // the scene's first input request, frame 1
+    CHECK(match_preparations == game && !g_savestates.has(1));
+    g_savestates.capture(1);
+    for (int retry = 0; retry < game - 1; ++retry) {
+      online_checkpoint_command(false);  // retry frame 1 in this scene
+      CHECK(match_preparations == game && g_savestates.has(1));
+    }
+    // The next scene also starts at frame 1, including when this one never sent frame 2.
+  }
+  return 0;
+}
+
+int enumerate_online_ring(RingRule rule) {
+  constexpr int slots = 7;
+  constexpr int tags = slots + 1;
+  constexpr int choices = tags * 2;
+  constexpr int bound = 4;
+  constexpr int traces = choices * choices * choices * choices;
+  // Begin every trace with a full online window. Four more commands can replace a tag,
+  // evict its predecessor, load either side of the eviction, and reuse the emptied pool.
+  // Each command chooses a tag and either captures changing bytes or loads that tag.
+  std::array<uint8_t, 3> live{};
+  Engine engine;
+  engine.begin({{live.data(), 1}, {live.data() + 2, 1}}, slots);
+  for (int trace = 0; trace < traces; ++trace) {
+    std::map<int, std::array<uint8_t, 3>> model;
+    for (int tag = 1; tag <= slots; ++tag) {
+      live = {uint8_t(tag), 0, uint8_t(32 - tag)};
+      engine.capture(tag);
+      model[tag] = live;
+    }
+    int encoded = trace;
+    for (int step = 0; step < bound; ++step) {
+      const int operation = encoded % choices;
+      encoded /= choices;
+      const int tag = 1 + operation % tags;
+      live = {uint8_t(48 + step), uint8_t(80 + step), uint8_t(112 + step)};
+      if (operation < tags) {
+        engine.capture(tag);
+        if (model.size() == slots && model.count(tag) == 0) model.erase(model.begin());
+        model[tag] = live;
+      } else {
+        const auto target = model.find(tag);
+        const bool loaded = engine.load(tag);
+        if (target != model.end()) {
+          if (rule == RingRule::Load) {
+            // A retained tag restores its captured bytes, preserves exclusions, and clears the ring.
+            CHECK(loaded && live[0] == target->second[0] && live[2] == target->second[2]);
+            CHECK(live[1] == 80 + step && engine.kept() == 0);
+          }
+          model.clear();
+        } else if (rule == RingRule::Miss) {
+          // A load miss preserves live bytes and every retained tag.
+          CHECK(!loaded && live[0] == 48 + step && live[1] == 80 + step && live[2] == 112 + step);
+          CHECK(engine.kept() == model.size());
+          for (int candidate = 1; candidate <= tags; ++candidate)
+            CHECK(engine.has(candidate) == (model.count(candidate) != 0));
+        }
+      }
+      if (rule == RingRule::Tags) {
+        // The online ring keeps at most seven distinct tags and evicts the lowest on overflow.
+        CHECK(engine.kept() == model.size());
+        for (int candidate = 1; candidate <= tags; ++candidate)
+          CHECK(engine.has(candidate) == (model.count(candidate) != 0));
+      }
+    }
+    // Reset between traces without rebuilding the backing page pool.
+    engine.capture(tags + 1);
+    CHECK(engine.load(tags + 1));
+  }
+  std::printf("%d traces of length %d over a full %d-slot online ring\n", traces, bound, slots);
+  return 0;
+}
+
 // Memory the engine can write-watch (as the host reserves MEM1), or plain heap memory elsewhere.
 uint8_t* alloc_watched(size_t size) {
 #ifdef _WIN32
@@ -26,6 +140,48 @@ uint8_t* alloc_watched(size_t size) {
 #else
   return new uint8_t[size];
 #endif
+}
+
+int overwritten_pages_do_not_escape() {
+  constexpr size_t page = 4096, length = 257 * page;
+  constexpr int bound = 3, choices = 4, traces = 4 * 4 * 4;
+  std::vector<uint8_t> live(length);
+  Engine engine;
+  engine.begin({{live.data(), static_cast<uint32_t>(live.size())}}, 2);
+  for (int trace = 0; trace < traces; ++trace) {
+    std::map<int, uint8_t> saved;
+    for (int tag = 1; tag <= 2; ++tag) {
+      std::fill(live.begin(), live.end(), uint8_t(10 + tag));
+      engine.capture(tag);
+      saved[tag] = uint8_t(10 + tag);
+    }
+    int encoded = trace;
+    for (int step = 0; step < bound; ++step, encoded /= choices) {
+      const int op = encoded % choices;
+      const auto mark = uint8_t(30 + step);
+      std::fill(live.begin(), live.end(), mark);
+      if (op <= 1) {
+        const int tag = op == 0 ? 1 : 3;
+        engine.capture(tag);
+        CHECK(engine.last_chunks() >= 256);   // parallel copy threshold on hosts with workers
+        if (saved.size() == 2 && saved.count(tag) == 0) saved.erase(saved.begin());
+        saved[tag] = mark;
+      } else {
+        const int tag = op - 1;
+        const auto wanted = saved.find(tag);
+        const bool hit = wanted != saved.end();
+        CHECK(engine.load(tag) == hit);
+        // After worker copies and slot reuse, a load sees one complete version of every page.
+        const auto expected = hit ? wanted->second : mark;
+        CHECK(std::all_of(live.begin(), live.end(), [expected](uint8_t byte) { return byte == expected; }));
+        if (hit) saved.clear();
+      }
+    }
+    engine.capture(4);
+    CHECK(engine.load(4));
+  }
+  std::printf("%d traces of length %d across %zu dirty pages\n", traces, bound, length / page);
+  return 0;
 }
 
 // Randomized differential test: the incremental engine against a naive full-copy model, byte for
@@ -222,7 +378,17 @@ void benchmark() {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc == 2 && std::strcmp(argv[1], "range-capacity-boundaries") == 0)
+    return range_and_capacity_boundaries();
+  if (argc == 2) {
+    if (std::strcmp(argv[1], "seven_unique_tags") == 0) return enumerate_online_ring(RingRule::Tags);
+    if (std::strcmp(argv[1], "exact_load_clears_tags") == 0) return enumerate_online_ring(RingRule::Load);
+    if (std::strcmp(argv[1], "missing_load_preserves_state") == 0) return enumerate_online_ring(RingRule::Miss);
+    if (std::strcmp(argv[1], "worker_pages") == 0) return overwritten_pages_do_not_escape();
+    if (std::strcmp(argv[1], "rematch-epoch") == 0) return frame_one_rematch();
+    return 2;
+  }
   if (restart() != 0) return 1;
   static uint8_t mem[400];
   uint8_t* m = mem;

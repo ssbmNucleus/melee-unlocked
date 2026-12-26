@@ -5,6 +5,20 @@
 
 namespace slippi::receive {
 
+enum class SelectionMessageResult { Accepted, Malformed, FighterRefused };
+
+// The dispatcher has already consumed the message ID. Refuse foreign IDs before
+// the packet can mutate readiness, inputs or cosmetics in a fixed-rules queue.
+inline SelectionMessageResult SelectionMessage(Packet& packet, Matchmaking::OnlinePlayMode mode,
+                                               PlayerSelections& s) {
+  if (!(packet >> s.character_id >> s.character_color >> s.is_character_selected >> s.player_idx
+        >> s.stage_id >> s.is_stage_selected >> s.rng_offset >> s.team_id >> s.alt_stage_mode))
+    return SelectionMessageResult::Malformed;
+  if (s.is_character_selected && s.character_id >= content_wire::kFirstId && Matchmaking::IsFixedRulesMode(mode))
+    return SelectionMessageResult::FighterRefused;
+  return SelectionMessageResult::Accepted;
+}
+
 // Caller holds selection_mutex_, timing_mutex_ and pad_mutex_. Confirmed pads
 // can arrive and be ACKed before our first frame, even before this selection.
 // Only a transition out of a started game owns stale inputs to discard.

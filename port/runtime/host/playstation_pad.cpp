@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "playstation_pad.h"
-#include "host.h"
+#include "host_input.h"
 #include "input_bindings.h"
 #include <algorithm>
 

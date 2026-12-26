@@ -9,8 +9,10 @@
 #endif
 
 namespace host::sysgen {
+// Keep the resolver local to each translation unit. Metadata uses the baseline
+// implementation even when Sys generation is built with AVX2.
 namespace path_detail {
-inline std::filesystem::path resolve_existing(const std::filesystem::path& path, std::error_code& ec) {
+static inline std::filesystem::path resolve_existing(const std::filesystem::path& path, std::error_code& ec) {
 #ifndef _WIN32
   return std::filesystem::canonical(path, ec);
 #else
@@ -45,27 +47,28 @@ inline std::filesystem::path resolve_existing(const std::filesystem::path& path,
   return resolved;
 #endif
 }
-inline bool same_component(const std::filesystem::path& a, const std::filesystem::path& b) {
+static inline bool same_component(const std::filesystem::path& a, const std::filesystem::path& b) {
 #ifdef _WIN32
   return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_EQUAL;
 #else
   return a == b;
 #endif
 }
-inline bool missing(const std::error_code& ec) {
+static inline bool missing(const std::error_code& ec) {
   return ec == std::errc::no_such_file_or_directory || ec == std::errc::not_a_directory;
 }
 } // namespace path_detail
 
 // Resolve the deepest accessible existing ancestor, then normalize its missing
 // suffix. Parents outside the game's filesystem grants need not be inspected.
-inline std::filesystem::path resolve_ancestors(const std::filesystem::path& input,
-                                               std::error_code& ec) {
+static inline std::filesystem::path resolve_ancestors(const std::filesystem::path& input,
+                                                      std::error_code& ec, bool allow_volume_lookup = false) {
   namespace fs = std::filesystem;
   ec.clear();
   if (input.empty()) { ec = std::make_error_code(std::errc::invalid_argument); return {}; }
   auto ancestor = fs::absolute(input, ec);
   if (ec) return {};
+  while (ancestor.has_relative_path() && !ancestor.has_filename()) ancestor = ancestor.parent_path();
   std::vector<fs::path> suffix;
   for (;;) {
     const auto status = fs::status(ancestor, ec);
@@ -84,7 +87,9 @@ inline std::filesystem::path resolve_ancestors(const std::filesystem::path& inpu
     }
     suffix.push_back(ancestor.filename()); ancestor = parent;
   }
-  auto resolved = path_detail::resolve_existing(ancestor, ec);
+  // DOS/UNC names also resolve cross-volume junctions when the mount manager is available.
+  auto resolved = allow_volume_lookup ? fs::canonical(ancestor, ec) : fs::path();
+  if (resolved.empty()) resolved = path_detail::resolve_existing(ancestor, ec);
   if (ec) return {};
   for (auto i = suffix.rbegin(); i != suffix.rend(); ++i) resolved /= *i;
   return resolved.lexically_normal();
@@ -92,16 +97,18 @@ inline std::filesystem::path resolve_ancestors(const std::filesystem::path& inpu
 
 // Physical containment: compare resolved components, then check existing prefix
 // identity (including drive/case aliases). Lookup failures never grant a write.
-inline bool outside_build(const std::filesystem::path& build,
-                          const std::filesystem::path& destination, std::error_code& ec) {
+static inline bool outside_build(const std::filesystem::path& build,
+                                 const std::filesystem::path& destination, std::error_code& ec) {
   namespace fs = std::filesystem;
-  const auto root = resolve_ancestors(build, ec);
+  // Resolve cross-volume junctions when available. AppContainer launches still
+  // use the handle-based fallback when volume-name lookup is denied.
+  const auto root = resolve_ancestors(build, ec, true);
   if (ec) return false;
   if (!fs::is_directory(root, ec)) {
     if (!ec) ec = std::make_error_code(std::errc::not_a_directory);
     return false;
   }
-  const auto path = resolve_ancestors(destination, ec);
+  const auto path = resolve_ancestors(destination, ec, true);
   if (ec) return false;
   auto prefix = path.root_path();
   const auto relative = path.relative_path();

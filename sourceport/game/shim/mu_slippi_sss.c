@@ -1,32 +1,26 @@
-/* Native Slippi online menus: connect-code entry and stage select support.
- *
- * The screen code lives in the decomp (mn/mnnamenew.c, mn/mnstagesel.c, under MU_NATIVE). This file
- * holds the pieces those screens share with Slippi's CSS code and that need the core's state:
- *
- *   - FN_TX_LOCK_IN (HandleInputsOnCSS.asm): B5 with the CSS choice, a stage behavior and the
- *     frozen Stadium byte.
- *   - FN_TX_FIND_MATCH: B4 with the connect code typed on the name entry.
- *   - The lock-in callback Slippi keeps in r13-0x5018 (an enum natively, see s6-core-api.md 6):
- *     the connect-code confirm and the SSS pick run it.
- *   - The frozen Stadium toggle (the IngameCheckIfFrozen cave byte, CursorOnHoverStadium.asm).
- *   - The slpCSS symbol the CSS loads (SceneLoadCSS.asm); the name entry reads its connect help.
- *
- * Nothing here runs unless the Slippi-menus option is on (the callers are gated).
- */
+/* Native Slippi online connect-code entry and stage-select support (shared B4/B5 senders,
+ * lock-in callback enum, frozen Stadium toggle, and `slpCSS` symbol). Gated on
+ * `mu_slippi_menus_enabled()`. */
+#include "mu_slippi_stage_select.h"
 #include <melee/gm/gm_1601.h>
 #include <melee/gm/gmscdata.h>
 #include <melee/gm/types.h>
 #include <melee/mn/types.h>
 #include <mu_native.h>
+#include "mu_rotation.h"
 #include <mu_ranked.h>
-#if MU_SQUAD
 /* Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026) */
 #include "mu_squad.h"
-#endif
-
+#include <mu_commands.h>
 extern char mnNameNew_CurrentNameText[];
 
 static void* slpcss_root;
+static int latest_stage_pick;
+
+int mu_slippi_sss_latest_stage(void)
+{
+    return latest_stage_pick;
+}
 
 void mu_slippi_sss_set_slpcss(void* root)
 {
@@ -63,45 +57,6 @@ static CSSData* online_css_data(void)
     return NULL;
 }
 
-int mu_online_abi_command(unsigned int command, const unsigned char* payload, unsigned int size,
-                          unsigned char* response, unsigned int capacity, unsigned int* response_size);
-#define CMD_ARENA_PICK 0xDC /* upstream 0xEE: MU_MAKER_COMMAND in this build */
-
-/* An arena room shows every player's portrait: the character and costume on this screen go to the
- * host whenever they change (Slippi's external id, 0xFF for none; the costume; picked or not), the
- * same values a lock-in sends. */
-void mu_slippi_sss_report_pick(int chosen)
-{
-    static int last = -1;
-    static unsigned char reply[4096];   /* the host's minimum response capacity */
-    unsigned char payload[3];
-    unsigned int got = 0;
-    CSSData* css = online_css_data();
-    u8 port = gm_801677F0();
-    int ext, color, pick;
-
-    if (css == NULL || port >= 4) {
-        return;
-    }
-    ext = css->vs.start.players[port].ckind;
-#ifdef MU_AKANEIA_FIGHTERS
-    {
-        const int mapped = mu_ak_mex_external(ext);
-        ext = mapped >= 0 ? mapped : 0xFF;
-    }
-#endif
-    color = css->vs.start.players[port].color;
-    pick = (chosen ? 1 : 0) << 16 | (ext & 0xFF) << 8 | (color & 0xFF);
-    if (pick == last) {
-        return;
-    }
-    last = pick;
-    payload[0] = (unsigned char) ext;
-    payload[1] = (unsigned char) color;
-    payload[2] = (unsigned char) (chosen ? 1 : 0);
-    mu_online_abi_command(CMD_ARENA_PICK, payload, sizeof payload, reply, sizeof reply, &got);
-}
-
 /* FN_TX_LOCK_IN. stage_behavior: -2 random, -1 unset (use the opponent's), 0+ that stage id.
  * Returns 1 once the selections went to the host, 0 when Squad Strike refused the lock-in (its
  * reason is on screen): then there is nothing to search with. -1: a friend room's lock-in held
@@ -117,7 +72,7 @@ int mu_slippi_sss_lock_in(int stage_behavior)
     sel.char_color = 0;
     if (css != NULL && port < 4) {
         sel.char_id = (u8) css->vs.start.players[port].ckind;
-#ifdef MU_AKANEIA_FIGHTERS
+#ifdef MU_FIGHTER_PLUGINS
         {
             const int ext = mu_ak_mex_external(css->vs.start.players[port].ckind);
             sel.char_id = ext >= 0 ? (u8) ext : ChKind_None;
@@ -139,7 +94,6 @@ int mu_slippi_sss_lock_in(int stage_behavior)
     }
     sel.alt_stage_mode = s->frozen_toggle;
     sel.online_mode = s->mode;
-#if MU_SQUAD
     /* Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026) */
     /* A friend room: never locked in before the friend's game said whether it plays Squad Strike. */
     if (s->mode == MU_SLP_MODE_DIRECT && !gmSquad_OnlineFriendLockIn())
@@ -149,8 +103,14 @@ int mu_slippi_sss_lock_in(int stage_behavior)
         /* A friend room has no search to check the memory floors and disc identity: lock-in does. */
         if (gmSquad_OnlineFriend() && !gmSquad_OnlineBudget()) return 0;
     }
-#endif
+    /* Squad Strike in Direct: the lineup that goes with this pick reaches the host before it does (the
+     * host sends it to the peer just before the selection, on the same ordered queue). */
+    if (s->mode == MU_SLP_MODE_DIRECT) {
+        if (!gmSquad_CssDirectLockIn(sel.char_id)) return 0;
+        gmSquad_DirectLineup(sel.char_id, sel.char_color);
+    }
     mu_slippi_set_selections(&sel);
+    if (mu_rotation_round) mu_rotation_pick(sel.char_id);
     return 1;
 }
 
@@ -176,6 +136,7 @@ void mu_slippi_sss_run_callback(int stage_behavior)
         if (mu_slippi_sss_lock_in(stage_behavior)) mu_slippi_sss_find_match();
         break;
     case MU_SLP_CB_SSS_LOCK_IN:
+        latest_stage_pick = stage_behavior;
         mu_slippi_sss_lock_in(stage_behavior);
         break;
     default:

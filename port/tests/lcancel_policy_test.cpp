@@ -11,7 +11,7 @@ int main() {
   using namespace lcancel::policy;
   for (int mode : {-1, 0, 1, 2, 3, 4, 5}) {
     for (bool saved : {false, true}) {
-      const bool expected = saved && (mode == -1 || mode == 2);
+      const bool expected = saved && (mode == -1 || mode == 2 || mode == 3);
       CHECK(automatic_allowed(mode, saved) == expected);
       CHECK(!automatic_allowed(mode, saved, true));
       CHECK(automatic_setting_locked(mode) == (mode == 0));
@@ -32,7 +32,7 @@ int main() {
     CHECK(automatic_allowed(2, choice) == saved);
   }
   CHECK(std::strcmp(auto_suppressed_mode(0), "Ranked") == 0);
-  CHECK(std::strcmp(auto_suppressed_mode(3), "Teams") == 0);
+  CHECK(auto_suppressed_mode(3) == nullptr);
   CHECK(std::strcmp(ranked_start_log(true), "ranked: auto L-cancel off (enforced; saved setting on)") == 0);
   CHECK(std::strcmp(ranked_start_log(false), "ranked: auto L-cancel off (enforced; saved setting off)") == 0);
   CHECK(std::strcmp(ranked_hint, "Auto L-cancel: off (enforced in Ranked).") == 0);

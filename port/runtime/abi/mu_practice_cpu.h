@@ -1,11 +1,8 @@
 /* Practice CPU: a Training partner whose movement, attacks, defense, out of shield options, DI,
  * SDI, techs, getups, ledge options and recovery are set by the player, each with its own odds.
  *
- * One decision model for both engines. It sees a small view of the CPU and its opponent and returns
- * the controller the CPU holds this frame; it never touches game memory. The Source Port fills the
- * view from the Fighter structs (sourceport/game/shim/mu_practice_cpu.c), the Static Recomp from
- * guest memory (port/runtime/hle/practice_cpu.cpp). The model's own state lives in a struct the caller
- * owns, so a savestate that keeps that struct replays the same decisions.
+ * The game fills a view from its Fighter structs (shim/mu_practice_cpu.c). The model returns the
+ * controller input for this frame. The caller owns the model state, which savestates preserve.
  *
  * Odds are rolled once at each decision point (a new hit, hitstun ending, the CPU becoming free,
  * shieldstun ending, landing on the ledge), never once per frame. Plain C that also compiles as C++.
@@ -28,10 +25,6 @@ typedef __INT32_TYPE__ mu_pc_s32;
 #define MU_PC_CONFIG_VERSION 3u
 #define MU_PC_CONFIG_V1_SIZE 90u   /* a version 1 setting: the prefix of version 2 */
 #define MU_PC_CONFIG_V2_SIZE 111u  /* a version 2 setting: the prefix of version 3 */
-
-/* preset values for the pro AI: one pro, or (replay takeover) the pro who plays the fighter's character. */
-#define MU_PC_PRESET_PRO(i) (0x80u | (unsigned) (i))
-#define MU_PC_PRESET_AI 0xFFu
 
 /* GameCube controller bits (the game's HSD_PAD_* values). */
 #define MU_PC_DLEFT 0x0001u
@@ -216,8 +209,9 @@ typedef struct MuPcConfig {
     mu_pc_u8 freeze;             /* 1: the CPU stands still and only does the hit reactions (DI, tech...) */
     mu_pc_u8 ledge_delay;        /* most frames it waits on the ledge before its option (random below it) */
     mu_pc_u8 tools;              /* MU_PC_TOOL_*: Training tools the Practice page turns on (host side) */
-    mu_pc_u8 preset;             /* 1 + the preset last applied; 0 once anything was changed by hand;
-                                  * MU_PC_PRESET_PRO(i): a pro AI plays (mu_ghost_ai.h) */
+    mu_pc_u8 preset;             /* 1 + the preset last applied; 0 once anything was changed by hand.
+                                  * 0x80 and up was the retired named-player AI: mu_pc_load makes such
+                                  * a saved setting the default preset */
     mu_pc_u8 reserved[4];
     /* ---- version 2 (the Preflight mod's options), after version 1's 90 bytes ---- */
     mu_pc_u8 move2_odds[MU_PC_MOVE2_COUNT];

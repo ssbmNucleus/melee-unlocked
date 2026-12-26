@@ -21,6 +21,7 @@ int main() {
     }
     PadState pads[4]{}; pads[0].button = 777;
     q.apply(pads, false, delay, 25, 2); CHECK(pads[0].button == 777);
+    q.apply(pads, true, 0, 26, 2); CHECK(pads[0].button == 777);
     q.apply(pads, true, delay, 26, 2); CHECK(pads[0].button == 0);
     pads[0].button = 888; q.apply(pads, true, delay, 27, 3); CHECK(pads[0].button == 0);
     pads[0].err = -1; q.apply(pads, true, delay, 28, 3); CHECK(pads[0].button == 0 && pads[0].err == -1);

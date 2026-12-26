@@ -16,8 +16,6 @@ typedef SHORT* PSHORT;
 #define STD_ERROR_HANDLE ((DWORD)-12)
 inline time_t _mkgmtime64(struct tm* t) { return timegm(t); }
 inline time_t _mkgmtime(struct tm* t) { return timegm(t); }
-BOOL CreatePipe(HANDLE* read_end, HANDLE* write_end, SECURITY_ATTRIBUTES* sa, DWORD size);
-BOOL SetHandleInformation(HANDLE handle, DWORD mask, DWORD flags);
 HANDLE GetStdHandle(DWORD which);
 BOOL PeekNamedPipe(HANDLE pipe, LPVOID buffer, DWORD size, LPDWORD read, LPDWORD available, LPDWORD left);
 BOOL CancelIoEx(HANDLE file, LPVOID overlapped);

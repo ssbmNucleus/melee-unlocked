@@ -7,7 +7,10 @@
 #include "test_env.h"
 #include "early_input.h"
 #include "../hle/slippi_input_suggestions.h"
-#include "host.h"
+#include "host_events.h"
+#include "host_input.h"
+#include "host_log.h"
+#include "host_timing.h"
 #include "tick_timing.h"
 #include <atomic>
 #include <chrono>
@@ -19,7 +22,7 @@
 namespace host::early_input {
 namespace {
 
-std::atomic<bool> g_setting{true};
+std::atomic<bool> g_setting{true};   // on by default (render_options.h early_inputs)
 std::atomic<bool> g_running{false};
 std::thread g_thread;
 SendFn g_send = nullptr;
@@ -49,7 +52,7 @@ Stats g_stats;
 // MELEE_EARLY_RULES=all|presses: which changes count (early_input_rules.h). Default all.
 Rules rules() {
   static const Rules value = [] {
-    const char* v = std::getenv("MELEE_EARLY_RULES");
+    const char* v = host::test_env::getenv("MELEE_EARLY_RULES");
     return v && *v == 'p' ? Rules::kPresses : Rules::kAllEdges;
   }();
   return value;
@@ -60,7 +63,7 @@ Rules rules() {
 // (the game waits for the other player), and the guard then held back the sends that help most.
 double guard_seconds() {
   static const double value = [] {
-    const char* v = std::getenv("MELEE_EARLY_GUARD_MS");
+    const char* v = host::test_env::getenv("MELEE_EARLY_GUARD_MS");
     const double ms = v && *v ? std::atof(v) : 0.0;
     return ms > 0.0 && ms < 8.0 ? ms / 1000.0 : 0.0;
   }();
@@ -71,7 +74,7 @@ constexpr double kFrameSeconds = 1.0 / 59.94;
 // MELEE_EARLY_TRACE=1 (tests): the first 600 sends, sent pads and skips are logged with their frame
 // numbers and times, to match against the receiver's "early wrong" lines.
 bool trace_on() {
-  static const bool value = [] { const char* v = std::getenv("MELEE_EARLY_TRACE"); return v && *v == '1'; }();
+  static const bool value = [] { const char* v = host::test_env::getenv("MELEE_EARLY_TRACE"); return v && *v == '1'; }();
   return value;
 }
 std::atomic<int> g_trace_lines{0};
@@ -81,7 +84,7 @@ bool trace_line() { return trace_on() && g_trace_lines.fetch_add(1, std::memory_
 // the switch has to come from the environment there. Unset: the setting decides.
 int env_override() {
   static const int value = [] {
-    const char* v = std::getenv("MELEE_EARLY_INPUTS");
+    const char* v = host::test_env::getenv("MELEE_EARLY_INPUTS");
     if (!v || !*v) return -1;
     return *v == '0' ? 0 : 1;
   }();

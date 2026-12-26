@@ -1,15 +1,18 @@
 """Every TM-CE ASM patch: its injection address, the decomp function and offset it lands in, and its
-size. usage: python tools/tmce/asm_catalog.py [folder filter]"""
+size. usage: python tools/tmce/asm_catalog.py [--upstream <checkout>] [folder filter]"""
 import os
 import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import tmce_upstream as U  # noqa: E402
+
+UPSTREAM = U.checkout(sys.argv)
 import mextk_symbols as MS  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(HERE))
-ASM = os.path.join(ROOT, 'run-source', 'tmce-src', 'ASM')
+ASM = os.path.join(UPSTREAM, 'ASM')
 
 
 def main():

@@ -1,4 +1,4 @@
-// Vulkan renderer for the shared GX command decoder, one backend for Windows and Linux.
+// Vulkan renderer for the shared GX command decoder.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "gx_core.h"
@@ -9,14 +9,18 @@
 
 namespace gx {
 
+#ifdef __APPLE__
+inline constexpr char kMoltenVKLibrary[] = "@executable_path/../Frameworks/libMoltenVK.dylib";
+#endif
+
 // The window the renderer draws into. Windows: an HWND (window) and its HINSTANCE (display).
-// Linux: an SDL_Window* (window); the surface comes from SDL_Vulkan_CreateSurface.
+// Linux and macOS: an SDL_Window* (window); the surface comes from SDL_Vulkan_CreateSurface.
 struct VulkanWindow {
   void* window = nullptr;
   void* display = nullptr;
   // Current drawable size; called whenever the swapchain is (re)built.
   std::function<void(int*, int*)> drawable_size;
-  // Linux: SDL's surface creation and instance extensions (the backend links no SDL itself).
+  // SDL's surface creation and instance extensions (the backend links no SDL itself).
   std::function<bool(void* instance, void* surface_out)> create_surface;
   std::function<std::vector<const char*>()> instance_extensions;
 };
@@ -31,7 +35,10 @@ int vulkan_failed_starts();
 // The shader cache folder (--shader-cache; "shadercache" by default). The Vulkan files go in its
 // vulkan-v1 folder. Set before vulkan_failed_starts() reads the start marker there.
 void vulkan_set_shader_cache(const std::string& folder);
+std::string vulkan_shader_cache();
 void vulkan_forget_failed_starts();
+
+Backend* create_fallback_backend(RenderOptions& options, bool visible);
 
 // nullptr (with the reason logged) when Vulkan cannot start; the caller falls back.
 Backend* create_vulkan_backend(const VulkanWindow& window, int client_w, int client_h, const RenderOptions& options);

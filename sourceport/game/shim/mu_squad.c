@@ -3,8 +3,10 @@
  */
 #include "mu_squad.h"
 #include "mu_native.h"
+#include "mu_wire_calls.h"
 
-#if MU_SQUAD
+
+int mu_css_start_sheik(int port, int ckind);
 
 /* Game code uses the MSL headers; bounded host formatting is declared here. */
 int snprintf(char* buffer, __SIZE_TYPE__ size, const char* format, ...);
@@ -47,17 +49,16 @@ static bool s_live;
 static bool s_held[GMSQUAD_PORTS];
 /* Set while gmSquad_OnVsFrame calls fn_8016719C itself. */
 static bool s_respawning;
-/* Stocks everyone started this squad match with: the biggest squad's size,
- * one per fighter (a smaller squad's last fighter keeps the spare ones). */
-static s8 s_stocks;
+/* Stocks each player started this squad match with: offline, the match's own
+ * count from the rules (a squad's fighters come out one a stock, in order, and
+ * its last one keeps every stock left; with more fighters than stocks the later
+ * ones never come out); online, the biggest squad's size, as before. */
+static s8 s_stocks[GMSQUAD_PORTS];
 /* Each player's lineup in fighting order (the order it was picked). */
 static GmSquadMember s_lineup[GMSQUAD_PORTS][GMSQUAD_SIZE];
 static u8 s_lineup_count[GMSQUAD_PORTS];
 static u8 s_current[GMSQUAD_PORTS];
 static u32 s_held_frame[GMSQUAD_PORTS];
-/* Friends' costume rule (squad_console_rule): last asked armed, and a standard copy over its size
- * in this console session (never on the vanilla disc), which refuses the session's squads. */
-static bool s_console_rule, s_console_over;
 
 static void init(void)
 {
@@ -68,13 +69,22 @@ static void init(void)
     }
 }
 
+/* Debug VS played as an online match: the --online-test harness, or the replay of a Direct squad match
+ * (its recorded setup, gmSquad_DirectSetup from mu_replay_prepare_scene). */
+static bool squad_debug_vs_online(void)
+{
+    return gm_GetCurrentGameMode() == GM_DEBUG_VS &&
+           (mu_online_harness() || (mu_replay_on() && gmSquad_DirectLive()));
+}
+
 bool gmSquad_ModeAllowed(void)
 {
-    /* The explicit squad row runs unranked singles on each player's own CSS. */
-    if (gm_GetCurrentGameMode() == GM_HANYU_CSS && (gmSquad_OnlineChosen() || gmSquad_LobbyChosen())) return true;
+    /* Squad Strike in Direct: the online major, once the host's agreed setup was read
+     * (gmSquad_DirectSetup, mu_squad_online.c). */
+    if (gm_GetCurrentGameMode() == GM_HANYU_CSS && gmSquad_DirectLive()) return true;
     /* Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026)
-     * The menu-free online harness enters debug VS after canonical setup. */
-    if (gm_GetCurrentGameMode() == GM_DEBUG_VS && mu_online_harness() && gmSquad_OnlineReady()) return true;
+     * The menu-free online harness enters debug VS after canonical setup (a replay of Direct, likewise). */
+    if (squad_debug_vs_online() && gmSquad_OnlineReady()) return true;
     /* Friends runs the ordinary VS major with synced pads. */
     /* The CSS checks its live teams toggle; OnEnterVs checks the copied
      * match rules. The persistent VS copy is stale while the CSS is open. */
@@ -84,8 +94,7 @@ bool gmSquad_ModeAllowed(void)
 
 bool gmSquad_Live(void) {
     return s_live && (gm_GetCurrentGameMode() == GM_VS ||
-        ((gm_GetCurrentGameMode() == GM_HANYU_CSS ||
-          (gm_GetCurrentGameMode() == GM_DEBUG_VS && mu_online_harness())) && gmSquad_OnlineReady()));
+        ((gm_GetCurrentGameMode() == GM_HANYU_CSS || squad_debug_vs_online()) && gmSquad_OnlineReady()));
 }
 
 u32 gmSquad_Frame(void)
@@ -121,19 +130,12 @@ u32 gmSquad_FileSize(const char* name, int* entry)
     u32 bytes = 0xFFFFFFFFu;
     unsigned i;
     *entry = DVDConvertPathToEntrynum(lbFileGetFullName(name));
-    if (gmSquad_OnlineChosen() || mu_lobby_css()) {
-        for (i = 0; i < s_disc_count; ++i)
-            if (s_disc_sizes[i].entry == *entry) return s_disc_sizes[i].bytes;
-        if (s_disc_count == 2048) return bytes; // fail closed
-    }
+
     if (*entry >= 0 && DVDFastOpen(*entry, &info)) {
         bytes = info.length;
         DVDClose(&info);
     }
-    if (gmSquad_OnlineChosen() || mu_lobby_css()) {
-        s_disc_sizes[s_disc_count].entry = *entry;
-        s_disc_sizes[s_disc_count++].bytes = bytes;
-    }
+
     return bytes;
 }
 
@@ -142,8 +144,7 @@ u32 gmSquad_FileSize(const char* name, int* entry)
  * rev 2 file table, the largest of that fighter's colour slots), and each Kirby colour hat at the
  * largest of that copy's colour hats; Captain Falcon's is the English game's PlCaRe.usd. Indexed by
  * fighter kind (Ft_Kind_Mario 0 .. Sandbag 32). Every player charges the same bytes, so the budget
- * identity and the trim are the same for any skin pack; in an online squad match a local file over
- * its size loads the disc's own copy instead (the host's file lookup, squad_costume_rule.h).
+ * identity and the trim are the same for any skin pack.
  * Changing a value changes the identity: the game hashes the table. */
 static const u32 s_costume_worst[33] = {
     473526, 362982, 558539, 641744, 283994, 518222, 491576, 380180, /* Mr Fx Ca Dk Kb Kp Lk Sk */
@@ -205,23 +206,6 @@ u32 mu_squad_sound_heap(u32 original, const u32 banks[8])
      * fixed group-3/group-5 reservations. The caller sorts the real table. */
     for (i = 4; i < 8; ++i) original += banks[i];
     return original;
-}
-
-int gmSquad_StockRule(bool active, int current, int need,
-                      int* saved, int* applied)
-{
-    /* An external Rules edit becomes the user's setting, even on the body
-     * that switches out of Stock. CSS exit restores before opening Rules,
-     * so selecting a value equal to the squad count also works. */
-    if (*saved >= 0 && *applied >= 0 && current != *applied) *saved = current;
-    if (active) {
-        if (*saved < 0) *saved = current;
-        *applied = need;
-        return need;
-    }
-    if (*saved >= 0) current = *saved;
-    *saved = *applied = -1;
-    return current;
 }
 
 int gmSquad_Count(int port)
@@ -383,37 +367,12 @@ void mu_squad_effect_file(int index, void* ctx, GmSquadFileVisitor visit)
         visit(ctx, efAsync_DatEntries[index].ef_DAT_file, false);
 }
 
-int mu_console_active(void);
-/* Decisions two machines must make alike use the fixed facts: the online row, and Friends' synced
- * select (a console session runs this offline engine on both machines, gmSquad_Frame). There each
- * machine's own heap and its own skins' lengths would let squad_add, squad_place_coin or
- * squad_trim decide differently on each side, a desync. Every native host boots with at least the
- * fixed floors (mu_squad_wire.h), so both machines can load what the floors admit. */
-static bool squad_fixed_budget(void)
-{
-    return gmSquad_OnlineChosen() || gmSquad_LobbyChosen() || mu_console_active();
-}
-
 static void squad_budget_file(void* ctx, const char* name, int use)
 {
     SquadFileBudget* b = ctx;
     int entry, i;
     u32 bytes;
     if (name == NULL) return;
-    if ((use == GMSQUAD_FILE_COSTUME || use == GMSQUAD_FILE_HAT) && squad_fixed_budget()) {
-        /* Online and Friends: the fighter's constant, never the local skin (the host opens the standard copy
-         * for a skin over it). Offline (one machine's heap, nothing exchanged) costumes are charged
-         * at their local length below, exactly as before. Same name = same archive. */
-        bytes = gmSquad_CostumeBytes(b->kind, use);
-        for (i = 0; i < b->costume_count; ++i) if (!strcmp(b->costumes[i], name)) return;
-        if (bytes == 0 || b->costume_count == 64) {
-            b->main_bytes = b->animation_bytes = 0x7FFFFFFFu;
-            return; /* unknown costume is deterministically unaffordable */
-        }
-        b->costumes[b->costume_count++] = name;
-        b->main_bytes += ((bytes + 31u) & ~31u) + 0x100u;
-        return;
-    }
     bytes = gmSquad_FileSize(name, &entry);
     for (i = 0; i < b->count; ++i) if (b->entries[i] == entry) return;
     if (entry < 0 || b->count == 128 || bytes == 0xFFFFFFFFu) {
@@ -442,21 +401,12 @@ bool gmSquad_Budget(const GmSquadMember* members, int count, int stage)
 {
     SquadFileBudget b;
     int i, j;
-    const bool fixed = squad_fixed_budget();
-    const u32 allm = fixed ? MU_SQUAD_ONLINE_ALLM : s_allm_budget;
-    const u32 alla = fixed ? MU_SQUAD_ONLINE_ALLA : s_alla_budget;
+    /* Online (Direct) every game admits against the same floors (mu_squad_wire.h), not its own heaps
+     * (a mod-assets layout has less AllA than a retail one), so both trim a lineup alike. */
+    const bool floors = gmSquad_DirectLive() || gm_GetCurrentGameMode() == GM_HANYU_CSS;
+    const u32 allm = floors && s_allm_budget > MU_SQUAD_ONLINE_ALLM ? MU_SQUAD_ONLINE_ALLM : s_allm_budget;
+    const u32 alla = floors && s_alla_budget > MU_SQUAD_ONLINE_ALLA ? MU_SQUAD_ONLINE_ALLA : s_alla_budget;
     u32 stage_bytes = 0;
-    if (s_console_over && mu_console_active()) {
-        OSReport("squad: a costume's standard copy is over its size, Friends squads refused\n");
-        return false;
-    }
-    /* Friends decides on the floors; this machine must also be able to load what they admit, as
-     * online refuses its search (gmSquad_OnlineBudget). Every native host boots over them. */
-    if (mu_console_active() && (s_allm_budget < MU_SQUAD_ONLINE_ALLM || s_alla_budget < MU_SQUAD_ONLINE_ALLA)) {
-        OSReport("squad: platform below the Friends budget (%u/%u), squads refused\n",
-                 s_allm_budget, s_alla_budget);
-        return false;
-    }
     memset(&b, 0, sizeof b);
     if (stage >= 0) stage_bytes = squad_stage_bytes(stage);
     else {
@@ -533,26 +483,6 @@ void gmSquad_TrimOnline(StartMeleeData* start) { squad_trim(start); }
 
 /* ---- preloading ---------------------------------------------------------- */
 
-/* Friends' synced select charges costumes and hats at their fighter's fixed size (squad_budget_file)
- * on a main heap with no room over them, so while squads are in play in a console session the host
- * opens the disc's copy for a skin over its size, as online. Asked before every preload list, so it
- * holds before a coin's or a member's files load; the answer is the same on both machines of a
- * session (one canonical view). Off once when the session's squads or the session end. */
-static void squad_console_rule(void)
-{
-    const bool console = mu_console_active() != 0;
-    const bool want = console && gmSquad_ModeAllowed() && (gmSquad_Any() || s_live);
-    u8 answer;
-    if (!console) s_console_over = false;
-    if (!want && !s_console_rule) return;   /* nothing armed, nothing to switch off */
-    answer = gmSquad_ConsoleCostumes(want);
-    s_console_rule = want;
-    if (want && (answer == 2 || answer == 3)) {
-        if (!s_console_over) OSReport("squad: a costume's standard copy is over its size, Friends squads refused\n");
-        s_console_over = true;
-    }
-}
-
 void gmSquad_AddPreloads(struct GameCache* cache)
 {
     CharacterKind lineup[GMSQUAD_PORTS * GMSQUAD_SIZE];
@@ -563,7 +493,6 @@ void gmSquad_AddPreloads(struct GameCache* cache)
     int p, i, j;
 
     init();
-    squad_console_rule();
     if (!gmSquad_ModeAllowed() || !gmSquad_Any()) {
         return;
     }
@@ -649,22 +578,20 @@ static void squad_tint_start(StartMeleeData* start)
 void gmSquad_OnEnterVs(StartMeleeData* start)
 {
     /* Based on Squad Strike by Chris (x9x9x9x9x9), https://github.com/x9x9x9x9x9/squad-strike v1.0.0, used with the author's permission (11-03-2026)
-     * mu_entry.c's ABI wrapper exists with and without Slippi. Announce every
-     * match so a squad with recording disabled cannot taint a later recording. */
-    extern int mu_slippi_command(u8 command, const u8* payload, unsigned int size,
-                                 u8* response, unsigned int capacity, unsigned int* got);
+     * Announce every match so a squad with recording disabled cannot taint a later recording. */
     u8 replay_match[2] = { MU_SQUAD_OP_REPLAY_MATCH, 0 };
     int players = 0;
     bool any = false;
     int i;
 
-    mu_slippi_command(MU_SQUAD_COMMAND, replay_match, sizeof replay_match, NULL, 0, NULL);
+    mu_online_abi_command(MU_SQUAD_COMMAND, replay_match, sizeof replay_match, NULL, 0, NULL);
     gmSquad_Disable();
     init();
     if (gm_GetCurrentGameMode() == GM_HANYU_CSS ||
-        (gm_GetCurrentGameMode() == GM_DEBUG_VS && mu_online_harness())) {
+        (gm_GetCurrentGameMode() == GM_DEBUG_VS && (mu_online_harness() || mu_replay_on()))) {
         if (!gmSquad_OnlineReady()) return; /* normal fallback cannot use local picker state */
         any = true; /* a 1-member squad versus a 1-member squad is still a squad match */
+        gmSquad_DirectFirst(start); /* Direct: each squad starts with its fighter 1 */
     }
     if (!gmSquad_ModeAllowed() || start->rules.match_kind != MatchKind_Stock || start->rules.is_teams) {
         return;
@@ -690,28 +617,43 @@ void gmSquad_OnEnterVs(StartMeleeData* start)
     squad_trim(start);
     if (!gmSquad_Any() && !gmSquad_OnlineReady()) return;
     s_live = true;
-    replay_match[1] = 1;
-    mu_slippi_command(MU_SQUAD_COMMAND, replay_match, sizeof replay_match, NULL, 0, NULL);
-    s_stocks = 1;
-    for (i = 0; i < GMSQUAD_PORTS; i++) {
-        if (start->players[i].slot_type != Gm_PKind_NA &&
-            gmSquad_Count(i) + 1 > s_stocks)
-            s_stocks = (s8) (gmSquad_Count(i) + 1);
+    /* 2: Squad Strike in Direct, whose agreed setup the host keeps in the replay ("muSquad"), so it
+     * plays back; 1: a squad match a replay cannot play back yet (not kept). */
+    replay_match[1] = gmSquad_DirectLive() ? 2 : 1;
+    mu_online_abi_command(MU_SQUAD_COMMAND, replay_match, sizeof replay_match, NULL, 0, NULL);
+    {
+        /* The earlier online search design: everyone gets the biggest squad's size. Offline and in
+         * Direct the match keeps the stocks its rules gave (both games have the same block). */
+        const bool online = (gm_GetCurrentGameMode() == GM_HANYU_CSS ||
+                             (gm_GetCurrentGameMode() == GM_DEBUG_VS && mu_online_harness())) &&
+                            !gmSquad_DirectLive();
+        s8 biggest = 1;
+        for (i = 0; i < GMSQUAD_PORTS; i++) {
+            if (start->players[i].slot_type != Gm_PKind_NA &&
+                gmSquad_Count(i) + 1 > biggest)
+                biggest = (s8) (gmSquad_Count(i) + 1);
+        }
+        for (i = 0; i < GMSQUAD_PORTS; i++) {
+            s_stocks[i] = online ? biggest : start->players[i].stocks > 0 ? start->players[i].stocks : 1;
+        }
     }
     memset(s_lineup, GMSQUAD_NONE, sizeof(s_lineup));
     memset(s_lineup_count, 0, sizeof(s_lineup_count));
     memset(s_current, 0, sizeof(s_current));
     for (i = 0; i < GM_MAX_PLAYERS; i++) {
-        int k;
+        int k, coin, port;
         if (start->players[i].slot_type == Gm_PKind_NA) {
             continue;
         }
-        start->players[i].stocks = s_stocks;
         if (i >= GMSQUAD_PORTS) {
             continue;
         }
+        start->players[i].stocks = s_stocks[i];
+        coin = start->players[i].ckind;
+        port = start->players[i].slot ? start->players[i].slot - 1 : i;
+        if (mu_css_start_sheik(port, coin)) coin = CKind_Seak;
         s_lineup_count[i] = (u8) gmSquad_Lineup(
-            i, (u8) start->players[i].ckind, start->players[i].color,
+            i, (u8) coin, start->players[i].color,
             s_lineup[i]);
         /* The squad fights in the order it was picked: whoever was picked
          * first starts, coin pick or not. (start is the match's own copy;
@@ -727,7 +669,7 @@ void gmSquad_OnEnterVs(StartMeleeData* start)
                 n += snprintf(line + n, sizeof line - (size_t) n, " %d:%d",
                               s_lineup[i][k].ckind, s_lineup[i][k].color);
             }
-            OSReport("%s  (%d stocks)\n", line, s_stocks);
+            OSReport("%s  (%d stocks)\n", line, s_stocks[i]);
         }
     }
     squad_tint_start(start);
@@ -743,7 +685,7 @@ void gmSquad_ApplyLiveStart(StartMeleeData* start)
         if (!s_lineup_count[p]) continue;
         start->players[p].ckind = s_lineup[p][0].ckind;
         start->players[p].color = s_lineup[p][0].color;
-        start->players[p].stocks = s_stocks;
+        start->players[p].stocks = s_stocks[p];
     }
     squad_tint_start(start);
 }
@@ -761,7 +703,7 @@ bool gmSquad_StockIconFrame(int slot, int i, f32* frame)
     }
     ps = Player_GetPtrForSlot(slot);
     /* Stock i from the left is lost after i more KOs: whoever fights then. */
-    index = (s_stocks - ps->stocks) / GMSQUAD_STOCKS_PER_FIGHTER + i;
+    index = (s_stocks[slot] - ps->stocks) / GMSQUAD_STOCKS_PER_FIGHTER + i;
     if (index >= s_lineup_count[slot]) {
         index = s_lineup_count[slot] - 1;
     }
@@ -772,9 +714,9 @@ bool gmSquad_StockIconFrame(int slot, int i, f32* frame)
     if (m->ckind >= ChKind_Max) {
         return false;
     }
-#ifdef MU_AKANEIA_FIGHTERS
+#ifdef MU_FIGHTER_PLUGINS
     {
-        /* On an m-ex disc the stock row carries the disc's icon animation (mu_ak_hud.c). */
+        /* Installed fighters may supply their own stock icon animation. */
         extern int mu_ak_hud_row_stock_frame(int player, int ckind, int costume, float* frame);
         if (mu_ak_hud_row_stock_frame(slot, m->ckind, m->color, frame)) {
             return true;
@@ -878,7 +820,7 @@ static GmSquadMember* due_member(s32 slot)
     if (ps->player_state != 2 || ps->stocks <= 0) {
         return NULL;
     }
-    lost = s_stocks - ps->stocks;
+    lost = s_stocks[slot] - ps->stocks;
     if (lost <= 0 || lost % GMSQUAD_STOCKS_PER_FIGHTER != 0) {
         return NULL;
     }
@@ -959,7 +901,7 @@ static void swap_in(s32 slot, GmSquadMember* m)
     Player_80031EBC(slot); /* free the fighter that's out (and Nana/Sheik) */
     ps->player_entity[0] = NULL;
     ps->player_entity[1] = NULL;
-    ps->transformed[0] = 0; /* not transformed: Zelda, not Sheik */
+    ps->transformed[0] = 0; /* the lineup's form is the primary fighter */
     ps->transformed[1] = 1;
     ps->flags.b2 = false; /* "has a second fighter": the new one decides */
 
@@ -1051,4 +993,3 @@ void gmSquad_OnVsFrame(void)
  * reverse, or another squad version) is a mixed install and would desync, so it stops instead. */
 MU_EXPORT int mu_squad_build(void) { return MU_SQUAD_VERSION; }
 
-#endif

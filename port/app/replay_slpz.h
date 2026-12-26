@@ -23,7 +23,9 @@ bool decompress(const std::vector<uint8_t>& slpz, std::vector<uint8_t>& out);
 bool read_replay(const std::string& utf8_path, std::vector<uint8_t>& slp);
 
 // Compresses a finished .slp beside itself as .slpz, checks that it decompresses to the same bytes,
-// then removes the .slp. Returns the new path, or empty (and leaves the .slp alone) on any failure.
+// then removes the .slp. Returns the new path, or empty (and leaves the .slp alone) on any failure,
+// including another program still having the .slp open for writing (file_writers.h; where that cannot
+// be told, a .slp changed in the last minute) or the .slp changing before it would be removed.
 std::string compress_file(const std::string& utf8_slp_path, int level = 3);
 
 }  // namespace slpz

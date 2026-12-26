@@ -1,7 +1,7 @@
 // ENet host for one peer: dial all candidates at once, accept what arrives, keep one path; plus the LAN beacon.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "peer_connector.h"
-#include "nat_discovery.h"   // only its inline address classes; nothing of nat_discovery.cpp is linked from here
+#include "ip_class.h"
 #include "session_security.h"
 #include <enet/enet.h>
 #include <cstdarg>

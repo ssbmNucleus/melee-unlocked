@@ -4,6 +4,8 @@
 // No sockets and no server: the parser is pure.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "slippi_net.h"
+#include <algorithm>
+#include <array>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -26,9 +28,41 @@ std::string ticket(const std::vector<std::string>& players, const std::string& e
 Ticket parse(const std::string& text) { return slippi::Matchmaking::ParseTicket(text); }
 // A refused ticket says why and never reports ok.
 bool refused(const std::string& text) { Ticket t = parse(text); return !t.ok && !t.error.empty(); }
+
+int exactly_one_local_and_ordered_remote_seats() {
+  std::array<int, 4> order{1, 2, 3, 4};
+  do {
+    for (unsigned locals = 0; locals < 16; ++locals) {
+      std::vector<std::string> rows;
+      for (int port : order) {
+        const std::string address = "192.0.2." + std::to_string(port) + ":" + std::to_string(42000 + port);
+        rows.push_back(player(port, (locals & (1u << (port - 1))) != 0, address, ""));
+      }
+      const Ticket parsed = parse(ticket(rows));
+      // Every accepted ticket names exactly one local seat.
+      const bool unique_local = locals != 0 && (locals & (locals - 1)) == 0;
+      CHECK(parsed.ok == unique_local);
+      if (!unique_local) continue;
+      CHECK(locals == (1u << parsed.local_player_index));
+      CHECK(parsed.remote_ips.size() == 3 && parsed.ticket_seats.size() == 3 && parsed.public_fallbacks.size() == 3);
+      size_t idx = 0;
+      for (int port = 1; port <= 4; ++port) {
+        if (port == parsed.local_player_index + 1) continue;
+        // The connection indexed by ascending remote seat gets that seat's exact ticket endpoint.
+        const auto& seat = parsed.ticket_seats[idx];
+        CHECK(seat.index == port - 1 && seat.primary.port == 42000 + port);
+        CHECK(parsed.remote_ips[idx] == "192.0.2." + std::to_string(port) + ":" + std::to_string(42000 + port));
+        CHECK(slippi::ticket_seat(parsed.ticket_seats, seat.primary.host, seat.primary.port) == port - 1);
+        ++idx;
+      }
+    }
+  } while (std::next_permutation(order.begin(), order.end()));
+  return 0;
+}
 }  // namespace
 
 int main() {
+  if (const int failed = exactly_one_local_and_ordered_remote_seats()) return failed;
   const std::string a = player(1, true, "1.2.3.4:41000", "192.168.0.2:41000");
   const std::string b = player(2, false, "5.6.7.8:42000", "10.0.0.9:42000");
 
@@ -77,6 +111,15 @@ int main() {
     CHECK(t.public_fallbacks[0].empty() && t.public_fallbacks[1] == "1.2.3.4:43000" && t.public_fallbacks[2].empty());
     CHECK((t.stages == std::vector<uint16_t>{0x3, 0x8, 0x1C, 0x1F, 0x20}));
     CHECK(t.is_host && t.items == 0);
+  }
+  {
+    Ticket t = parse(ticket({player(3, false, "5.6.7.8:43000", ""),
+                             a, player(2, false, "5.6.7.8:42000", "")}));
+    CHECK(t.ok && t.ticket_seats.size() == 2);
+    const auto host = t.ticket_seats[0].primary.host;
+    CHECK(slippi::ticket_seat(t.ticket_seats, host, 43000) == 2);
+    CHECK(slippi::ticket_seat(t.ticket_seats, host, 42000) == 1);
+    CHECK(slippi::ticket_seat(t.ticket_seats, host, 44000) == -1);
   }
   // Sixteen chat messages and a bot flag are taken; a short list falls back to the defaults.
   {
@@ -135,6 +178,7 @@ int main() {
     CHECK(t.players.size() == 2 && t.players[1].uid.empty() && t.players[1].display_name.empty() && t.players[1].connect_code.empty());
     CHECK(!t.players[1].is_bot && t.players[1].chat_messages.size() == 16);
     CHECK(t.remote_ips.size() == 1 && t.remote_ips[0] == "1.1.1.1:123");   // the same placeholder a missing address gets
+    CHECK(t.ticket_seats.size() == 1 && t.ticket_seats[0].primary.port == 0);
     CHECK(!t.is_host);
     CHECK((t.stages == std::vector<uint16_t>{0x1F}));
     CHECK(t.items == 0);

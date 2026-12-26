@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Numerical estimate tables adapted from Dolphin Common/MathUtil.cpp, via
- * this project's ppc_estimates.inc. Handwritten arithmetic, no DOL input.
+ * the console instruction behavior. Handwritten arithmetic, no DOL input.
  * Kept independent of the translated Legacy runtime; parity checks prevent drift. */
 #include <stdint.h>
 #include <string.h>

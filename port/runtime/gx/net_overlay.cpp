@@ -2,7 +2,7 @@
 #include "test_env.h"
 #include "net_overlay.h"
 #include "net_trace.h"
-#include "host.h"
+#include "host_timing.h"
 #include <imgui.h>
 #include <algorithm>
 #include <atomic>

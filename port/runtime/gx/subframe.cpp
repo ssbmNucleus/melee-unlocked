@@ -4,7 +4,6 @@
 #include "authored_pose.h"
 #include "gx_shader.h"
 #include <cstdlib>
-#include <cstdio>
 #ifdef _MSC_VER
 #include <intrin.h>
 #else
@@ -53,20 +52,8 @@ static uint32_t subframe_diag() {
   return bits;
 }
 bool subframe_menu_hold_diag_enabled() { return (subframe_diag() & 64) != 0; }
-// Development: MELEE_DUMP_SEQ=<simulation frame> writes every draw's pairing and route for that
-// frame to subframe_dump.txt in the working directory.
-static uint64_t dump_sequence() {
-  static const uint64_t seq = std::getenv("MELEE_DUMP_SEQ") ? std::strtoull(std::getenv("MELEE_DUMP_SEQ"), nullptr, 0) : 0;
-  return seq;
-}
 static bool audit_stage_split() {
   static const bool on = std::getenv("MELEE_AUDIT_STAGE_SPLIT") != nullptr;
-  return on;
-}
-// MELEE_ROLLBACK_HOLD=1: hold every draw at its exact pose on a rollback's discontinuous frame, as
-// before fighters were exempted below. For A/B comparison only.
-static bool rollback_continuity() {
-  static const bool on = [] { const char* v = std::getenv("MELEE_ROLLBACK_HOLD"); return !(v && *v == '1'); }();
   return on;
 }
 // How far a single presented frame may move a draw before the result is treated as wrong. One
@@ -215,7 +202,7 @@ void rotation_from_quat(const Quat& q, double r[9]) {
 bool player_tag_step(const Frame& prev, const Frame& cur, const DrawCall& d, float& dx, float& dy) {
   float p[6];
   std::memcpy(p, &d.xf_regs[0x20], sizeof p);
-  // The vertical terms only: True widescreen widens the horizontal ones.
+  // Use the vertical terms so the game's widescreen setting does not affect this comparison.
   if (std::abs(p[2] - 2.0f / 480.0f) > 1e-5f || std::abs(p[3] - 1.0f) > 1e-3f) return false;
   int row = (int)(d.matrix_index_a & 63);
   if ((d.components & VB_HAS_POSMTXIDX) && d.vertex_count && d.first_vertex < cur.vertices.size()) row = (int)(cur.vertices[d.first_vertex].posmtx & 63);
@@ -414,7 +401,6 @@ void SubFrameSolver::set_frames(const Frame* prev, const Frame* cur) {
     std::stable_sort(prev_index_.begin(), prev_index_.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
   }
   pairs_.resize(cur->draws.size());
-  if (dump_sequence() && cur->sequence == dump_sequence()) pair_reason_.assign(cur->draws.size(), 0);
   std::vector<PairPre> pre(cur->draws.size());
   run_pairing_chunks(cur->draws.size(), [&](size_t begin, size_t end) {
     for (size_t i = begin; i < end; ++i) {
@@ -484,9 +470,9 @@ void SubFrameSolver::set_frames(const Frame* prev, const Frame* cur) {
         }
         drift_seen_[d.identity] = (uint8_t)score;
       }
-      bool valid = false; int reason = 0;
-      if (d.object_generation != pd.object_generation) { ++stats_.missing; reason = 1; }
-      else if (d.xf_regs[0x26] != 0) { ++stats_.hud; reason = 2; }
+      bool valid = false;
+      if (d.object_generation != pd.object_generation) ++stats_.missing;
+      else if (d.xf_regs[0x26] != 0) ++stats_.hud;
       // Immediate-mode text and other unobserved primitives use texture/count/
       // submission-ordinal identities. Inserting or removing a glyph can reuse
       // that key for a different primitive. A changing stream needs an observed
@@ -494,17 +480,16 @@ void SubFrameSolver::set_frames(const Frame* prev, const Frame* cur) {
       // The exception is a sprite that has drifted steadily for several frames: a stage's
       // background sprites (the stars behind Battlefield) are drawn this way every frame, and
       // without it they stepped at the simulation rate behind fighters that moved at the display rate.
-      else if (!d.object_generation && !same_vertices && !drifting) { ++stats_.geometry; reason = 3; }
+      else if (!d.object_generation && !same_vertices && !drifting) ++stats_.geometry;
       else if (!vertex_ranges_valid || !d.vertex_count || pd.vertex_count != d.vertex_count ||
-          pd.primitive != d.primitive || pd.components != d.components) { ++stats_.geometry; reason = 4; }
+          pd.primitive != d.primitive || pd.components != d.components) ++stats_.geometry;
       // The shader identity is only compared for draws the observer did not see; an observed draw is
       // already identified by generation, pass and draw ordinal (see same_draw_state).
       else if (!same_draw_state(pd, d, stats_.state_register, !d.object_generation) ||
-               !same_textures(pd, d) || !same_matrix_bindings(pd, d)) { ++stats_.state; reason = 5; }
+               !same_textures(pd, d) || !same_matrix_bindings(pd, d)) ++stats_.state;
       else if (std::memcmp(&pd.xf_regs[0x20], &d.xf_regs[0x20], 7 * sizeof(uint32_t)) &&
-               !(frame_in_match(*prev) && frame_in_match(*cur) && smooth_game_projection(pd, d))) {
-        ++stats_.projection; reason = 6;
-      }
+               !(frame_in_match(*prev) && frame_in_match(*cur) && smooth_game_projection(pd, d)))
+        ++stats_.projection;
       else { valid = true; p.blend_vertices = !same_vertices; }
       // The frame right after a rollback (Frame::discontinuous) is not simulated from this frame's
       // own prediction, so blending world geometry against the previous, mispredicted frame can draw
@@ -514,12 +499,11 @@ void SubFrameSolver::set_frames(const Frame* prev, const Frame* cur) {
       // keeps its motion smooth through the correction instead of snapping once per rollback.
       // Only for an online rollback: a Training Lab load or a replay seek moves fighters anywhere, and
       // carrying them across it drew them sliding back to the loaded spot.
-      if (valid && cur->discontinuous && (cur->hard_cut || !rollback_continuity() || !(d.authored_pose && d.authored_pose->envelope))) {
-        valid = false; reason = 8;
+      if (valid && cur->discontinuous && (cur->hard_cut || !(d.authored_pose && d.authored_pose->envelope))) {
+        valid = false;
         ++stats_.discontinuity;
       }
       p.animate_projection = valid && std::memcmp(&pd.xf_regs[0x20], &d.xf_regs[0x20], 4 * sizeof(uint32_t)) != 0;
-      if (dump_sequence() && cur->sequence == dump_sequence()) pair_reason_[i] = reason;
       // Did this identity pair last frame? Flipping between held and re-posed is what the eye
       // reads as an object flashing; a steady hold is invisible.
       {
@@ -545,7 +529,7 @@ void SubFrameSolver::set_frames(const Frame* prev, const Frame* cur) {
         ++stats_.paired;
       }
     }
-    if (q.prev < 0) { ++stats_.missing; if (dump_sequence() && cur->sequence == dump_sequence()) pair_reason_[i] = 7; }
+    if (q.prev < 0) ++stats_.missing;
     pairs_[i] = p;
   }
   {
@@ -728,20 +712,17 @@ int usable_cpus() {
 // The simulation thread, the render thread, the decode worker and the driver's threads come first:
 // a 4-thread laptop running three solver workers as well had the game itself waiting for a core
 // (sim under 60 Hz while 90+ frames a second were drawn). Same results with any worker count.
-// MELEE_SOLVER_WORKERS=N overrides (comparisons only).
 SolverPool& solver_pool() {
   static SolverPool pool = [] {
     const int cpus = usable_cpus();
-    int workers = cpus <= 4 ? 0 : cpus <= 6 ? 1 : cpus < 8 ? 2 : 3;
-    if (const char* v = std::getenv("MELEE_SOLVER_WORKERS"); v && *v >= '0' && *v <= '9') workers = std::min(atoi(v), 7);
+    const int workers = cpus <= 4 ? 0 : cpus <= 6 ? 1 : cpus < 8 ? 2 : 3;
     return SolverPool(workers, cpus >= 8);
   }();
   return pool;
 }
 void run_pairing_chunks(size_t n, const std::function<void(size_t, size_t)>& fn) {
-  static const bool serial = [] { const char* v = std::getenv("MELEE_PAIR_PARALLEL"); return v && *v == '0'; }();
   SolverPool& pool = solver_pool();
-  const int chunks = (n >= 128 && !serial) ? pool.chunks() : 1;
+  const int chunks = n >= 128 ? pool.chunks() : 1;
   if (chunks == 1) { fn(0, n); return; }
   pool.run([&](int c) { fn(n * (size_t)c / (size_t)chunks, n * (size_t)(c + 1) / (size_t)chunks); });
 }
@@ -1620,46 +1601,6 @@ bool SubFrameSolver::build(double t, bool interpolate, std::vector<DrawMatrices>
     // it (MELEE_SUBFRAME_DIAG bit 256 turns this off for an A/B comparison).
     if (!interpolate && !menus && !(diag & 256)) predict_glide(t, out);
     else { shown_.clear(); shown_xyz_.clear(); shown_game_.clear(); pending_shown_.clear(); pending_xyz_.clear(); pending_game_.clear(); shown_sequence_ = pending_sequence_ = 0; glide_sequence_ = 0; }
-    if (dump_sequence() && cur_->sequence == dump_sequence() && pair_reason_.size() == n) {
-      if (FILE* f = std::fopen("subframe_dump.txt", "a")) {
-        std::fprintf(f, "# sequence %llu phase %.3f interpolate %d camera_holds %d stage_carry %d: i identity gen verts posmtxidx reason route dist(out,prev) dist(out,cur) dist(prev,cur) tex0\n", (unsigned long long)cur_->sequence, t, (int)interpolate, (int)camera_holds, (int)have_stage_carry);
-        for (size_t i = 0; i < n; ++i) {
-          const DrawCall& d = cur_->draws[i];
-          const Pair& p = pairs_[i];
-          const DrawCall* pd = p.prev_draw >= 0 ? &prev_->draws[p.prev_draw] : nullptr;
-          const int row = (int)(d.matrix_index_a & 63);
-          auto dist = [&](const float* a, const float* b) { double s2 = 0; for (int r = 0; r < 3; ++r) { const double v = (double)a[row * 4 + r * 4 + 3] - b[row * 4 + r * 4 + 3]; s2 += v * v; } return std::sqrt(s2); };
-          std::fprintf(f, "%zu %016llX %llu %u %d %d %d %.3f %.3f %.3f %08X\n", i, (unsigned long long)d.identity, (unsigned long long)d.object_generation, d.vertex_count,
-                       (d.components & VB_HAS_POSMTXIDX) ? 1 : 0, pair_reason_[i], routes_[i],
-                       pd ? dist(out[i].pos, pd->posMatrices) : -1.0, dist(out[i].pos, d.posMatrices), pd ? dist(pd->posMatrices, d.posMatrices) : -1.0,
-                       d.textures[0].used && d.textures[0].data ? (unsigned)d.textures[0].data->hash : 0u);
-          {
-            const bool has_pose = d.authored_pose != nullptr;
-            const bool has_view = has_pose && d.authored_pose->has_view;
-            const bool same_view = has_view && camera_current_ && d.authored_pose->view == camera_current_->view;
-            std::fprintf(f, "   pose %d view %d main_camera %d ortho %d envelope %d out_y %.2f prev_y %.2f cur_y %.2f blend_vertices %d owner %u glide %d rows %llx\n",
-                         (int)has_pose, (int)has_view, (int)same_view, (int)(d.xf_regs[0x26] != 0), (int)(has_pose && d.authored_pose->envelope),
-                         out[i].pos[row * 4 + 7], pd ? pd->posMatrices[row * 4 + 7] : 0.0f, d.posMatrices[row * 4 + 7], (int)p.blend_vertices, (unsigned)d.owner_player,
-                         (int)(glide_has_.size() == out.size() && glide_has_[i]), (unsigned long long)glide_rows(i));
-          }
-          if (routes_[i] == 6 && pd) {
-            // Why the vertex blend was rejected: selector changes and the largest position step.
-            uint32_t selector = 0; float largest = 0; const uint32_t count = std::min(d.vertex_count, pd->vertex_count);
-            for (uint32_t v = 0; v < count; ++v) {
-              const Vertex& pv = prev_->vertices[pd->first_vertex + v]; const Vertex& cv = cur_->vertices[d.first_vertex + v];
-              if (pv.posmtx != cv.posmtx || std::memcmp(pv.texmtx, cv.texmtx, sizeof cv.texmtx)) ++selector;
-              for (int k = 0; k < 3; ++k) largest = std::max(largest, std::abs(cv.pos[k] - pv.pos[k]));
-              if (v < 3) std::fprintf(f, "   v%u posmtx %u->%u tex %u,%u,%u,%u,%u,%u,%u,%u -> %u,%u,%u,%u,%u,%u,%u,%u\n", v, pv.posmtx, cv.posmtx,
-                                      pv.texmtx[0], pv.texmtx[1], pv.texmtx[2], pv.texmtx[3], pv.texmtx[4], pv.texmtx[5], pv.texmtx[6], pv.texmtx[7],
-                                      cv.texmtx[0], cv.texmtx[1], cv.texmtx[2], cv.texmtx[3], cv.texmtx[4], cv.texmtx[5], cv.texmtx[6], cv.texmtx[7]);
-            }
-            std::fprintf(f, "   blend rejected: prev verts %u cur verts %u selector changes %u largest step %.2f (limit %.1f) blend_offset ok %d\n",
-                         pd->vertex_count, d.vertex_count, selector, largest, max_translation, (int)(p.blend_offset + d.vertex_count <= vertex_blend_.size()));
-          }
-        }
-        std::fclose(f);
-      }
-    }
     if (audit) {
       StageSplitAudit& a = subframe_stage_split_audit();
       for (uint32_t c : audit_counts) a.checked += c;

@@ -1,9 +1,7 @@
-/* Stage map gobjs that are scenery, for the looks that keep only the play plane (gx_core.h
- * lightweight_background): trees, backdrops and props a stage draws on the fighters' own depth, which
- * the renderer cannot tell from floors by depth. One table for both engines: the Source Port's game
- * tags its stage draws with it (shim/mu_stage_scenery.c, token 0xF7), the Static Recomp's render
- * observer reads the drawing gobj's map index from guest memory (gx/render_observer.cpp).
- * C and C++. Display only. */
+/* Stage map gobjs that are scenery, for Arcade's grid backdrop (gx_core.h
+ * arcade_backdrop_draw): trees, backdrops and props a stage draws on the fighters' own depth, which
+ * the renderer distinguishes from floors using the stage draw tag (shim/mu_stage_scenery.c,
+ * token 0xF7). C and C++. Display only. */
 #pragma once
 
 /* Internal stage kinds (GrKind) of the stages listed here. */
@@ -21,7 +19,7 @@ static const struct MuStageScenery { int grkind; int map_id; } mu_stage_scenery_
 
 /* Map gobjs that hold the floor together with props standing close behind it (Yoshi's Story's trees,
  * Fountain of Dreams' tower and star): a piece of these that lies wholly behind the play plane is
- * scenery from a few units back, where elsewhere the rule waits for kLightweightBackgroundDepth. */
+ * scenery from a few units back, where elsewhere the rule waits for kArcadeBackdropDepth. */
 static const struct MuStageScenery mu_stage_tight_table[] = {
     { MU_GR_KIND_STORY, 3 },
     { MU_GR_KIND_IZUMI, 3 },

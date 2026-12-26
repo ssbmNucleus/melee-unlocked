@@ -36,10 +36,11 @@ float mu_sqrtf_accurate(float x)
 double mu_fabs(double x) { return __builtin_fabs(x); }
 float mu_fabsf(float x) { return __builtin_fabsf(x); }
 
-/* fnmsubs: -(a*b - c), one rounding in double, then to single. */
+/* Match Slippi Dolphin's x64 fnmsubs: c - a*b with one fused operation.
+ * Negating the rounded result of a*b - c would turn exact cancellation into -0. */
 float mu_fnmsubs(float a, float b, float c)
 {
-    return (float) -__builtin_fma((double) a, (double) b, -(double) c);
+    return (float) __builtin_fma(-(double) a, (double) b, (double) c);
 }
 
 static unsigned int ppc_mask(int mb, int me)

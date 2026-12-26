@@ -1,9 +1,7 @@
 #pragma once
 #include "PackedAnimation.h"
-#include <array>
 #include <cstring>
 #include <fstream>
-#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -58,36 +56,6 @@ public:
       result.emplace_back(std::string(reinterpret_cast<const char*>(bytes.data()+base+start),end-start),offset);
     }
     return result;
-  }
-};
-struct Joint {
-  uint32_t address, flags, display;
-  int parent;
-  std::array<float,3> rotation, scale, position;
-  std::array<float,12> inverse_bind{};
-  bool has_inverse_bind=false;
-};
-struct Rig {
-  std::vector<Joint> joints;
-  std::map<uint32_t,size_t> index;
-  void Visit(const Archive& a, uint32_t offset, int parent) {
-    if (joints.size()>=4096 || index.count(offset)) throw std::runtime_error("Invalid joint hierarchy");
-    a.Data(offset,64);
-    Joint j{}; j.address=offset; j.flags=a.U32(offset+4); j.display=a.U32(offset+16); j.parent=parent;
-    for (int i=0;i<3;++i) { j.rotation[i]=a.F32(offset+20+4*i); j.scale[i]=a.F32(offset+32+4*i); j.position[i]=a.F32(offset+44+4*i); }
-    if (auto matrix=a.U32(offset+56)) {
-      j.has_inverse_bind=true;
-      for (int i=0;i<12;++i) j.inverse_bind[i]=a.F32(matrix+4*i);
-    }
-    int current=static_cast<int>(joints.size()); index[offset]=joints.size(); joints.push_back(j);
-    if (auto child=a.U32(offset+8)) Visit(a,child,current);
-    if (auto next=a.U32(offset+12)) Visit(a,next,parent);
-  }
-  explicit Rig(const Archive& a) {
-    for (const auto& symbol:a.Symbols()) {
-      if (symbol.first.find("_Share_joint") != std::string::npos) { Visit(a,symbol.second,-1); return; }
-    }
-    throw std::runtime_error("Missing model root");
   }
 };
 struct Animation {

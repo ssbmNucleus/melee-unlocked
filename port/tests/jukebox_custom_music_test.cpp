@@ -1,5 +1,13 @@
 #include "jukebox.h"
-#include "host.h"
+#include "../mods/music_packs.h"
+#include "host_disc.h"
+#include "host_events.h"
+#include "host_log.h"
+#include "host_sim_cost.h"
+#include "host_timing.h"
+#include <string>
+#include "test_env.h"
+#include "user_data.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdarg>
@@ -15,6 +23,15 @@
 namespace {
 std::filesystem::path custom_path;
 std::string disc_path;
+std::filesystem::path fixture_data;
+int32_t visit_fixture_paths(void*, uint32_t view, MuFilePathVisitor visit, void* user) {
+  if (view == MU_FILE_PATH_RAW) visit(user, disc_path.c_str(), 0x1000);
+  if (view == MU_FILE_PATH_MOUNTED) {
+    visit(user, disc_path.c_str(), 0x2000);
+    visit(user, disc_path.c_str(), 0x3000);
+  }
+  return MU_CONTENT_OK;
+}
 bool disc_reader(uint32_t, void*, uint32_t) { return false; }
 void put16(std::ofstream& out, uint16_t value) {
   out.put((char)value); out.put((char)(value >> 8));
@@ -51,12 +68,7 @@ void log(const char* format, ...) {
   va_end(args);
 }
 bool disc_read(uint32_t, void*, uint32_t) { return false; }
-bool disc_find_path_by_offset(uint32_t offset, std::string* path) {
-  if (offset != 0x1000 || !path) return false;
-  *path = disc_path;
-  return true;
-}
-bool disc_music_paths(std::vector<std::string>* paths) { if (paths) paths->clear(); return false; }
+
 }
 
 int main() {
@@ -64,7 +76,12 @@ int main() {
   wchar_t module[32768];
   const DWORD module_length = GetModuleFileNameW(nullptr, module, (DWORD)_countof(module));
   if (!module_length || module_length >= _countof(module)) return 1;
-  const auto music_root = std::filesystem::path(std::wstring(module, module_length)).parent_path() / L"MusicPacks";
+  auto user_dir = std::filesystem::path(std::wstring(module, module_length)).parent_path();
+  if (host::test_env::agent_copy()) {
+    user_dir = host::user_data::agent_dir();
+    std::atexit(host::user_data::remove_agent_temp_dir);
+  }
+  const auto music_root = user_dir / L"MusicPacks";
   const auto audio_root = music_root / L"audio";
   const auto slot = audio_root / (L"test_" + std::to_wstring(nonce));
   std::error_code ec;
@@ -81,9 +98,14 @@ int main() {
   disc_path = "/audio/" + slot.filename().string() + ".hps";
   if (timed ? !std::filesystem::copy_file(std::filesystem::u8path(timed), custom_path, ec) : !make_wave(custom_path)) return 2;
   const auto started = std::chrono::steady_clock::now();
-  slippi::jukebox::set_music_pack_reader(nullptr);
+  fixture_data = user_dir;
+  const MuContentServices content{nullptr, nullptr, nullptr, nullptr,
+    [](void*, const char* line) { host::log("%s", line); }, visit_fixture_paths};
+  host::music_packs::configure(&content, [](bool) -> std::optional<std::filesystem::path> { return fixture_data; });
+  const slippi::jukebox::TrackOverrides tracks{host::music_packs::resolve_track};
+  slippi::jukebox::set_track_overrides(&tracks);
   slippi::jukebox::set_disc_reader(disc_reader);
-  slippi::jukebox::set_music_packs_enabled(true);
+  slippi::jukebox::set_track_overrides_enabled(true);
   slippi::jukebox::set_user_volume(100);
   slippi::jukebox::start_song(0x1000, 0x80);
   // MELEE_TEST_JUKEBOX_DUMP=<file>: once decoded, 30 seconds of the mixer's output written there raw,
@@ -119,16 +141,33 @@ int main() {
     std::filesystem::path picked;
     std::filesystem::create_directory(shared, ec);
     ec.clear();
-    shared_ok = make_wave(shared / L"a.wav") && slippi::jukebox::resolve_music_pack_path("/audio/" + song + ".hps", &picked) &&
+    shared_ok = make_wave(shared / L"a.wav") && host::music_packs::resolve_path("/audio/" + song + ".hps", &picked) &&
                 picked == shared / L"a.wav";
-    shared_ok = shared_ok && !slippi::jukebox::resolve_music_pack_path("/audio/" + song.substr(1) + ".hps", &picked);   // whole names only
+    shared_ok = shared_ok && !host::music_packs::resolve_path("/audio/" + song.substr(1) + ".hps", &picked);   // whole names only
     std::filesystem::create_directory(own, ec);
     ec.clear();
-    shared_ok = shared_ok && make_wave(own / L"b.wav") && slippi::jukebox::resolve_music_pack_path("/audio/" + song + ".hps", &picked) &&
+    shared_ok = shared_ok && make_wave(own / L"b.wav") && host::music_packs::resolve_path("/audio/" + song + ".hps", &picked) &&
                 picked == own / L"b.wav";
+    const auto direct = audio_root / std::filesystem::u8path(song + ".wav");
+    shared_ok = shared_ok && make_wave(direct) && host::music_packs::resolve_path("/audio/" + song + ".hps", &picked) &&
+                picked == direct;
+    std::filesystem::remove(direct, ec);
+    ec.clear();
     std::filesystem::remove_all(shared, ec);
     ec.clear();
     std::filesystem::remove_all(own, ec);
+    ec.clear();
+    host::music_packs::mount();
+    shared_ok = shared_ok && host::music_packs::resolve_track(0x2000, &picked) && picked == custom_path &&
+                host::music_packs::resolve_track(0x3000, &picked) && picked == custom_path &&
+                host::music_packs::resolve_track(0x1000, &picked) && picked == custom_path;
+    std::ifstream track_list(music_root / L"Tracks.txt");
+    std::string heading, listed, extra;
+    shared_ok = shared_ok && std::getline(track_list, heading) && std::getline(track_list, listed) &&
+                heading == "Menu and stage music files on this game disc:" && listed == disc_path &&
+                !std::getline(track_list, extra);
+    track_list.close();
+    std::filesystem::remove(music_root / L"Tracks.txt", ec);
     ec.clear();
     // A stage's alternate song with no music of its own plays from its main song's folder, once the
     // game has reported the pair (ids 49 izumi and 58 old_kb in the game's song list).
@@ -137,10 +176,36 @@ int main() {
       ec.clear();
       std::filesystem::create_directory(stage, ec);
       ec.clear();
-      shared_ok = shared_ok && make_wave(stage / L"c.wav") && !slippi::jukebox::resolve_music_pack_path("/audio/old_kb.hps", &picked);
-      slippi::jukebox::note_stage_songs(49, 58);
-      shared_ok = shared_ok && slippi::jukebox::resolve_music_pack_path("/audio/old_kb.hps", &picked) && picked == stage / L"c.wav";
+      shared_ok = shared_ok && make_wave(stage / L"c.wav") && !host::music_packs::resolve_path("/audio/old_kb.hps", &picked);
+      host::music_packs::note_stage_songs(49, 58);
+      shared_ok = shared_ok && host::music_packs::resolve_path("/audio/old_kb.hps", &picked) && picked == stage / L"c.wav";
       std::filesystem::remove_all(stage, ec);
+      // Another stage with the same two songs the other way round (a mod disc's tables can): with
+      // neither folder there, the lookup ends instead of calling itself until the stack runs out.
+      host::music_packs::note_stage_songs(58, 49);
+      shared_ok = shared_ok && !host::music_packs::resolve_path("/audio/old_kb.hps", &picked) &&
+                  !host::music_packs::resolve_path("/audio/izumi.hps", &picked);
+    }
+    ec.clear();
+    // A chain: mrider (55) plays from mutecity (56), and mutecity from old_dk (57), which alone has a
+    // folder, so mrider finds old_dk's music two steps on. Then old_dk plays from mrider too, a loop of
+    // three: with old_dk's folder gone, every lookup ends.
+    const auto chain_end = audio_root / L"old_dk";
+    if (!std::filesystem::exists(chain_end, ec) && !std::filesystem::exists(audio_root / L"mrider", ec) &&
+        !std::filesystem::exists(audio_root / L"mutecity", ec)) {
+      ec.clear();
+      std::filesystem::create_directory(chain_end, ec);
+      ec.clear();
+      host::music_packs::note_stage_songs(56, 55);
+      host::music_packs::note_stage_songs(57, 56);
+      shared_ok = shared_ok && make_wave(chain_end / L"d.wav") &&
+                  host::music_packs::resolve_path("/audio/mrider.hps", &picked) && picked == chain_end / L"d.wav" &&
+                  host::music_packs::resolve_path("/audio/mutecity.hps", &picked) && picked == chain_end / L"d.wav";
+      std::filesystem::remove_all(chain_end, ec);
+      host::music_packs::note_stage_songs(55, 57);
+      shared_ok = shared_ok && !host::music_packs::resolve_path("/audio/mrider.hps", &picked) &&
+                  !host::music_packs::resolve_path("/audio/mutecity.hps", &picked) &&
+                  !host::music_packs::resolve_path("/audio/old_dk.hps", &picked);
     }
     ec.clear();
   }
@@ -151,5 +216,7 @@ int main() {
   if (made_audio_root) std::filesystem::remove(audio_root, ec);
   ec.clear();
   if (made_music_root) std::filesystem::remove(music_root, ec);
+  if (!timed && heard && shared_ok)
+    std::puts("music trace: direct > single playlist > shared playlist; alternate chains and cycles; nonzero decoded PCM");
   return !heard ? 3 : !shared_ok ? 4 : 0;
 }

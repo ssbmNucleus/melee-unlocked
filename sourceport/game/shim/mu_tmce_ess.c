@@ -11,8 +11,10 @@
  * TM-CE: Training Mode - Community Edition, by UnclePunch and the TM-CE contributors. */
 #include <mu_native.h>
 #include <mu_tmce_ess.h>
+#include "mu_menu_label.h"
 
 #include <dolphin/gx.h>
+#include <dolphin/os.h>
 #include <dolphin/pad.h>
 #include <melee/gm/gm_1A36.h>
 #include <melee/gm/gmevent.h>
@@ -50,7 +52,6 @@ int mu_tmce_event_page(void);
 void mu_tmce_set_event_page(int page);
 
 /* the console patches' constants */
-#define ESS_ANALOG_TRIGGER_THRESHOLD 43 /* Globals.s AnalogTriggerThreshold */
 #define ESS_CURSOR_ROW_Y (-1.32F)       /* Better X and Y Event Jump: the cursor's step per row */
 #define ESS_SCORE_SLOTS 51              /* the save file's event score array (x1A70 + its padding) */
 /* Custom ESS Button Actions: L opens the OSD toggle menu on the Random Stage Select screen, in its
@@ -74,9 +75,7 @@ static int page_last_event(void)
     return page_is_valid(page) ? tmce_eventMenu_GetPageEventNum(page) : 0;
 }
 
-/* Adds one subtext per line of `s` at (x, y), each line `line_h` below the last, and returns the
- * first subtext's index (-1 if none). The game's text call formats into 128-byte buffers, so each
- * line goes on its own (TM-CE's descriptions run past that as one string). */
+/* Adds one subtext per line of `s` and returns the first subtext's index (-1 if none). */
 static int add_lines(HSD_Text* text, f32 x, f32 y, f32 line_h, const char* s, int max_lines)
 {
     char line[64];
@@ -176,11 +175,9 @@ void mu_tmce_ess_event_name(struct MnEventData* data, s32 idx, s32 event_id, f32
 }
 
 /* mnEvent_8024D7E0: Display Custom Event Descriptions (8024D80C)
- * The selected event's description from TM-CE's table, in the game's description box: kerning and
- * fitting on, grey, at 0xB3/0x100 scale (the console patch's text header). */
+ * Keep the retail description origin directly under the high score. */
 void mu_tmce_ess_description(struct MnEventData* data)
 {
-    const f32 scale = (f32) 0xB3 / 256.0F;
     int page = mu_tmce_event_page();
     int event = data->page + data->first_event;
     HSD_Text* text = HSD_SisLib_803A6754(0, 0);
@@ -193,16 +190,8 @@ void mu_tmce_ess_description(struct MnEventData* data)
     text->box_size_y = 38.38772F;
     text->font_size.x = 0.0521F;
     text->font_size.y = 0.0521F;
-    text->default_kerning = 1;
-    text->default_fitting = 1;
-    text->text_color.r = 0xAA;
-    text->text_color.g = 0xAA;
-    text->text_color.b = 0xAA;
-    text->x34.x = scale;
-    text->x34.y = scale;
     if (event_is_valid(page, event)) {
-        /* a line is 32 units at this scale, as the renderer advances on a newline */
-        add_lines(text, 0.0F, 0.0F, 32.0F * scale, tmce_eventMenu_GetEventDescription(page, event), 8);
+        mu_menu_description_event(text, tmce_eventMenu_GetEventDescription(page, event));
     }
 }
 
@@ -455,7 +444,7 @@ static void help_draw(HSD_GObj* gobj, intptr_t pass)
     }
     HSD_ClearVtxDesc();
     GXSetCurrentMtx(0);
-    HSD_CObjGetViewingMtx(cobj, mtx);
+    HSD_CObjGetDrawViewingMtx(cobj, mtx);
     GXLoadPosMtxImm(mtx, 0);
     HSD_SetupRenderMode(0x68000002);
     GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XY, GX_F32, 0);
@@ -591,8 +580,8 @@ bool mu_tmce_ess_button_actions(HSD_GObj* ess_gobj)
             analog_r = HSD_PadMasterStatus[i].analogR;
         }
     }
-    press_l = prev_analog_l < ESS_ANALOG_TRIGGER_THRESHOLD && analog_l >= ESS_ANALOG_TRIGGER_THRESHOLD;
-    press_r = prev_analog_r < ESS_ANALOG_TRIGGER_THRESHOLD && analog_r >= ESS_ANALOG_TRIGGER_THRESHOLD;
+    press_l = prev_analog_l < TMCE_ANALOG_TRIGGER_THRESHOLD && analog_l >= TMCE_ANALOG_TRIGGER_THRESHOLD;
+    press_r = prev_analog_r < TMCE_ANALOG_TRIGGER_THRESHOLD && analog_r >= TMCE_ANALOG_TRIGGER_THRESHOLD;
     prev_analog_l = analog_l;
     prev_analog_r = analog_r;
 
@@ -642,29 +631,89 @@ bool mu_tmce_ess_button_actions(HSD_GObj* ess_gobj)
 /* ================================================================================================
  * mnMain_Scene_OnEnter: Remove Event Texture (8022E5E4)
  * Two materials of MnMaAll (the event screen's background and its subject table) made fully
- * transparent: the alpha (+0xC) of the materials at 0x1E754 and 0x1EC88 in the file. The console
- * patch finds the file's start from the heap layout and writes each twice, one byte apart, to cover
- * both disc languages' file sizes; here the file's start is known. */
+ * transparent: the alpha (+0xC) of the materials at 0x1E754 and 0x1EC88 in the file (top_ptr is
+ * the file's first byte). The console patch finds the file's start from the heap layout and writes
+ * each twice, one byte apart, to cover both disc languages' file sizes; here the file's start is
+ * known.
+ *
+ * Only where those two materials are, each checked by its values (colors, alpha, shininess) before
+ * its alpha is written. The first is at 0x1E754 in the 1.02 disc's MnMaAll (.usd and .dat alike) and
+ * 0x8040 further on in Slippi's, whose additions come before it: where it is not at 0x1E754 it is
+ * looked for, and its values occur once in either file. The second is 0x534 after it in both (its
+ * values alone occur seven times). A menu file without the first exactly once, or without the second
+ * where it should be (another mod's), is left as it is, instead of having four bytes of whatever sits
+ * there zeroed. */
+typedef struct EssMaterial {
+    u8 colors[12];   /* ambient, diffuse, specular (RGBA each) */
+    u32 alpha;       /* the float's bits as the disc has them */
+    u32 shininess;
+} EssMaterial;
+
+static const EssMaterial ess_first = {
+    { 0xC0, 0xC0, 0xC0, 0xFF, 0xB3, 0xB3, 0xB3, 0xFF, 0x80, 0x73, 0x73, 0xFF }, 0x3F333333, 0x42480000 };
+static const EssMaterial ess_second = {
+    { 0xFF, 0xFF, 0xFF, 0xFF, 0x99, 0x99, 0x99, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF }, 0x3F19999A, 0x42480000 };
+#define ESS_FIRST_102 0x1E754u   /* the first material in the 1.02 file */
+#define ESS_SECOND_AFTER 0x534u  /* the second, after the first */
+
+static u32 ess_be32(const u8* p)
+{
+    return (u32) p[0] << 24 | (u32) p[1] << 16 | (u32) p[2] << 8 | p[3];
+}
+
+static int ess_is(const u8* mat, const EssMaterial* m)
+{
+    return __builtin_memcmp(mat, m->colors, sizeof m->colors) == 0 && ess_be32(mat + 0xC) == m->alpha &&
+           ess_be32(mat + 0x10) == m->shininess;
+}
+
 void mu_tmce_ess_remove_event_texture(HSD_Archive* archive)
 {
-    static const u32 alpha_offsets[] = { 0x1E754 + 0xC, 0x1EC88 + 0xC };
-    u8* file;
-    unsigned i;
+    static int logged;
+    const u8* file;
+    u32 size, at, found = 0;
+    int hits = 0;
 
     if (archive == NULL || archive->top_ptr == NULL) {
         return;
     }
     file = archive->top_ptr;
-    for (i = 0; i < sizeof alpha_offsets / sizeof alpha_offsets[0]; i++) {
-        if (alpha_offsets[i] + 4 <= archive->header.file_size) {
-            __builtin_memset(file + alpha_offsets[i], 0, 4);
+    size = archive->header.file_size;
+    if (ESS_FIRST_102 + ESS_SECOND_AFTER + 0x14 <= size && ess_is(file + ESS_FIRST_102, &ess_first)) {
+        found = ESS_FIRST_102;
+        hits = 1;
+    } else {
+        for (at = 0; at + ESS_SECOND_AFTER + 0x14 <= size; at += 4) {
+            if (ess_is(file + at, &ess_first)) {
+                found = at;
+                hits++;
+            }
         }
     }
+    if (hits != 1 || !ess_is(file + found + ESS_SECOND_AFTER, &ess_second)) {
+        if (!logged++) {
+            OSReport("[tmce] the menu file has not the event screen's materials (%d found); its textures kept\n",
+                     hits);
+        }
+        return;
+    }
+    if (!logged++) {
+        OSReport("[tmce] event screen materials at %05X; made transparent\n", (unsigned) found);
+    }
+    __builtin_memset((u8*) file + found + 0xC, 0, 4);
+    __builtin_memset((u8*) file + found + ESS_SECOND_AFTER + 0xC, 0, 4);
 }
 
 /* ================================================================================================
  * gmMainLib_8015CF5C / gmMainLib_8015CF70: Load / Save Event High Scores (8015CF60, 8015CF74)
- * Each page keeps its scores after the pages before it (TM_GetPageEventOffset). */
+ * Each page keeps its scores after the pages before it (TM_GetPageEventOffset).
+ *
+ * On the console these are the save file's event scores (x1A70), which there are TM-CE's own: its
+ * disc has its own game id and so its own save. Here the save is the player's Melee save, whose
+ * x1A70 holds the real Event Match records, so Training Mode keeps its scores in a table of its own
+ * for the session and never writes the save's. */
+static s32 tmce_scores[ESS_SCORE_SLOTS];
+
 static s32* score_slot(s32 event)
 {
     int page = mu_tmce_event_page();
@@ -672,7 +721,7 @@ static s32* score_slot(s32 event)
     if (index < 0 || index >= ESS_SCORE_SLOTS) {
         return NULL;
     }
-    return &gmMainLib_GetCardData()->save_data.x1A70[0] + index;
+    return &tmce_scores[index];
 }
 
 s32 mu_tmce_ess_load_score(s32 event)

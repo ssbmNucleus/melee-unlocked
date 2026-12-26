@@ -105,7 +105,7 @@ enum { MU_SLP_MM_IDLE, MU_SLP_MM_OPPONENT_CONNECTING, MU_SLP_MM_CONNECTION_SUCCE
 struct { int mode=MU_SLP_MODE_RANKED; } menu;
 struct MuMatchState { int connection_state=MU_SLP_MM_CONNECTION_SUCCESS; int local_index=0; } match;
 static MuRankedSet set;
-static MuYgRanks ranks;
+static MuPlayerRanks ranks;
 static bool mu_slippi_css_online() { return true; }
 static auto* mu_slippi_state() { return &menu; }
 static const MuMatchState* mu_slippi_css_msrb() { return &match; }
@@ -114,13 +114,13 @@ static int mu_slippi_ranked_available() { return 1; }
 void mu_ranked_reveal_frame();
 const MuRankedSet* mu_ranked_set() { return &set; }
 static bool fail_ranks;
-int mu_ranked_read_ranks(MuYgRanks* out) { if (fail_ranks) return 0; *out=ranks; return 1; }
-#if defined(YOUGAME_RANKED_BRANCH) && YOUGAME_RANKED_BRANCH
-static bool practice_mode;
-int mu_ranked_practice() { return practice_mode; }
-#endif
+int mu_ranked_read_ranks(MuPlayerRanks* out) { if (fail_ranks) return 0; *out=ranks; return 1; }
+// The Rank Display setting the host answers to MU_CMD_GET_RANK_VISIBILITY (0xE5); the production
+// mu_ranked_rank_visibility() asks for it.
+static u8 rank_visibility = 3;
 static int mu_slippi_cmd(unsigned cmd, const void*, unsigned, void* out, unsigned size, unsigned* got) {
     if(cmd==0xE4)return 0;
+    if(cmd==0xE5){ CHECK(size==1); *static_cast<u8*>(out)=rank_visibility; if(got)*got=size; return 0; }
     CHECK(cmd==0xE3 && size==16); std::memset(out,0,size);
     static_cast<u8*>(out)[1]=1; *got=size; return 0;
 }
