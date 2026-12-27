@@ -59,7 +59,7 @@ void mu_poll_replay_save_notice(int main_menu);
 enum {
     SB_RAND = -2,   /* stage behavior: random */
     SB_NOTSEL = -1, /* stage behavior: use the opponent's */
-    DISCONNECT_HOLD_DELAY = 0x30,
+    HOLD_DELAY = 0x30,   /* Z to disconnect */
     SPINNER_TRANSITION_FRAMES = 15,
     FRAME_MAX = 2 * SPINNER_TRANSITION_FRAMES,
 };
@@ -76,6 +76,7 @@ static struct {
     u8 prev_lock_in;
     u8 prev_connected;
     u8 z_hold_timer;
+    u8 unread_chat, unread_chat_player;
     u8 chat_window_opened; /* set by the chat window (mu_slippi_chat.c) */
     u8 team_idx;
     u8 training_refusal_frames;
@@ -180,6 +181,11 @@ void mu_slippi_css_poll(void)
 {
     mu_slippi_load_match_state(NULL);
     dt.msrb = *mu_slippi_match_state();
+    if (dt.unread_chat && !muw_match_state_rx_chat_id(dt.msrb.raw)) {
+        muw_match_state_rx_set_chat_id(dt.msrb.raw, dt.unread_chat);
+        muw_match_state_rx_set_chat_player_index(dt.msrb.raw, dt.unread_chat_player);
+        dt.unread_chat = 0;
+    }
 }
 
 int mu_online_abi_command(unsigned int command, const unsigned char* payload, unsigned int size,
@@ -332,6 +338,21 @@ static void load_code_entry(void)
     *scene_request = 4;
 }
 
+/* Opens Training Mode with the search, or the connection to `opponent`, kept. A refusal's reason
+ * stays on the screen for three seconds. */
+static int open_training(int mode, const char* opponent)
+{
+    if (mu_training_queue_keep(mode, opponent, dt.training_refusal, sizeof dt.training_refusal)) {
+        lbAudioAx_80024030(1);
+        return 1;
+    }
+    if (dt.training_refusal[0]) {
+        dt.training_refusal_frames = 180;
+        lbAudioAx_80024030(3);
+    }
+    return 0;
+}
+
 extern int mu_slippi_sss_latest_stage(void);
 
 /* HandleInputsOnCSS at fn_80262F44's `mnCharSel_804D6CF2 == 0 && START` test (only called when
@@ -344,6 +365,7 @@ int mu_slippi_css_inputs(unsigned int trigger)
     MuSlippiMenuState* st = mu_slippi_state();
     const MuMatchState* m = &dt.msrb;
     u8 prev, cur;
+    u32 held;
 
     /* Sounds: lock-in 1 -> 0 "back"; ANY -> ERROR "error"; CONNECTED -> ANY "back". */
     prev = dt.prev_lock_in;
@@ -412,15 +434,8 @@ int mu_slippi_css_inputs(unsigned int trigger)
     case MU_SLP_MM_MATCHMAKING:
     case MU_SLP_MM_OPPONENT_CONNECTING:
         if (!mu_rotation_round && (trigger & HSD_PAD_Y) && !(trigger & HSD_PAD_Z) &&
-            mu_training_queue_can_keep(st->mode, m->connection_state)) {
-            if (mu_training_queue_keep(st->mode, dt.training_refusal, sizeof dt.training_refusal)) {
-                lbAudioAx_80024030(1);
-                return 0;
-            }
-            if (dt.training_refusal[0]) {
-                dt.training_refusal_frames = 180;
-                lbAudioAx_80024030(3);
-            }
+            mu_training_queue_can_keep(st->mode, m->connection_state) && open_training(st->mode, NULL)) {
+            return 0;
         }
         /* fall through */
     case MU_SLP_MM_ERROR:
@@ -443,11 +458,14 @@ int mu_slippi_css_inputs(unsigned int trigger)
         return 0;
     }
 
-    /* Connected: hold Z to disconnect. Not while the Options menu has the controller (it reads the
-     * game's buttons, which the menu does not take). */
-    if (!mu_online_options_busy() && ((u32) gm_GetButtonsPressed((u8) *ctrl_port) & HSD_PAD_Z)) {
+    /* Connected: hold Z to disconnect. Locked in and waiting for the others, Y opens Training Mode as it
+     * does during a search. Not while the Options menu has the controller (it reads the game's buttons,
+     * which the menu does not take). */
+    held = mu_training_queue_new_holds((u32) gm_GetButtonsPressed((u8) *ctrl_port));
+    if (mu_online_options_busy()) held = 0;
+    if (held & HSD_PAD_Z) {
         dt.z_hold_timer++;
-        if (dt.z_hold_timer > DISCONNECT_HOLD_DELAY) {
+        if (dt.z_hold_timer > HOLD_DELAY) {
             u8 reason = 1;   /* Same Slippi cleanup command, with the native CSS's Z reason. */
             dt.z_hold_timer = 0;
             mu_slippi_cmd(MU_CMD_CLEANUP_CONNECTION, &reason, 1, NULL, 0, NULL);
@@ -455,6 +473,11 @@ int mu_slippi_css_inputs(unsigned int trigger)
         }
     } else {
         dt.z_hold_timer = 0;
+    }
+    if (m->local_ready && !m->remote_ready && (trigger & held & HSD_PAD_Y) && !(held & HSD_PAD_Z) &&
+        !dt.chat_window_opened && mu_training_queue_can_keep(st->mode, m->connection_state) &&
+        open_training(st->mode, m->opp_name)) {
+        return 0;
     }
 
     /* A peer-to-peer session's first game: the stage is picked, never drawn. The player in slot 0
@@ -548,6 +571,10 @@ int mu_slippi_css_skip_return_sound(void)
     }
     /* Back from the SSS locked in: "choose your character" would be wrong. Its own B3 buffer. */
     mu_slippi_load_match_state(&tmp);
+    /* The host hands a chat message out once. One that came during a drill or a scene change is shown
+     * from the first poll. */
+    dt.unread_chat = tmp.opp_chat_msg;
+    dt.unread_chat_player = tmp.chat_player_index;
     return tmp.local_ready != 0;
 }
 
@@ -572,6 +599,14 @@ static void set_text(int idx, const char* s)
 static void set_text_fmt(int idx, const char* fmt, const char* arg)
 {
     HSD_SisLib_803A70A0(dt.text, idx, (char*) fmt, arg);
+}
+
+/* A line longer than FIT letters is narrowed to stay on screen. */
+static void set_text_fit(int idx, const char* s, f32 size, size_t fit)
+{
+    const size_t length = strlen(s);
+    HSD_SisLib_803A7548(dt.text, idx, length > fit ? size * (f32) fit / (f32) length : size, size);
+    set_text(idx, s);
 }
 
 static HSD_Text* text_struct(f32 z, f32 scale)
@@ -716,6 +751,8 @@ static void pick_preview_frame(void)
 #define PLAYING_LINE_SIZE 80
 #define PLAYING_SIZE 0.35f       /* the size of those lines */
 #define PLAYING_FIT 34           /* the letters of one that fit the block's width at that size */
+#define PROMPT_SIZE 0.4f         /* the hold prompts above them, */
+#define PROMPT_FIT 34            /* and the letters of one that fit from there to the screen's edge */
 static int st_opp_picks = -1;
 int snprintf(char* buffer, __SIZE_TYPE__ size, const char* format, ...);
 
@@ -896,7 +933,7 @@ static void text_think(HSD_GObj* gobj)
     char opp_code[19] = "--//--//--//--//00";
     char opp_name[32];
     /* The keys the prompts name: the bound key for a keyboard player, else the GameCube button. */
-    char z_key[16] = "Z", b_key[16] = "B", start_key[16] = "START", prompt[64], training_key[16] = "Y";
+    char z_key[16] = "Z", b_key[16] = "B", start_key[16] = "START", prompt[80], training_key[16] = "Y";
     const char* s;
     int idx, i;
     u8 conn = m->connection_state;
@@ -993,19 +1030,16 @@ static void text_think(HSD_GObj* gobj)
         } else {
             for (i = 0; i < PLAYING_LINES; i++) lines[i][0] = 0;
         }
-        for (i = 0; i < PLAYING_LINES; i++) {
-            /* A long line (a squad of long fighter names) is narrowed to stay on screen. */
-            const size_t length = strlen(lines[i]);
-            const f32 wide = length > PLAYING_FIT ? PLAYING_SIZE * (f32) PLAYING_FIT / (f32) length : PLAYING_SIZE;
-            HSD_SisLib_803A7548(dt.text, st_opp_picks + i, wide, PLAYING_SIZE);
-            set_text(st_opp_picks + i, lines[i]);
-        }
+        for (i = 0; i < PLAYING_LINES; i++) set_text_fit(st_opp_picks + i, lines[i], PLAYING_SIZE, PLAYING_FIT);
     }
 
     /* Press / hold Z (the keyboard player's key for it) */
     prompt[0] = 0;
     if (conn == MU_SLP_MM_CONNECTION_SUCCESS) {
-        snprintf(prompt, sizeof prompt, "Hold %s to disconnect", z_key);
+        if (m->local_ready && mu_training_queue_can_keep(st->mode, conn))
+            snprintf(prompt, sizeof prompt, "Hold %s Disconnect   %s Training Mode", z_key, training_key);
+        else
+            snprintf(prompt, sizeof prompt, "Hold %s to disconnect", z_key);
     } else if (conn == MU_SLP_MM_ERROR) {
         snprintf(prompt, sizeof prompt, "Press %s to clear error", z_key);
     } else if (conn > MU_SLP_MM_IDLE) {
@@ -1014,7 +1048,7 @@ static void text_think(HSD_GObj* gobj)
         else
             snprintf(prompt, sizeof prompt, "Press %s to cancel", z_key);
     }
-    set_text(ST_PRESS_Z, prompt);
+    set_text_fit(ST_PRESS_Z, prompt, PROMPT_SIZE, PROMPT_FIT);
 
     /* Clear lines, spinners and error lines */
     for (idx = ST_LINE1; idx <= ST_LINE3; idx += 2) {
@@ -1148,7 +1182,7 @@ static void text_think(HSD_GObj* gobj)
     }
 
 spinners:
-    if (conn < MU_SLP_MM_INITIALIZING || conn > MU_SLP_MM_OPPONENT_CONNECTING)
+    if (conn < MU_SLP_MM_INITIALIZING || conn > MU_SLP_MM_CONNECTION_SUCCESS)
         dt.training_refusal_frames = 0;
     if (dt.training_refusal_frames) {
         /* The first error and search status share the same row. */
@@ -1207,7 +1241,7 @@ void mu_slippi_css_text_init(void)
             create_subtext(t, &color_white, 0.45f, 70.0f, line_y[i]);     /* spinner */
         }
     }
-    create_subtext(t, &color_gray, 0.4f, 70.0f, 132.5f);                  /* press Z */
+    create_subtext(t, &color_gray, PROMPT_SIZE, 70.0f, 132.5f);           /* press Z */
     create_subtext(t, &color_gray, 0.4f, 70.0f, 152.5f);                  /* use D-pad */
     /* "Playing:" and the opponent: under the chat line, in the block's own column and line size. */
     create_subtext(t, &color_gray, 0.4f, PLAYING_X, PLAYING_Y);           /* Playing: */

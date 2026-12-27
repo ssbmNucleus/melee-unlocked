@@ -552,7 +552,10 @@ ImportResult install_vault_locked(const fs::path& source, VaultPlan plan,
       }
       writes.push_back({stored_asset_path(existing->stored_path), &resource.bytes});
       existing->info.available = true;
-      if (resource.effect_origin.mod) existing->effect_origin = resource.effect_origin;
+      if (resource.effect_origin.mod) {
+        existing->effect_origin = resource.effect_origin;
+        existing->info.name = resource.display_name;
+      }
       ++resource_refreshed;
       id = existing->info.id;
     } else {

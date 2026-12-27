@@ -3,7 +3,7 @@
 
 # Verdicts and a census over folders of files (how the limits were sized against the retail disc).
 if(WIN32)
-add_executable(port_model_check_corpus tests/model_check_corpus.cpp runtime/host/model_check.cpp)
+add_executable(port_model_check_corpus tests/model_check_corpus.cpp runtime/host/model_check.cpp runtime/gx/gx_texture.cpp)
 target_include_directories(port_model_check_corpus PRIVATE runtime/host)
 target_compile_features(port_model_check_corpus PRIVATE cxx_std_17)
 target_compile_options(port_model_check_corpus PRIVATE /EHsc /utf-8)

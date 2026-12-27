@@ -1,6 +1,8 @@
 // The structure check of costume, stage, and menu archives (model_check.h).
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "model_check.h"
+#include "texture_pixels.h"
+#include "../gx/gx_texture.h"
 
 #include <algorithm>
 #include <cmath>
@@ -84,12 +86,19 @@ struct VertexFormat {
 };
 enum { kSlotPosMtx = 0, kSlotTexMtx0 = 1, kSlotPos = 9, kSlotNrm = 10, kSlotClr0 = 11, kSlotTex0 = 13 };
 
+struct LargeImage {
+  uint32_t width, height, format, bytes;
+  std::vector<uint32_t> descriptors;
+};
+using LargeImages = std::map<uint32_t, LargeImage>;  // shared pixels, by data offset
+
 class Walker {
  public:
   Walker(Kind kind, const uint8_t* file, size_t size, Verdict* out, bool census)
       : kind_(kind), file_(file), size_(size), out_(out), census_(census) {}
 
-  void run() {
+  void run(LargeImages* large = nullptr) {
+    large_ = large;
     container();
     switch (kind_) {
       case Kind::Costume: costume(); break;
@@ -99,6 +108,17 @@ class Walker {
       case Kind::StageSelect: select_menu("MnSelectStageDataTable", 0xb0); break;
     }
     deferred();
+    if (large_) {
+      // GX reads whole 32-byte tiles. Never rewrite a pointer, including another
+      // image descriptor, or count overlapping pixel ranges against the budget twice.
+      uint32_t end = 0;
+      for (const auto& [offset, image] : *large_) {
+        if (offset < end) refuse("overlapping textures");
+        end = offset + image.bytes;
+        if (std::find(mark_.begin() + offset / 4, mark_.begin() + end / 4, 1) != mark_.begin() + end / 4)
+          refuse("a texture contains a relocated pointer");
+      }
+    }
     note("work", work_);
   }
 
@@ -118,6 +138,7 @@ class Walker {
   const size_t size_;
   Verdict* const out_;
   const bool census_;
+  LargeImages* large_ = nullptr;
   std::vector<DrawRange>* draw_ = nullptr;
   bool typed_draw_ = false;
 
@@ -531,7 +552,10 @@ class Walker {
     work();
     const uint32_t mipmap = u32(at + 0x0C, "an image descriptor");
     const float low = finite(at + 0x10, "an image's level range"), high = finite(at + 0x14, "an image's level range");
-    if (!width || !height || width > Limits::kImageSide || height > Limits::kImageSide)
+    const bool large = width > Limits::kImageSide || height > Limits::kImageSide;
+    // Only the conversion pass may read a larger source. No palettes or mip chains.
+    if (!width || !height) refuse("an image's size is out of range (one side is zero)");
+    if (large && (!large_ || mipmap || (format > 6 && format != 14)))
       refuse("an image's size is out of range (" + std::to_string(width) + " by " + std::to_string(height) + "; GX draws up to 1024)");
     if (!gx_level_bytes(format, 8, 8)) refuse("an image has a format the game does not load");
     if (mipmap > 1) refuse("an image's mipmap setting is neither on nor off");
@@ -549,6 +573,15 @@ class Walker {
       refuse("an image's data runs past the file (" + std::to_string(width) + " by " + std::to_string(height) + ", format " +
              std::to_string(format) + ", " + std::to_string(levels) + " levels: " + std::to_string(bytes) + " bytes at " +
              std::to_string(target) + " of " + std::to_string(n_) + ")");
+    if (large) {
+      if (bytes > n_ - target || (target & 31) || mark_[at / 4 + 1] || mark_[at / 4 + 2])
+        refuse("incomplete or invalid texture storage");
+      auto& image = (*large_)[target];
+      if (image.descriptors.empty()) image = {width, height, format, uint32_t(bytes), {}};
+      else if (width != image.width || height != image.height || format != image.format)
+        refuse("shared texture has conflicting dimensions or formats");
+      image.descriptors.push_back(at);
+    }
     note_value("image.format", format);
     draw(target, bytes, DrawRange::Texture, 0xFF, DrawRange::Untyped, uint8_t(format));
     note("image.levels", levels);
@@ -1893,6 +1926,46 @@ bool usable(Kind kind, const std::vector<uint8_t>& bytes, std::string* why) {
   }
   if (why && !verdict.ok) *why = verdict.reason;
   return verdict.ok;
+}
+
+std::vector<uint8_t> fit_costume_textures(const std::vector<uint8_t>& bytes, const std::string& refusal) {
+  if (refusal.rfind("an image's size is out of range", 0) != 0) return {};
+  try {
+    LargeImages images;
+    Verdict source;
+    Walker(Kind::Costume, bytes.data(), bytes.size(), &source, false).run(&images);
+    if (images.empty()) return {};
+    // Keep every offset and the file size. Fit whole RGBA8 tiles into the original
+    // allocation. Bound decoding even when many descriptors share or overlap data.
+    auto result = bytes;
+    uint32_t budget = 4096 * 4096;
+    for (const auto& [offset, image] : images) {
+      const auto w = image.width, h = image.height;
+      if (w * h > budget || image.bytes < 64) return {};
+      budget -= w * h;
+      uint32_t scale = (std::max(w, h) + Limits::kImageSide - 1) / Limits::kImageSide;
+      uint32_t width, height;
+      do {
+        width = std::max(4u, w / scale / 4 * 4);
+        height = std::max(4u, h / scale / 4 * 4);
+        ++scale;
+      } while (width * height * 4 > image.bytes);
+      std::vector<uint8_t> pixels;
+      gx::decode_texture(bytes.data() + 0x20 + offset, w, h, image.format, nullptr, 0, pixels);
+      const auto tiles = gx_rgba8(box_resize(pixels.data(), w, h, width, height), width, height);
+      std::copy(tiles.begin(), tiles.end(), result.begin() + 0x20 + offset);
+      for (uint32_t at : image.descriptors) {
+        auto* desc = result.data() + 0x20 + at;
+        desc[4] = uint8_t(width >> 8); desc[5] = uint8_t(width);
+        desc[6] = uint8_t(height >> 8); desc[7] = uint8_t(height);
+        desc[11] = 6;  // GX_TF_RGBA8
+      }
+    }
+    if (usable(Kind::Costume, result)) return result;
+  } catch (...) {
+    // Invalid source or no room for a working copy. Keep the original refusal.
+  }
+  return {};
 }
 
 void usable_counts(uint64_t* checked, uint64_t* remembered) {

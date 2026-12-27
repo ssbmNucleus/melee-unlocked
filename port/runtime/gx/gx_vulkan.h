@@ -3,6 +3,7 @@
 #pragma once
 #include "gx_core.h"
 #include "render_options.h"
+#include <cstdlib>
 #include <functional>
 #include <string>
 #include <vector>
@@ -10,7 +11,13 @@
 namespace gx {
 
 #ifdef __APPLE__
-inline constexpr char kMoltenVKLibrary[] = "@executable_path/../Frameworks/libMoltenVK.dylib";
+// The path of MoltenVK, which SDL and the renderer both load, and which reads its settings as it loads. With Metal
+// argument buffers, its default, EFB copies came out black at random and the GPU hung at the start of matches on
+// some stages (issue 253). A value already in the environment wins, for a comparison run.
+inline const char* moltenvk_library() {
+  setenv("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "0", 0);
+  return "@executable_path/../Frameworks/libMoltenVK.dylib";
+}
 #endif
 
 // The window the renderer draws into. Windows: an HWND (window) and its HINSTANCE (display).

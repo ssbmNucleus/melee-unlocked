@@ -336,6 +336,9 @@ static int saved_input_delay(const std::string& value) {
 
 static std::string migrate_settings(std::string contents);
 
+// An unknown look is off.
+static int crt_look(const std::string& value) { return value == "1" ? 1 : value == "2" ? 2 : 0; }
+
 static bool load_audio_key(AudioSettings& audio, const std::string& key, const std::string& value,
                            bool live = false) {
   for (const auto& setting : audio_keys) {
@@ -534,6 +537,7 @@ static void load_settings(RenderOptions& options, AudioSettings& audio, std::ist
       else if (key == "practicestyle") { const int n = std::atoi(value.c_str()); if (n >= 0 && n < practice_menu::kStyleCount) options.practice_style = n; }
       else if (key == "playertags") options.player_tags_always = value == "1";
       else if (key == "arcade_look") options.arcade_look = value == "1";
+      else if (key == "crt_filter") options.crt_filter = crt_look(value);
       else if (key.size() == 14 && key.compare(0, 13, "shield_colorp") == 0 && key[13] >= '1' && key[13] <= '4')
         options.shield_color[key[13] - '1'] = parse_shield_color(value);
       else if (key == "shield_color_online")
@@ -688,6 +692,7 @@ static void load_settings(RenderOptions& options, AudioSettings& audio, std::ist
   RenderOptions::live_cpu_20xx() = options.cpu_20xx;
   RenderOptions::live_cpu_ai().store(options.cpu_ai);
   RenderOptions::live_clean_replays().store(options.clean_replays, std::memory_order_relaxed);
+  RenderOptions::live_crt_filter().store(options.crt_filter, std::memory_order_relaxed);
   RenderOptions::live_stadium_frozen() = options.stadium_frozen;
   RenderOptions::live_freeze_fd() = options.freeze_fd;
   host::g_hide_ko_explosions.store(options.hide_ko_explosions, std::memory_order_relaxed);
@@ -864,8 +869,12 @@ static bool poll_live_audio(const std::filesystem::path& settings_path, AudioSet
   AudioSettings next;
   std::istringstream file(text);
   std::string key, value;
-  while (read_setting(file, key, value))
-    if (!value.empty()) load_audio_key(next, key, value, true);
+  while (read_setting(file, key, value)) {
+    if (value.empty()) continue;
+    // Shown at once. The game never edits this key, so its saves keep the line on disk.
+    if (key == "crt_filter") RenderOptions::live_crt_filter().store(crt_look(value), std::memory_order_relaxed);
+    else load_audio_key(next, key, value, true);
+  }
 
   // Apply file edits and advance their save baselines together.
   const std::unique_lock<std::mutex> save_lock(settings_save_mutex, std::try_to_lock);
@@ -1019,7 +1028,7 @@ static std::string migrate_settings(std::string contents) {
 
 // A write strips these keys from the file, after applying settings migrations.
 static constexpr const char* kRetiredKeys[] = {
-  "crt_filter", "crt_curve", "shaderpreset",
+  "crt_curve", "shaderpreset",
   "sharpness", "ssao", "brightness", "contrast", "vibrance",
   "dumptextures",
   "arcade_hitboxes", "arcade_projectile_hitboxes", "arcade_hitboxes_behind", "arcade_camera_2d",
@@ -1185,6 +1194,7 @@ static std::string serialize_settings(const RenderOptions& options, const AudioS
   file << "\nstadium_frozen " << (options.stadium_frozen ? 1 : 0)
        << "\nplayertags " << options.player_tags_always
        << "\narcade_look " << (options.arcade_look ? 1 : 0)
+       << "\ncrt_filter " << options.crt_filter
        << "\nshield_colorp1 " << lab_colour_text(options.shield_color[0]) << "\nshield_colorp2 " << lab_colour_text(options.shield_color[1])
        << "\nshield_colorp3 " << lab_colour_text(options.shield_color[2]) << "\nshield_colorp4 " << lab_colour_text(options.shield_color[3])
        << "\nshield_color_online " << lab_colour_text(options.shield_color_online)

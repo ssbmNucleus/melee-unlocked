@@ -95,6 +95,9 @@ std::vector<int> remote_pings_ms();
 // character select screen and the match itself, so a feature can be gated on the mode before the
 // match starts rather than only once it is running.
 int session_mode();
+// session_mode(), and still the connection's mode while its player is in a Training Mode drill, where
+// session_mode() is -1 because the drill is offline. For what belongs to the connection itself.
+int connection_mode();
 bool stage_content_enabled(int mode);
 std::vector<content_wire::StageChoice> new_stage_choices();
 void refresh_new_stages();

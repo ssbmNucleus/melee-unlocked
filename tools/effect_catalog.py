@@ -20,7 +20,8 @@ from game_lock import game_lock
 
 def run(folder, api, task=None, extra=(), trace=None):
     folder.mkdir(parents=True, exist_ok=True)
-    env = fresh_env("MELEE_TEST_", "SLIPPI_", **OFFLINE_STUBS, MELEE_NO_GC_ADAPTER="1")
+    env = fresh_env("MELEE_TEST_", "SLIPPI_", **OFFLINE_STUBS, MELEE_NO_GC_ADAPTER="1",
+                    TMP=str(folder), TEMP=str(folder), TMPDIR=str(folder))
     if api:
         env["MELEE_TEST_MOD_BROWSER_API"] = api
     else:
@@ -130,7 +131,7 @@ def refusal(folder, url):
     from menu_archive_behavior_test import MODS, pads
     path = folder / "refusal.txt"
     path.write_text(pads(MODS + [(680, "A"), (760, "DD"), (820, "DD"), (1000, "A"),
-                                 (1200, "A"), (1600, "DD"), (1660, "A"), (1810, "A"), (2070, "A")]))
+                                 (1200, "A"), (1600, "DD"), (1660, "A"), (1810, "A")]))
     run(folder, url, extra=["--fast", "--script", str(path), "--frames", "2320", "--window", "1280x960",
                             "--capture", str(folder / "refusal.ppm"), "--capture-sim-frame", "2230"])
     with Image.open(next(folder.glob("refusal*.ppm"))) as shot:
@@ -139,8 +140,12 @@ def refusal(folder, url):
 
 def check_post(folder, post):
     with site(package(args.replay, post), b"", b"", gallery=True, effects=True,
-              first_name="parts.zip", effect_title=post["title"]) as (url, _, _):
-        rows = run(folder / "list", url, {"index": -1})["rows"]
+              first_name="parts.zip", effect_title=post["title"], effect_fighter=args.fighter) as (url, _, _):
+        checklist = run(folder / "list", url, {"index": -1})
+        rows = checklist["rows"]
+        if args.walk and rows[0]["mark"] in ("Refused", "Broken"):
+            if not rows[0]["reason"] or checklist["message"] != rows[0]["reason"] or len(checklist["message"]) > 36:
+                raise RuntimeError(f"Missing initial refusal: {checklist}")
         print(post["id"], post["title"], rows, flush=True)
         if args.refusal and rows[0]["mark"] == "Refused":
             refusal(folder, url)
@@ -149,7 +154,9 @@ def check_post(folder, post):
                 continue
             path = folder / str(i)
             try:
-                result = run(path, url, {"index": i})
+                if args.walk:
+                    run(path / "early", url, {"index": i, "early": True})
+                result = run(path, url, {"index": i, "browse": args.fighter if args.walk else ""})
                 try:
                     print(result["target"], result["part"], flush=True)
                     (path / "installed.json").write_bytes((path / "CosmeticMods/state.json").read_bytes())
@@ -198,6 +205,7 @@ def main():
     parser.add_argument("--cache", type=Path)
     parser.add_argument("--refusal", action="store_true")
     parser.add_argument("--list", action="store_true")
+    parser.add_argument("--walk", action="store_true", help="also check refusal text, early Manage and Browse picks")
     parser.add_argument("--post", type=int, nargs="+")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--live", action="store_true")
@@ -220,7 +228,7 @@ def main():
                 ident = file.stem.split("-")[0]
                 if ident.isdecimal():
                     (args.out / (ident + ".dat")).write_bytes(file.read_bytes())
-        result = run(args.out, url, dict(fighter=args.fighter, live=args.live))
+        result = run(args.out, url, dict(fighter=args.fighter, live=args.live, posts=args.post or []))
         print(len(result["posts"]), "posts,", result["total"], "cards")
         if not result["posts"] or any(not p["files"] or any("error" in f for f in p["files"]) for p in result["posts"]):
             sys.exit("Some downloads failed, see result.json")

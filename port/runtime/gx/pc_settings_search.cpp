@@ -37,7 +37,7 @@ const char* codes_path(std::string_view id) {
 // Presentation only. New rows and alternate placements stay in Advanced until chosen here.
 bool basic_setting(std::string_view id) {
   static constexpr std::string_view ids[] = {
-    "fullscreen", "aspect_ratio", "truewscustomw", "truewscustomh", "window", "scale",
+    "fullscreen", "aspect_ratio", "truewscustomw", "truewscustomh", "window", "scale", "crt_filter",
     "borderart", "borderedge", "open_borders_folder", "videobackgrounds", "open_video_backgrounds",
     "music", "music_muted", "volume", "audio_device",
     "gamelanguage", "unlock_all", "zelda_as_sheik", "results_screen", "onlinedelay",

@@ -288,7 +288,7 @@ int main() {
         production = "\n".join(fixture.extract(day, name) for name in
                                ("mu_ranked_day_schedule", "format_line", "mu_ranked_day_css_line"))
         production += "\n".join(fixture.extract(css, name) for name in
-                                ("set_text", "set_text_fmt", "set_header", "set_ranked_day_status", "text_think"))
+                                ("set_text", "set_text_fmt", "set_text_fit", "set_header", "set_ranked_day_status", "text_think"))
         stubs = r"""
 #include <cassert>
 #include <cstdarg>
@@ -304,9 +304,9 @@ enum { MU_SLP_MM_IDLE, MU_SLP_MM_INITIALIZING, MU_SLP_MM_MATCHMAKING, MU_SLP_MM_
        MU_SLP_MM_CONNECTION_SUCCESS, MU_SLP_MM_ERROR };
 enum { MU_SLP_WINNER_LOST = 0 };
 enum { HSD_PAD_Z, HSD_PAD_B, HSD_PAD_START, HSD_PAD_DPADUP, HSD_PAD_DPADLEFT, HSD_PAD_DPADRIGHT,
-       HSD_PAD_DPADDOWN, HSD_PAD_Y, PLAYING_LINES = 3, PLAYING_LINE_SIZE = 80, PLAYING_FIT = 34,
+       HSD_PAD_DPADDOWN, HSD_PAD_Y, PLAYING_LINES = 3, PLAYING_LINE_SIZE = 80, PLAYING_FIT = 34, PROMPT_FIT = 34,
        SPINNER_TRANSITION_FRAMES = 15, FRAME_MAX = 30 };
-const f32 PLAYING_SIZE = 0.35f, PLAYING_Y = 172.0f, FOUND_NAME_X = 122.0f, PLAYING_NAME_X = 134.0f;
+const f32 PLAYING_SIZE = 0.35f, PROMPT_SIZE = 0.4f, PLAYING_Y = 172.0f, FOUND_NAME_X = 122.0f, PLAYING_NAME_X = 134.0f;
 struct HSD_GObj {};
 struct HSD_JObj {};
 struct HSD_Text { std::string lines[24]; } text;
@@ -333,7 +333,8 @@ long long now = 1713513540;
 long long mu_ranked_day_wall_time() { return now; }
 MuSlippiMenuState* mu_slippi_state() { return &state; }
 int mu_online_p2p_menus() { return 0; }
-int mu_training_queue_can_keep(int, int) { return 0; }
+int can_train;
+int mu_training_queue_can_keep(int, int) { return can_train; }
 int mu_slippi_chat_enabled() { return 1; }
 int mu_slippi_ranked_available() { return 1; }
 int mu_lobby_css_staged() { return 0; }
@@ -408,6 +409,13 @@ int main() {
     show(mode, MU_SLP_MM_IDLE, 0);
     assert(status.empty());
   }
+  // Connected, Y is offered once this player has locked in, as it is during a search.
+  const auto& prompt = text.lines[ST_PRESS_Z];
+  for (can_train = 0; can_train < 2; ++can_train)
+    for (int ready = 0; ready < 2; ++ready) {
+      show(MU_SLP_MODE_DIRECT, MU_SLP_MM_CONNECTION_SUCCESS, ready);
+      assert(prompt == (can_train && ready ? "Hold Z Disconnect   Y Training Mode" : "Hold Z to disconnect"));
+    }
 }
 """)
 

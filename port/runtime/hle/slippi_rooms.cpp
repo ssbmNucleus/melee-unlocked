@@ -83,6 +83,22 @@ bool nickname(const std::string& name) {
          name.find("  ") == std::string::npos;
 }
 
+void tell(uint8_t* reply, const std::string& text) {
+  std::snprintf(reinterpret_cast<char*>(muw_rotation_rx_notice_mut(reply)), MUW_ROTATION_RX_NOTICE_BYTES, "%s", text.c_str());
+}
+
+// What to show the player for a refused request.
+std::string reason(const host::http::Response& r, bool entering) {
+  auto body = json::parse(r.body, nullptr, false);
+  auto code = body.is_object() ? body.value("/error/code"_json_pointer, "") : "";
+  if (r.status == 429) return "Try again in " + std::to_string(std::max(r.retry_after, 1)) + " s";
+  if (code == "closed") return "Rooms are offline";
+  if (!entering) return "Room closed or timed out";
+  if (code == "room_full") return "Room is full";
+  if (code == "wrong_version") return "Host has another version";
+  return code == "join_refused" ? "Wrong or expired code" : "Room service error";
+}
+
 struct Action {
   std::string op;
   json extra = json::object();
@@ -100,23 +116,24 @@ milliseconds backoff(int& failures) {
 }
 
 struct Seat {
-  std::string url, id, me, bearer, code, lineup;
+  std::string url, id, me, bearer, code, lineup, said;
   json entry, pair, started;
   Frame frame{};
   int revision = 0, round = 0, seq = 0, failures = 0;
   bool leaving = false, refresh = false, recover = false, ready = false, taken = false;
-  bool retiring = false, queued = false, sending_ready = false;
+  bool retiring = false, queued = false, sending_ready = false, sitting = false;
   int reverse = 0;
   std::deque<Action> actions;
   Matchmaking::MatchSearchSettings search;
   Clock::time_point due{}, wait{}, polled{};
   milliseconds interval{10000};
-  int64_t deadline = 0;
-  Clock::time_point expires = Clock::time_point::max();
+  int64_t deadline = 0, invite_until = 0, closes_at = 0;
+  Clock::time_point expires = Clock::time_point::max(), renew = expires, closes = expires;
 
   bool mine() const { return pair.size() == 2 && muw_rotation_rx_me(frame.data()) < 2; }
   int phase() const { return muw_rotation_rx_phase(frame.data()); }
-  bool synced() const { return Clock::now() < expires && !refresh && !recover && !leaving && !muw_rotation_rx_error(frame.data()); }
+  bool usable() const { return Clock::now() < expires && !recover && !leaving && !muw_rotation_rx_error(frame.data()); }
+  bool synced() const { return usable() && !refresh; }
 
   void cancel() {
     ready = taken = queued = false;
@@ -174,9 +191,15 @@ struct Seat {
                 phase_name == "playing" ? MU_ROT_PLAY : phase_name == "settling" ? MU_ROT_FINISH : -1;
     require(phase >= 0 && (!phase || fighters.size() == 2));
     muw_rotation_rx_set_phase(b, phase);
-    if (owner == local && !code.empty()) std::memcpy(muw_rotation_rx_invite_mut(b), code.data(), 11);
-    if (!s.at("recent").empty()) {
-      const auto& result = s.at("recent").at(0);
+    // Someone else replaced the code this client created or typed.
+    const int64_t until = s.at("invite_expires_at");
+    if (invite_until && until != invite_until) code.clear();
+    invite_until = until;
+    closes_at = s.at("closes_at");
+    if (!code.empty()) std::memcpy(muw_rotation_rx_invite_mut(b), code.data(), 11);
+    const auto& recent = s.at("recent");
+    if (!recent.empty()) {
+      const auto& result = recent.at(0);
       auto name = [&](const std::string& mid) -> std::string {
         int i = index(mid);
         return i < int(ids.size()) ? members.at(i).at("name").get<std::string>() : "Player";
@@ -188,15 +211,22 @@ struct Seat {
         notice = result.at("rotation") == "both" ? "No contest: pair to back" : "No contest: replay";
       else {
         const std::string won = result.at("winner");
-        if (index(won) < int(ids.size())) muw_rotation_rx_set_last(b, index(won)+1);
-        if (result.at("outcome") == "quit") {
+        const bool here = index(won) < int(ids.size());
+        if (here) muw_rotation_rx_set_last(b, index(won)+1);
+        if (here && result.at("outcome") == "quit") {
           const auto& old = result.at("pair");
           notice = name(old.at(old.at(0) == won ? 1 : 0)) + " left: ";
         }
-        notice += name(won) + " wins";
+        if (here) notice += name(won) + " wins";
       }
-      std::snprintf(reinterpret_cast<char*>(muw_rotation_rx_notice_mut(b)), MUW_ROTATION_RX_NOTICE_BYTES, "%s", notice.c_str());
+      tell(b, notice);
     }
+    const bool in = local < int(line.size());
+    if (this->phase() >= MU_ROT_PLAY && !phase && (recent.empty() || recent.at(0).at("round") != round))
+      said = "Game ended early: not counted";
+    else if (!in && mine() && !this->phase() && !sitting) said = "No Start in time: sitting out";
+    else if (phase || (in && muw_rotation_rx_me(frame.data()) >= muw_rotation_rx_end(frame.data()))) said.clear();
+    if (in) sitting = false;
     if (round != number) {
       actions.clear();
       ready = taken = queued = false;
@@ -255,6 +285,11 @@ struct Seat {
       actions.pop_front();
       return a;
     }
+    // The host always has a code that works, also after taking over a room.
+    if (muw_rotation_rx_me(frame.data()) == muw_rotation_rx_owner(frame.data()) && Clock::now() >= renew) {
+      renew = Clock::time_point::max();
+      return {"renew"};
+    }
     if (ready && !taken && !search.pair.round && phase() == MU_ROT_SELECT) return {"handoff"};
     return {"poll"};
   }
@@ -265,6 +300,7 @@ struct Seat {
     req.allow_loopback_http = fixture();
     req.max_redirects = 0;
     req.max_bytes = 16384;
+    req.keep_error_body = true;
     req.connect_ms = req.resolve_ms = req.send_ms = req.receive_ms = 4000;
     req.headers = {"Content-Type: application/json"};
     req.method = a.op == "seat" ? "DELETE" : "POST";
@@ -291,10 +327,11 @@ struct Seat {
     return req;
   }
 
-  void fail() {
+  void fail(const std::string& why = "Room service error") {
     search = {};
     ready = false;
     muw_rotation_rx_set_error(frame.data(), 1);
+    tell(frame.data(), why);
   }
 
   void received(const Action& a, const host::http::Response& r) {
@@ -305,11 +342,12 @@ struct Seat {
         if (r.status == 429) enter_after = now + seconds(std::max(r.retry_after, 1));
         else if (r.status < 300 || r.status >= 500) {
           wait = enter_after = now + backoff(entry_failures);
+          failures = 1;
           return;
         }
-        return fail();
+        return fail(reason(r, true));
       }
-      if (r.status == 401 || r.status == 404) return fail();
+      if (r.status == 401 || r.status == 404) return fail(reason(r, false));
       if (r.status == 429) {
         wait = now + seconds(std::max(r.retry_after, 1));
         if (a.op != "poll" && a.op != "handoff" && a.op != "resume") actions.push_front(a);
@@ -346,11 +384,16 @@ struct Seat {
       seq = std::max(seq, result.at("last_seq").get<int>());
       recover = false;
     }
-    if (a.op == "create" || a.op == "renew") code = invite(result.at("invite"));
+    if (a.op == "create" || a.op == "renew") {
+      code = invite(result.at("invite"));
+      invite_until = 0;
+    }
     if (a.op == "poll" && result.contains("revision")) require(!refresh && result.at("revision") == revision);
     else if (a.op != "handoff") snapshot(result.at("state"), a.op == "poll" && refresh);
     // Re-anchor on every success, even an unchanged poll. The PC wall clock may be wrong.
     expires = deadline ? now + milliseconds(deadline - server_time) : Clock::time_point::max();
+    closes = now + milliseconds(closes_at - server_time);
+    renew = closes <= now ? Clock::time_point::max() : code.empty() ? now : now + milliseconds(invite_until - server_time);
     if (a.op == "handoff" && now < expires) handoff(result);
     if (a.op == "resume") refresh = true;  // confirm the latest state before retrying an uncertain action
     if (a.op == "ready" && !retiring && mine() && (muw_rotation_rx_ready(frame.data()) & (1 << muw_rotation_rx_me(frame.data()))))
@@ -363,14 +406,18 @@ struct Seat {
 
   void press(unsigned op, int value) {
     if (op == MU_ROT_CANCEL) return cancel();
-    if (!synced() && op != MU_ROT_RESULT && op != MU_ROT_START) return;
+    // A press while only catching up waits for that poll. A new round drops it.
+    if (!usable() && op != MU_ROT_RESULT && op != MU_ROT_START) return;
     if (actions.size() >= 12) return;
     auto b = frame.data();
     unsigned local = muw_rotation_rx_me(b);
     bool owner = local == muw_rotation_rx_owner(b);
     if (op == MU_ROT_READY && !sending_ready && mine() && !phase() && !ready && actions.empty() && !retiring) {
       queued = true;
-    } else if (op == MU_ROT_WATCH && local < muw_rotation_rx_end(b)) actions.push_back({"sit_out"});
+    } else if (op == MU_ROT_WATCH && local < muw_rotation_rx_end(b)) {
+      sitting = true;
+      actions.push_back({"sit_out"});
+    }
     else if (op == MU_ROT_LINE && local >= muw_rotation_rx_end(b)) actions.push_back({"rejoin"});
     else if (owner && op == MU_ROT_RENEW) actions.push_back({"renew"});
     else if (owner && !phase() && (op == MU_ROT_RULE || op == MU_ROT_LENGTH))
@@ -450,7 +497,14 @@ void command(const uint8_t* p, std::vector<uint8_t>& reply, bool released) {
   if (entering) close();
   std::lock_guard lock(mutex);
   reply.assign(MUW_ROTATION_RX_SIZE, 0);
+  auto refuse = [&](const std::string& why) {
+    muw_rotation_rx_set_error(reply.data(), 1);
+    tell(reply.data(), why);
+  };
+  const auto now = Clock::now();
   if (entering) {
+    if (now < enter_after)
+      return refuse("Try again in " + std::to_string(ceil<seconds>(enter_after - now).count()) + " s");
     std::string own, name;
     if (fixture()) {
       own = "TEST#" + std::to_string(Matchmaking::local_peer.local_port);
@@ -458,8 +512,8 @@ void command(const uint8_t* p, std::vector<uint8_t>& reply, bool released) {
     } else if (online::local_identity(&own, nullptr)) {
       name = online::local_nickname();
     }
+    if (own.empty()) return refuse("Log in to Slippi first");
     try {
-      require(Clock::now() >= enter_after);
       target(own);
       auto seat = std::make_shared<Seat>();
       seat->url = online::config().rotation_url;
@@ -467,13 +521,13 @@ void command(const uint8_t* p, std::vector<uint8_t>& reply, bool released) {
       if (!nickname(name)) name = "Player" + std::to_string(std::random_device{}() % 10000);
       seat->entry = {{"request_id", request_id()}, {"connect_code", own}, {"name", name}, {"build", "retail"}, {"version", MELEE_PORT_VERSION}};
       if (op == MU_ROT_JOIN)
-        seat->entry["invite"] = invite(std::string(reinterpret_cast<const char*>(muw_rotation_tx_invite(p)), 11));
+        seat->entry["invite"] = seat->code = invite(std::string(reinterpret_cast<const char*>(muw_rotation_tx_invite(p)), 11));
       if (!worker.joinable()) { stopping = false; worker = std::thread(run); }
       seats.push_back(seat);
       current = seat;
-    } catch (...) { muw_rotation_rx_set_error(reply.data(), 1); return; }
+    } catch (...) { return refuse("Wrong or expired code"); }
   }
-  if (!current) { muw_rotation_rx_set_error(reply.data(), 1); return; }
+  if (!current) return refuse("Room closed or timed out");
   auto& s = *current;
   if (op != MU_ROT_POLL && !entering && muw_rotation_tx_round(p) == s.round)
     s.press(op, muw_rotation_tx_value(p));
@@ -483,6 +537,17 @@ void command(const uint8_t* p, std::vector<uint8_t>& reply, bool released) {
     wake.notify_one();
   }
   std::copy(s.frame.begin(), s.frame.end(), reply.begin());
+  if (!muw_rotation_rx_error(reply.data())) {
+    // Answer Start at once, before the service does.
+    if (s.queued || s.sending_ready || (!s.actions.empty() && s.actions.front().op == "ready"))
+      muw_rotation_rx_set_ready(reply.data(), muw_rotation_rx_ready(reply.data()) | 1 << muw_rotation_rx_me(reply.data()));
+    if (s.failures) tell(reply.data(), "No answer: trying again");
+    else if (s.closes < now + minutes(5))
+      tell(reply.data(), "Room closes in " + std::to_string(std::max<int64_t>(0, ceil<minutes>(s.closes - now).count())) + " min");
+    else if (!s.said.empty()) tell(reply.data(), s.said);
+    if (!s.phase() && s.pair.size() == 2 && s.expires > now && s.expires < now + minutes(4))
+      muw_rotation_rx_set_left(reply.data(), unsigned(ceil<seconds>(s.expires - now).count()));
+  }
   if (s.synced() && s.search.pair.round) muw_rotation_rx_set_handoff(reply.data(), 1);
   if (s.retiring) muw_rotation_rx_set_phase(reply.data(), MU_ROT_IDLE);
   if (op != MU_ROT_POLL) wake.notify_one();

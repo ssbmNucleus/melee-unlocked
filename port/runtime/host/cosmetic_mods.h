@@ -126,22 +126,32 @@ struct EffectFile {
 struct EffectPart {
   enum Component { Color = 1, Texture = 2, Model = 4 };
   std::string target, name, character, reason;
-  std::vector<uint8_t> bytes;  // retail DAT with only this part changed
+  std::vector<uint8_t> bytes;  // retail DAT with only this part changed, a fixed Shine image or compiled mesh batches
   unsigned components = 0;
   bool broken = false;
   EffectOrigin origin;
+  std::string variant;  // pack label for alternatives to the same part
 };
 bool read_effect_files(const std::string& path, std::vector<EffectFile>* files, std::string* error);
 std::vector<EffectPart> inspect_effect_parts(const EffectFile& file);
 ImportResult install_effect_parts(const std::string& title, const std::vector<EffectPart>& parts);
 
 // Index 0 is Everyone (ownerless archives). Indices 1 through 4 are controller ports.
+// Online occupies the unused zero record of fighter files on disk. Keep
+// player zero reserved for Everyone in the public API.
+inline constexpr unsigned kEffectOnline = 5;
 struct EffectPick {
   std::string color, texture, model;
   bool operator==(const EffectPick& b) const {
     return color == b.color && texture == b.texture && model == b.model;
   }
 };
+// Gallery samples use the same checked bytes and delivery routes as a match.
+struct EffectSample {
+  uint32_t rgb = 0x929bad;  // neutral for geometry without color
+  bool shareable = false;
+};
+EffectSample effect_sample(const std::string& id, std::vector<uint8_t>* preview = nullptr);
 bool effect_is_shared(const std::string& target);
 EffectPick effect_pick(const std::string& target, const std::string& part, unsigned player);
 bool set_effect_pick(const std::string& target, const std::string& part, unsigned player,
@@ -612,7 +622,7 @@ std::string online_reason_short(const std::string& detail);
 // *extra_colour (when given): the color the file was made for when it is an extra color ("Yx"; the
 // bytes are then its Default slot's, testing::inspect_costume), else "".
 bool costume_file(const std::string& asset_id, std::vector<uint8_t>* bytes, std::string* thumbnail_path,
-                  bool* read_failed = nullptr, std::string* extra_colour = nullptr);
+                  bool* read_failed = nullptr, std::string* extra_colour = nullptr, std::string* problem = nullptr);
 std::string costume_thumbnail_path(const std::string& asset_id);
 // The extra color an installed costume was made for ("Yx": its roots, as published, name a color its
 // fighter has no file for, and its target is that fighter's Default slot), else "". An extra color

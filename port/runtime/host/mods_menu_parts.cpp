@@ -31,6 +31,7 @@ void load_parts() {
     picker.offer = std::move(offer);
     picker.loading = false;
     picker.message = picker.offer.error;
+    if (picker.message.empty() && !picker.offer.rows.empty()) picker.message = picker.offer.rows.front().reason;
     if (picker.offer.rows.empty() && picker.message.empty()) picker.message = "No changed parts.";
   });
 }
@@ -100,9 +101,12 @@ bool parts_change_locked(int op, int row) {
   std::vector<size_t> chosen;
   for (size_t i = 0; i < picker.offer.rows.size(); ++i)
     if (picker.offer.rows[i].checked) chosen.push_back(i);
-  if (chosen.empty()) return false;
+  if (chosen.empty()) {
+    picker.message = "Check a part before installing.";
+    return false;
+  }
   picker.installing = true;
-  picker.message.clear();
+  picker.message = "Installing checked parts...";
   queue_parts([install = picker.offer.install, visit = picker.visit, chosen = std::move(chosen)] {
     std::string error;
     const bool ok = !g_blocked.load() && install(chosen, &error);

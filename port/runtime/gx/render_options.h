@@ -100,6 +100,10 @@ struct RenderOptions {
   // (if/ifnametag.c; host.cpp apply_player_tags_always).
   int player_tags_always = 0;
   bool arcade_look = false;
+  // The CRT look (crt_shader.h): 0 off, 1 studio monitor, 2 home television. Renderers read the live
+  // value, which the settings watcher changes while the game runs.
+  int crt_filter = 0;
+  static std::atomic<int>& live_crt_filter() { static std::atomic<int> value{0}; return value; }
   // "Shield colours": per port 0 for the port's own, else 0x1000000 | RGB; and the player's own colour in
   // online matches, which Melee Unlocked opponents are sent too. Display only.
   uint32_t shield_color[4] = {0, 0, 0, 0};

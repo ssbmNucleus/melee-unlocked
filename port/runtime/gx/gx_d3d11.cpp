@@ -41,6 +41,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -58,6 +59,7 @@
 #include "slippi_host.h"
 #include "gx_shader.h"
 #include "d3d_fallback_shader.h"
+#include "crt_shader.h"
 #include "present_shader.h"
 #include "gx_texture.h"
 #include "texture_cache_lru.h"
@@ -481,7 +483,8 @@ class D3D11Backend : public Backend {
   void execute_copy(const EfbCopy& copy);
   void present_efb(const EfbCopy& copy);
   void clear_efb(const EfbCopy& copy);
-  void blit(ID3D11ShaderResourceView* src, const PresentConstants& constants);
+  void blit(ID3D11ShaderResourceView* src, const PresentConstants& constants, ID3D11PixelShader* shader = nullptr);
+  ID3D11PixelShader* crt_shader();
   void capture_backbuffer();
   void write_capture(const std::string& path, uint64_t sequence);
   void flush_captures();
@@ -526,6 +529,7 @@ class D3D11Backend : public Backend {
   ComPtr<ID3D11InputLayout> layout_;
   ComPtr<ID3D11VertexShader> blit_vs_, clear_vs_;
   ComPtr<ID3D11PixelShader> blit_ps_, clear_ps_;
+  std::shared_future<ComPtr<ID3D11PixelShader>> crt_ps_;
   ComPtr<ID3D11Buffer> blit_cb_, clear_cb_;
   ComPtr<ID3D11SamplerState> blit_sampler_;
   ComPtr<ID3D11BlendState> opaque_blend_;
@@ -1632,7 +1636,7 @@ void D3D11Backend::execute_copy(const EfbCopy& c) {
 
 // One full-screen triangle through the shared blit shader. The caller has already set
 // the render target, viewport and scissor.
-void D3D11Backend::blit(ID3D11ShaderResourceView* src, const PresentConstants& constants) {
+void D3D11Backend::blit(ID3D11ShaderResourceView* src, const PresentConstants& constants, ID3D11PixelShader* shader) {
   D3D11_MAPPED_SUBRESOURCE m{};
   if (FAILED(context_->Map(blit_cb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return;
   std::memcpy(m.pData, &constants, sizeof constants);
@@ -1642,7 +1646,7 @@ void D3D11Backend::blit(ID3D11ShaderResourceView* src, const PresentConstants& c
   context_->IASetInputLayout(nullptr);
   context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
   context_->VSSetShader(blit_vs_.Get(), nullptr, 0);
-  context_->PSSetShader(blit_ps_.Get(), nullptr, 0);
+  context_->PSSetShader(shader ? shader : blit_ps_.Get(), nullptr, 0);
   context_->VSSetConstantBuffers(0, 1, &buffer);
   context_->PSSetConstantBuffers(0, 1, &buffer);
   context_->PSSetShaderResources(0, 1, &src);
@@ -1653,6 +1657,20 @@ void D3D11Backend::blit(ID3D11ShaderResourceView* src, const PresentConstants& c
   context_->Draw(3, 0);
   reset_bound();
   context_->IASetInputLayout(layout_.Get());
+}
+
+// The CRT look's shader, or null while its thread still compiles it (see the Vulkan renderer).
+ID3D11PixelShader* D3D11Backend::crt_shader() {
+  if (!crt_ps_.valid())
+    crt_ps_ = std::async(std::launch::async, [device = device_] {
+      ComPtr<ID3DBlob> code, err;
+      ComPtr<ID3D11PixelShader> shader;
+      if (FAILED(D3DCompile(kCrtShader, strlen(kCrtShader), nullptr, nullptr, nullptr, "PS", "ps_5_0", 0, 0, &code, &err)) ||
+          FAILED(device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &shader)))
+        host::log("d3d11: the CRT look is unavailable (%s)", err ? (const char*)err->GetBufferPointer() : "shader creation failed");
+      return shader;
+    }).share();
+  return crt_ps_.wait_for(std::chrono::seconds(0)) == std::future_status::ready ? crt_ps_.get().Get() : nullptr;
 }
 
 void D3D11Backend::present_efb(const EfbCopy& c) {
@@ -1697,15 +1715,21 @@ void D3D11Backend::present_efb(const EfbCopy& c) {
   if (vh > wh) { vh = wh; vw = wh * aspect; }
   D3D11_VIEWPORT vp{(ww - vw) * 0.5f, (wh - vh) * 0.5f, vw, vh, 0, 1};
   D3D11_RECT sc{0, 0, client_w_, client_h_};
-  context_->RSSetViewports(1, &vp);
-  context_->RSSetScissorRects(1, &sc);
   PresentConstants constants{{(float)c.src_w / EFB_WIDTH, (float)c.src_h / EFB_HEIGHT,
                               (float)c.src_x / EFB_WIDTH, (float)c.src_y / EFB_HEIGHT},
                              {1.0f / std::max((float)efb_w_, 1.0f), 1.0f / std::max((float)efb_h_, 1.0f)}};
   // Averaging box when the rendered image is larger than the output (see the D3D12 backend).
   constants.taps[0] = (float)std::clamp((int)std::lround((double)c.src_w * scale_ / std::max(vw, 1.0f)), 1, 4);
   constants.taps[1] = (float)std::clamp((int)std::lround((double)c.src_h * scale_ / std::max(vh, 1.0f)), 1, 4);
-  blit(efb_srv_.Get(), constants);
+  const int look = RenderOptions::live_crt_filter().load(std::memory_order_relaxed);
+  ID3D11PixelShader* crt = look ? crt_shader() : nullptr;
+  if (crt) {
+    vp.TopLeftX = std::floor(vp.TopLeftX); vp.TopLeftY = std::floor(vp.TopLeftY);
+    constants = crt_constants(look, constants, (float)c.src_h, vw, vh);
+  }
+  context_->RSSetViewports(1, &vp);
+  context_->RSSetScissorRects(1, &sc);
+  blit(efb_srv_.Get(), constants, crt);
 #ifdef GX_PC_SETTINGS
   if (settings_ui_) { settings_ui_->draw(); reset_bound(); context_->IASetInputLayout(layout_.Get()); }
 #endif

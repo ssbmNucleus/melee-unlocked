@@ -3,6 +3,8 @@
 
 #include "effect_slots.h"
 #include "mods_menu_internal.h"
+#include "../abi/mu_effect_grid.h"
+#include <set>
 
 namespace host::mods_menu {
 namespace menu_internal {
@@ -58,7 +60,10 @@ std::string file_label(const std::string& target) {
   return target;
 }
 
-// What the lists show of one file: its moves and their effects now, and the installed effects' names.
+struct FxRow {
+  std::string name, right, slot, id;
+};
+
 struct FxView {
   bool ok = false;
   std::string target, error;
@@ -70,18 +75,17 @@ FxView make_view(const std::string& target) {
   FxView v;
   v.target = target;
   v.ok = host::cosmetics::effect_slots_of(target, &v.slots, &v.error);
-  for (const auto& a : host::cosmetics::assets())
-    if (a.kind == "effect_visual" && a.available) v.names[a.id] = a.name;
+  for (const auto& a : host::cosmetics::assets()) {
+    if (a.kind != "effect_visual" || !a.available) continue;
+    v.names[a.id] = a.name;
+  }
   return v;
 }
 
-// Browse: 0 the fighters (g_picking) or a fighter's posts; 1 a fighter's moves; 2 a move's effects.
-// Manage: 0 the fighters with effects; 1 a fighter's moves; 3 every effect installed (Manage's cards).
-enum Level { kFxNone, kFxMoves, kFxSources, kFxInstalled, kFxPlayers, kFxParts, kFxFolders, kFxCreate, kFxLayers, kFxPaint };
+enum Level { kFxNone, kFxGrid, kFxMoves, kFxInstalled, kFxParts, kFxFolders, kFxCreate, kFxLayers, kFxPaint };
 int g_level = kFxNone;
-int g_move = 0;            // the moves' row chosen (0 "All effects")
 int g_start = 0;           // the row the next list built starts on
-bool g_from_more = false;  // Browse: the posts were opened by "Get more": B is the move's effects again
+bool g_from_more = false;
 int g_busy = 0;            // changes on their way (the install queue)
 unsigned g_player = 0;
 std::string g_pick_error;
@@ -108,11 +112,6 @@ std::string all_source(const FxView& v) {
   return mixed || standard ? "Mixed" : name_of(v, one);
 }
 
-struct FxRow {
-  std::string name, right, slot, id;
-  bool more = false;
-};
-
 // "Move - Source" in a row's 39 characters: a long source cut at its end ("Shared effects - American
 // Falcon..."), so the move stays whole (row_name would cut the middle, the dash with it).
 std::string move_and_source(const std::string& move, const std::string& source) {
@@ -133,15 +132,16 @@ struct PartChoice {
   std::vector<std::string> choices;
 };
 
-std::vector<PartChoice> player_parts(const std::string& target, unsigned player) {
+// Common and menu effects still have a single Everyone choice.
+std::vector<PartChoice> shared_parts(const std::string& target) {
   using namespace host::cosmetics;
   std::map<std::string, std::vector<AssetInfo>> parts;
   for (const auto& asset : assets())
     if (asset.target_path == target && !asset.effect_part.empty()) parts[asset.effect_part].push_back(asset);
   std::vector<PartChoice> rows;
   for (const auto& [name, installed] : parts) {
-    const auto pick = effect_pick(target, name, player);
-    const std::string& id = !pick.color.empty() ? pick.color : !pick.texture.empty() ? pick.texture : pick.model;
+    const auto pick = effect_pick(target, name, 0);
+    const auto& id = !pick.color.empty() ? pick.color : !pick.texture.empty() ? pick.texture : pick.model;
     PartChoice part;
     part.row.slot = name;
     part.row.id = id;
@@ -169,19 +169,11 @@ std::vector<FxRow> move_rows(const FxView& v) {
                                                          : name_of(v, s.source_id);
     rows.push_back({move_and_source(s.name, source), s.choices.empty() ? "" : things(kEffects, (int)s.choices.size()), s.name, ""});
   }
-  // Fighter items use per-player picks in Manage. Browse offers only Get more
-  // for these rows, so it never writes them into the shared Ef archive.
-  if (g_mode == 0 && g_filter > 0 && g_filter < (int)characters().size()) {
-    const auto own = article_file(g_filter);
-    for (const auto& [file, move] : editor_moves)
-      if (file == own) rows.push_back({move, "Per player", move, ""});
-  }
   return rows;
 }
 
-// A move's effects: each installed one that changes it ("In use" on the one it shows), "Standard",
-// "Get more" (Browse). "All effects": every installed effect of the file.
-std::vector<FxRow> source_rows(const FxView& v, int move, bool more) {
+// Legacy whole-file effects cycle through installed sources and Standard.
+std::vector<FxRow> source_rows(const FxView& v, int move) {
   std::vector<FxRow> rows;
   if (!v.ok) return rows;
   const auto& all = host::cosmetics::effect_slots::kAllSlots;
@@ -204,12 +196,6 @@ std::vector<FxRow> source_rows(const FxView& v, int move, bool more) {
       if (v.names.count(id)) rows.push_back({name_of(v, id), !whole && s.source_id == id ? "In use" : "", s.name, id});
     rows.push_back({"Standard", !whole && s.source_id.empty() ? "In use" : "", s.name, ""});
   }
-  if (more) {
-    FxRow get;
-    get.name = "Get more";
-    get.more = true;
-    rows.push_back(std::move(get));
-  }
   return rows;
 }
 
@@ -218,6 +204,7 @@ std::vector<std::string> files_installed() {
   std::vector<std::pair<int, std::string>> found;
   for (const auto& a : host::cosmetics::assets()) {
     if (a.kind != "effect_visual") continue;
+    if (!a.effect_part.empty() && !host::cosmetics::effect_is_shared(a.target_path)) continue;
     bool known = !a.effect_part.empty();
     int order = 100;
     for (size_t i = 1; i < characters().size(); ++i)
@@ -242,12 +229,14 @@ int effects_of_file(const std::string& target) {
 }
 
 // A change of one move (or "All effects") on the install queue: the file composed again, then published.
-void queue_set_locked(const std::string& target, const std::string& slot, const std::string& id) {
+void queue_set_locked(const std::string& target, const std::string& slot, const std::string& id, int player = -1) {
   Job job;
   job.kind = Job::kEffectSet;
+  job.fx_player = player;
   job.key = target;
   job.fx_slot = slot;
   job.card.asset_id = id;
+  g_pick_error.clear();
   ++g_busy;
   queue_install_locked(std::move(job));
 }
@@ -277,6 +266,207 @@ void rows_of(std::vector<uint8_t>& reply, const std::vector<FxRow>& rows, int fi
 }  // namespace
 
 namespace slots = host::cosmetics::effect_slots;
+namespace fx = host::cosmetics;
+struct Option {
+  std::string id, title;
+  FxCell cell{};
+};
+struct Move {
+  std::string target, name;
+  std::vector<Option> options{{"", "Standard"}};
+  int picks[FX_COLUMNS]{};
+};
+static struct {
+  std::vector<int> order;
+  std::vector<Move> moves;
+  int fighter, move, column, first, choice;
+  bool empty, editing, manage;
+  unsigned revision;
+} grid;
+
+static bool belongs(const fx::AssetInfo& a, int f) {
+  return !a.effect_part.empty() && (a.target_path == file_of_filter(f) || a.target_path == article_file(f) ||
+         (a.target_path == "PlNn.dat" && file_of_filter(f) == "EfIcData.dat"));
+}
+
+template<size_t N> static void label(char (&out)[N], const std::string& name) {
+  const auto text = drawable(name, N - 1);
+  std::copy(text.begin(), text.end(), out);
+}
+
+static void open_grid(int fighter) {
+  const auto catalog = fx::assets();
+  grid.order.clear();
+  for (int f : roster_filters()) if (f) grid.order.push_back(f);
+  std::vector<int> installed(characters().size());
+  for (int f : grid.order)
+    for (const auto& a : catalog) if (belongs(a, f)) ++installed[f];
+  std::stable_sort(grid.order.begin(), grid.order.end(), [&](int a, int b) { return installed[a] > installed[b]; });
+  if (!fighter) fighter = grid.order.front();
+  grid.fighter = fighter;
+  grid.move = grid.first = 0;
+  grid.empty = true;
+  grid.editing = false;
+  grid.moves.clear();
+  const auto bank = file_of_filter(fighter), own = article_file(fighter);
+  const auto add = [&](const std::string& file, const std::string& name) -> Move& {
+    for (auto& m : grid.moves) if (m.target == file && m.name == name) return m;
+    return grid.moves.emplace_back(Move{file, name});
+  };
+  for (const auto& [file, name] : editor_moves) if (file == own) add(file, name);
+  for (const auto& name : slots::table_slots(bank)) add(bank, name);
+  for (const auto& a : catalog) {
+    if (!belongs(a, fighter)) continue;
+    auto& m = add(a.target_path, a.effect_part);
+    if (!a.available) continue;
+    grid.empty = false;
+    Option o{a.id, a.name};
+    auto short_name = drawable(a.name, 160);
+    const auto prefix = characters()[fighter] + " " + m.name + " ";
+    if (short_name.rfind(prefix, 0) == 0) short_name = m.name.substr(m.name.rfind(' ') + 1) + "-" + short_name.substr(prefix.size());
+    short_name.resize(std::min(short_name.find(' '), short_name.size()));
+    label(o.cell.label, short_name.empty() ? m.name : short_name);
+    const auto sample = fx::effect_sample(a.id);
+    for (int i = 0; i < 3; ++i) o.cell.rgb[i] = uint8_t(sample.rgb >> (16 - i * 8));
+    o.cell.shareable = sample.shareable;
+    m.options.push_back(std::move(o));
+  }
+  // A move can have a bank and an article. Don't show an empty duplicate.
+  std::set<std::string> filled;
+  for (const auto& m : grid.moves) if (m.options.size() > 1) filled.insert(m.name);
+  auto& rows = grid.moves;
+  rows.erase(std::remove_if(rows.begin(), rows.end(), [&](const auto& m) {
+    return m.options.size() == 1 && filled.count(m.name);
+  }), rows.end());
+  std::stable_partition(rows.begin(), rows.end(), [](const auto& m) { return m.options.size() > 1; });
+  if (rows.empty()) add(own, "All effects");
+  for (auto& m : rows) {
+    for (int c = 0; c < FX_COLUMNS; ++c) {
+      const auto pick = fx::effect_pick(m.target, m.name, c + 1);
+      for (int j = 1; j < int(m.options.size()); ++j) {
+        const auto& id = m.options[j].id;
+        if (id == pick.color || id == pick.texture || id == pick.model) m.picks[c] = j;
+      }
+    }
+    m.options.push_back({"", "Get more"});
+  }
+  ++grid.revision;
+  g_filter = g_last_fighter = fighter;
+  g_picking = true;
+  g_level = kFxGrid;
+}
+
+static int selected(const Move& m, int c) {
+  return grid.editing && &m == &grid.moves[grid.move] && c == grid.column ? grid.choice : m.picks[c];
+}
+
+static int grid_action(int action) {
+  auto& m = grid.moves[grid.move];
+  const int n = int(m.options.size());
+  if (action == FX_CANCEL) {
+    if (grid.editing) grid.editing = false;
+    else if (grid.manage) return 0;
+    else g_level = kFxNone;
+  } else if (!grid.editing && action == FX_MANAGE) {
+    g_mode = 1;
+    g_files = files_installed();
+    g_level = kFxNone;
+    g_start = int(g_files.size());
+  } else if (!grid.editing && (action == FX_PREV || action == FX_NEXT)) {
+    const auto& order = grid.order;
+    const int at = int(std::find(order.begin(), order.end(), grid.fighter) - order.begin());
+    const int count = int(order.size());
+    open_grid(order[(at + count + (action == FX_NEXT ? 1 : -1)) % count]);
+  } else if (action == FX_CHOOSE && (grid.empty || (grid.editing && grid.choice == n - 1))) {
+    grid.editing = false;
+    g_mode = 0;
+    g_level = kFxNone;
+    g_picking = false;
+    g_from_more = true;
+    g_page = g_pack = g_pack_page = 0;
+    g_more = -1;
+    host::log("mods menu: get more for %s", characters()[g_filter].c_str());
+  } else if (grid.empty) return 0;
+  else if (action == FX_CHOOSE && !grid.editing) {
+    grid.editing = true;
+    grid.choice = m.picks[grid.column];
+  } else if (action == FX_CHOOSE || (action == FX_RESET && !grid.editing)) {
+    const int choice = action == FX_RESET ? 0 : grid.choice;
+    if (g_blocked.load() || g_busy) return 0;
+    if (m.options.size() > 2) {
+      queue_set_locked(m.target, m.name, m.options[choice].id, grid.column + 1);
+      m.picks[grid.column] = choice;
+    }
+    grid.editing = false;
+  } else if (action == FX_LEFT || action == FX_RIGHT) {
+    const int d = action == FX_LEFT ? -1 : 1;
+    if (grid.editing) grid.choice = (grid.choice + d + n) % n;
+    else grid.column = (grid.column + d + FX_COLUMNS) % FX_COLUMNS;
+  } else if (!grid.editing && (action == FX_UP || action == FX_DOWN)) {
+    const int count = int(grid.moves.size());
+    grid.move = (grid.move + count + (action == FX_UP ? -1 : 1)) % count;
+  } else return 0;
+  return 1;
+}
+
+static int words(const std::string& text) {
+  return int(!text.empty()) + int(std::count(text.begin(), text.end(), ' '));
+}
+
+static void grid_picture(std::vector<uint8_t>& reply) {
+  FxGrid out{};
+  label(out.fighter, fighter_label(characters()[grid.fighter]));
+  const auto& focus = grid.moves[grid.move];
+  const int pick = selected(focus, grid.column);
+  label(out.title, grid.empty ? "Get more" : focus.options[pick].title);
+  out.empty = grid.empty;
+  out.column = uint8_t(grid.column);
+  out.more = grid.empty || pick + 1 == int(focus.options.size());
+  out.editing = grid.editing;
+  out.beam = focus.name == "Laser" || focus.name == "Blaster model";
+  // Keep the active row visible even with a full set of five picks per move.
+  const int total = int(grid.moves.size());
+  int budget = (grid.empty ? 18 - 6 : grid.editing ? 38 - 6 : 42 - 8) - 5 - words(out.fighter) - std::min<int>(FX_TITLE_WORDS, words(out.title));
+  grid.first = std::clamp(grid.first, std::max(0, grid.move - FX_ROWS + 1), grid.move);
+  for (;;) {
+    int left = budget;
+    out.count = 0;
+    for (int i = grid.first; i < total && out.count < FX_ROWS; ++i) {
+      const auto& m = grid.moves[i];
+      FxLine line{};
+      const bool duplicate = std::any_of(grid.moves.begin(), grid.moves.end(), [&](const auto& other) {
+        return other.name == m.name && other.target != m.target;
+      });
+      label(line.name, duplicate && m.target.rfind("Ef", 0) == 0 ? m.name + " FX" : m.name);
+      left -= words(line.name);
+      for (int c = 0; c < FX_COLUMNS; ++c) {
+        line.cells[c] = m.options[selected(m, c)].cell;
+        if (*line.cells[c].label) --left;
+      }
+      if (left < 0 && out.count) break;
+      out.lines[out.count++] = line;
+    }
+    if (grid.first + out.count > grid.move) break;
+    ++grid.first;
+  }
+  out.row = uint8_t(grid.move - grid.first);
+  out.above = grid.first > 0;
+  out.below = grid.first + out.count < total;
+  if (grid.editing) {
+    const int n = int(focus.options.size());
+    const int first = std::clamp(pick - FX_SWATCHES / 2, 0, std::max(0, n - FX_SWATCHES));
+    out.choice = uint8_t(pick - first);
+    for (int i = first; i < n && out.options < FX_SWATCHES; ++i) {
+      auto& chip = out.swatches[out.options++];
+      chip = focus.options[i].cell;
+      if (i == n - 1) chip.label[0] = '+';
+    }
+  }
+  const auto* data = reinterpret_cast<const uint8_t*>(&out);
+  reply.assign(data, data + sizeof(out));
+}
+
+
 struct EffectFolder {
   std::string name, message;
   std::vector<size_t> indices;  // Original ColorDraft choices, including those shared by two fighters.
@@ -326,11 +516,27 @@ static slots::ColorDraft draft;
 static int visible_layers() { return std::min(per_page, int(draft.layers.size()) - page); }
 
 bool effect_preview_locked(int row, std::vector<uint8_t>& reply) {
-  if (g_category != kEffects || g_mode != 1 || (g_level != kFxPaint && g_level != kFxLayers) ||
-      draft.bytes.empty()) return false;
+  if (g_category != kEffects) return false;
+  const bool overview = g_level == kFxGrid;
+  if (overview && row == FX_GRID_PICTURE) { grid_picture(reply); return true; }
+  if (overview && row == 0) {
+    const auto& m = grid.moves[grid.move];
+    const auto& option = m.options[selected(m, grid.column)];
+    const auto move = m.name == "Blaster model" ? "Laser" : m.name == "Falco Phantasm" ? "Fox Illusion" : m.name;
+    auto it = std::find(editor_moves.begin(), editor_moves.end(), std::make_pair(m.target, move));
+    // Article variants of a bank move can still play the plain move.
+    if (it == editor_moves.end())
+      it = std::find(editor_moves.begin(), editor_moves.end(), std::make_pair(file_of_filter(grid.fighter), move));
+    if (it == editor_moves.end()) return false;
+    draft = slots::ColorDraft::open(it - editor_moves.begin());
+    if (draft.target == m.target && draft.name == m.name && !option.id.empty()) fx::effect_sample(option.id, &draft.bytes);
+    solo = false;
+    selected_layer = shade = 0;
+  } else if (!overview && g_level != kFxPaint && g_level != kFxLayers) return false;
+  if (draft.bytes.empty()) return false;
   if (row == 1 && !solo) {
     Card card;
-    card.character = folders[folder].name;
+    card.character = overview ? characters()[grid.fighter] : folders[folder].name;
     return draft.actor(fighter_file_code(card), reply);
   }
   if (row == 2 && !solo) return draft.common_bank(reply);
@@ -344,7 +550,7 @@ bool effect_preview_locked(int row, std::vector<uint8_t>& reply) {
   // Swatches below a part, or four chips beside each row of the parts list.
   const bool list = g_level == kFxLayers;
   const size_t first = shade / 16 * 16;
-  const size_t n = list ? visible_layers() * 4 : std::min<size_t>(16, layer.colors.size() - first);
+  const size_t n = overview ? 0 : list ? visible_layers() * 4 : std::min<size_t>(16, layer.colors.size() - first);
   reply.push_back(uint8_t(n));
   reply.push_back(list ? 255 : uint8_t(shade - first));
   for (size_t i = 0; i < n; ++i) {
@@ -421,11 +627,16 @@ static void save_draft() {
 }
 
 // The level-markers the game reads (head's title; mu_mods_category_effects.c).
-constexpr const char* kTitleMoves = "moves";
-constexpr const char* kTitleSources = "sources";
 constexpr const char* kTitleFiles = "files";
 constexpr const char* kTitleCycle = "cycle";
 constexpr const char* kTitleInstalled = "All installed";
+
+// The player can leave the checklist before its worker finishes.
+void effects_installed_locked() {
+  if (g_category != kEffects) return;
+  if (g_mode == 1 && g_level == kFxNone) g_files = files_installed();
+  if (g_level == kFxGrid) open_grid(grid.empty && grid.manage ? 0 : grid.fighter);
+}
 
 bool effects_open_locked() {
   folders.clear();
@@ -435,96 +646,36 @@ bool effects_open_locked() {
   g_pick_error.clear();
   if (g_category != kEffects) return false;
   editor_moves = slots::ColorDraft::choices();
-  if (g_mode != 1) return false;
-  // Manage: the fighters with effects installed first.
-  g_picking = true;
-  g_files = files_installed();
-  host::log("mods menu: Manage, Effects, %zu fighter file(s) with effects", g_files.size());
+  grid = {};
+  grid.manage = g_mode == 1;
+  if (!grid.manage) return false;
+  open_grid(0);
   return true;
 }
 
 int effects_change_locked(int op, int row) {
   if (g_category != kEffects) return -1;
+  if (g_level == kFxGrid) return op == 10 ? grid_action(FX_CANCEL) : op == 9 && grid_action(row);
   if (g_mode == 0) {
-    if (g_picking && g_level == kFxNone) {
-      // A fighter: its moves, when its effects have them (else its posts, as before).
-      const auto& order = roster_filters();
-      if (op != 9 || row < 0 || row >= (int)order.size()) return -1;
-      const std::string target = file_of_filter(order[(size_t)row]);
-      if (target.empty()) return -1;
-      FxView v = make_view(target);
-      if (!v.ok || v.slots.slots.empty()) {
-        host::log("mods menu: %s: no moves (%s): its posts", target.c_str(), v.error.c_str());
-        return -1;
-      }
-      g_filter = g_last_fighter = order[(size_t)row];
-      g_view = std::move(v);
-      g_level = kFxMoves;
-      g_start = 0;
-      host::log("mods menu: fighter %s: the moves of %s (%zu)", characters()[(size_t)g_filter].c_str(), target.c_str(),
-                g_view.slots.slots.size());
+    if (g_picking && op == 9 && row > 0 && row < int(roster_filters().size())) {
+      open_grid(roster_filters()[row]);
       return 1;
     }
-    if (g_picking && g_level == kFxMoves) {
-      if (op == 10) {
-        g_level = kFxNone;   // the fighters, on this one
-        host::log("mods menu: back to the fighters");
-        return 1;
-      }
-      const auto rows = move_rows(g_view);
-      if (op != 9 || row < 0 || row >= (int)rows.size()) return 0;
-      g_move = row;
-      g_level = kFxSources;
-      g_start = 0;
-      const auto sources = source_rows(g_view, g_move, true);
-      for (size_t i = 0; i < sources.size(); ++i)
-        if (sources[i].right == "In use") g_start = (int)i;
-      const auto target = (size_t)row > g_view.slots.slots.size() ? article_file(g_filter) : g_view.target;
-      host::log("mods menu: move \"%s\" of %s", rows[(size_t)row].slot.c_str(), target.c_str());
-      return 1;
-    }
-    if (g_picking && g_level == kFxSources) {
-      if (op == 10) {
-        g_level = kFxMoves;
-        g_start = g_move;
-        return 1;
-      }
-      const auto rows = source_rows(g_view, g_move, true);
-      if (op != 9 || row < 0 || row >= (int)rows.size()) return 0;
-      const FxRow& r = rows[(size_t)row];
-      g_start = row;
-      if (r.more) {
-        // The fighter's posts (as before); B comes back here.
-        g_picking = false;
-        g_level = kFxNone;
-        g_from_more = true;
-        g_page = 0;
-        g_more = -1;
-        g_pack = 0;
-        g_pack_page = 0;
-        host::log("mods menu: get more for %s", characters()[(size_t)g_filter].c_str());
-        return 1;
-      }
-      if (g_blocked.load() || g_busy > 0 || r.right == "In use") return 0;
-      host::log("mods menu: %s of %s: %s", r.slot.c_str(), g_view.target.c_str(), r.id.empty() ? "Standard" : name_of(g_view, r.id).c_str());
-      queue_set_locked(g_view.target, r.slot, r.id);
-      return 1;
-    }
-    if (!g_picking && g_from_more && op == 10 && g_pack == 0) {
-      // B in the posts "Get more" opened: the move's effects again (the ones installed since among them),
-      // unless L and R went to another fighter's file.
+    if (g_from_more && !g_pack && op == 10) {
       g_from_more = false;
-      if (lower(file_of_filter(g_filter)) != lower(g_view.target)) return -1;
-      g_view = make_view(g_view.target);
-      g_picking = true;
-      g_level = g_view.ok ? kFxSources : kFxNone;
       g_query.clear();
       g_query_id = 0;
-      g_start = std::max(0, (int)source_rows(g_view, g_move, true).size() - 1);
-      host::log("mods menu: back to the effects of a move");
+      if (!g_filter && !grid.manage) return -1;
+      g_mode = grid.manage;
+      open_grid(g_filter ? g_filter : grid.fighter);
       return 1;
     }
     return -1;
+  }
+  if (g_level == kFxNone && op == 10) {
+    g_mode = grid.manage;
+    open_grid(grid.fighter);
+    return 1;
   }
   // Manage.
   if (g_level == kFxNone) {
@@ -546,11 +697,11 @@ int effects_change_locked(int op, int row) {
       return 1;
     }
     const auto& target = g_files[(size_t)row];
-    g_player = host::cosmetics::effect_is_shared(target) ? 0 : 1;
-    if (!player_parts(target, g_player).empty()) {
+    g_player = 0;
+    if (fx::effect_is_shared(target) && !shared_parts(target).empty()) {
       g_view = {};
       g_view.target = target;
-      g_level = g_player ? kFxPlayers : kFxParts;
+      g_level = kFxParts;
       g_start = 0;
       g_pick_error.clear();
       return 1;
@@ -642,11 +793,6 @@ int effects_change_locked(int op, int row) {
     return 1;
   }
   if (op == 10) {
-    if (g_level == kFxParts && g_player) {
-      g_level = kFxPlayers;
-      g_start = int(g_player) - 1;
-      return 1;
-    }
     const bool installed = g_level == kFxInstalled;
     const std::string was = !installed && g_level != kFxFolders ? g_view.target : std::string();
     g_level = kFxNone;
@@ -658,39 +804,23 @@ int effects_change_locked(int op, int row) {
     return 1;
   }
   if (g_level == kFxInstalled) return op == 2 || op == 3 ? 0 : -1;
-  if (g_level == kFxPlayers) {
-    if (op != 9 || row < 0 || row >= 4) return 0;
-    g_player = unsigned(row + 1);
-    g_level = kFxParts;
-    g_start = 0;
-    g_pick_error.clear();
-    return 1;
-  }
   if (g_level == kFxParts) {
     if (op != 9 || row < 0 || g_blocked.load() || g_busy > 0) return 0;
-    const auto parts = player_parts(g_view.target, g_player);
+    const auto parts = shared_parts(g_view.target);
     if (row >= (int)parts.size()) return 0;
     const auto& part = parts[(size_t)row];
     auto next = std::find(part.choices.begin(), part.choices.end(), part.row.id);
     if (next == part.choices.end() || ++next == part.choices.end()) next = part.choices.begin();
     if (*next == part.row.id) return 0;
-    Job job;
-    job.kind = Job::kEffectSet;
-    job.fx_player = int(g_player);
-    job.key = g_view.target;
-    job.fx_slot = part.row.slot;
-    job.card.asset_id = *next;
     g_start = row;
-    g_pick_error.clear();
-    ++g_busy;
-    queue_install_locked(std::move(job));
+    queue_set_locked(g_view.target, part.row.slot, *next, int(g_player));
     return 1;
   }
   // A fighter's moves: A steps a move to its next effect, then Standard, then its first again.
   const auto rows = move_rows(g_view);
   if (op != 9 || row < 0 || row >= (int)rows.size() || g_blocked.load() || g_busy > 0) return 0;
   const FxRow& r = rows[(size_t)row];
-  const auto sources = source_rows(g_view, row, false);
+  const auto sources = source_rows(g_view, row);
   if (sources.size() < 2) return 0;   // Standard alone: nothing to step to
   size_t now = sources.size();
   for (size_t i = 0; i < sources.size(); ++i)
@@ -706,24 +836,14 @@ int effects_change_locked(int op, int row) {
 bool effects_list_locked(int first, int count, std::vector<uint8_t>& reply) {
   if (g_category != kEffects) return false;
   const std::string busy = g_busy > 0 ? "Changing..." : "";
-  if (g_mode == 0) {
-    if (!g_picking || g_level == kFxNone) return false;   // the fighters, a fighter's posts: as before
-    const std::string fighter = g_filter > 0 && g_filter < (int)characters().size() ? characters()[(size_t)g_filter] : "";
-    if (g_level == kFxMoves) {
-      const auto rows = move_rows(g_view);
-      head_of(reply, kReady, (int)rows.size(), g_start, 1 | 4, fighter_label(fighter),
-              bar_words(fighter_label(fighter), !busy.empty() ? busy : "Choose a move"), kTitleMoves);
-      rows_of(reply, rows, first, count);
-      return true;
-    }
-    const auto moves = move_rows(g_view);
-    const auto rows = source_rows(g_view, g_move, true);
-    const std::string move = g_move > 0 && g_move < (int)moves.size() ? moves[(size_t)g_move].slot : "All effects";
-    head_of(reply, kReady, (int)rows.size(), g_start, 1 | 4, move,
-            bar_words(move, !busy.empty() ? busy : "Choose its effect"), kTitleSources);
-    rows_of(reply, rows, first, count);
+  if (g_level == kFxGrid) {
+    write_gallery_list_head(reply, kReady, 10, 0, grid.revision, 5, characters()[grid.fighter], busy,
+                            grid.manage ? "grid" : "browse-grid");
+    for (int i = std::max(first, 0); i < first + count && i < 10; ++i)
+      write_gallery_list_row(reply, i < int(grid.moves.size()) ? grid.moves[i].name : "", "", 0);
     return true;
   }
+  if (g_mode == 0) return false;
   if (g_level == kFxNone) {
     std::vector<FxRow> rows;
     int all = 0;
@@ -738,7 +858,7 @@ bool effects_list_locked(int first, int count, std::vector<uint8_t>& reply) {
         ++all;
     rows.push_back({"Create effect", "New"});
     rows.push_back({"All installed", std::to_string(all), "", ""});
-    head_of(reply, kReady, (int)rows.size(), g_start, 1, "", "Choose or create an effect",
+    head_of(reply, kReady, (int)rows.size(), g_start, 5, "", "Manage",
             kTitleFiles);
     rows_of(reply, rows, first, count);
     return true;
@@ -773,7 +893,7 @@ bool effects_list_locked(int first, int count, std::vector<uint8_t>& reply) {
                           row_counted(int(part.colors.size()), "color")});
         }
         hint = draft.layers.size() <= per_page ? "A: Part   L R: All colors" :
-               "A: Part   L R: Page " + std::to_string(page / per_page + 1) + " of " +
+               "A: Part   L R: Colors or page " + std::to_string(page / per_page + 1) + " of " +
                std::to_string((draft.layers.size() + per_page - 1) / per_page);
       } else if (l.colors.empty()) {
         static constexpr const char* passes[] = {"Standard", "Solid", "Blended", "Cutout"};
@@ -804,16 +924,11 @@ bool effects_list_locked(int first, int count, std::vector<uint8_t>& reply) {
     rows_of(reply, rows, first, count);
     return true;
   }
-  if (g_level == kFxPlayers || g_level == kFxParts) {
+  if (g_level == kFxParts) {
     std::vector<FxRow> rows;
-    if (g_level == kFxPlayers)
-      for (unsigned player = 1; player <= 4; ++player) rows.push_back({player_name(player), "", "", ""});
-    else
-      for (auto& part : player_parts(g_view.target, g_player)) rows.push_back(std::move(part.row));
-    const bool players = g_level == kFxPlayers;
-    const std::string message = players ? "Choose a player" : player_name(g_player) + " - A: Change";
-    head_of(reply, kReady, (int)rows.size(), g_start, 1 | 4, file_label(g_view.target),
-            !busy.empty() ? busy : !g_pick_error.empty() ? g_pick_error : message, players ? "players" : kTitleCycle);
+    for (auto& part : shared_parts(g_view.target)) rows.push_back(std::move(part.row));
+    head_of(reply, kReady, int(rows.size()), g_start, 5, file_label(g_view.target),
+            !busy.empty() ? busy : !g_pick_error.empty() ? g_pick_error : "Everyone - A: Change", kTitleCycle);
     rows_of(reply, rows, first, count);
     return true;
   }
@@ -847,6 +962,18 @@ void run_effect_job(const Job& job) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (ok) g_republish.emplace_back(target, FileKind::Effect);
     else g_pick_error = error;
+    if (job.fx_player >= 1 && g_category == kEffects && g_level == kFxGrid) {
+      // L/R may have rebuilt the grid while this write was pending.
+      for (auto& m : grid.moves) {
+        if (m.target != target || m.name != job.fx_slot) continue;
+        if (!ok) { open_grid(grid.fighter); break; }
+        for (int j = 0; j + 1 < int(m.options.size()); ++j)
+          if (m.options[j].id == job.card.asset_id && m.picks[job.fx_player - 1] != j) {
+            m.picks[job.fx_player - 1] = j;
+            ++grid.revision;
+          }
+      }
+    }
     --g_busy;
     return;
   }

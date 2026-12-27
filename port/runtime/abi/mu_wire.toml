@@ -492,7 +492,7 @@ fields = [
   { name = "streak", type = "u16", at = 15 },
 ]
 [command.MU_CMD_ROTATION.reply]
-size = 209
+size = 210
 fields = [
   { name = "local_code", type = "u16", at = 0 },
   { name = "revision", type = "u32", at = 2 },
@@ -514,6 +514,7 @@ fields = [
   { name = "notice", type = "bytes", size = 32, at = 164, doc = "Server result, including names of departed players" },
   { name = "invite", type = "bytes", size = 12, at = 196 },
   { name = "handoff", type = "u8", at = 208 },
+  { name = "left", type = "u8", at = 209, doc = "Seconds left to press Start, zero for no clock" },
 ]
 
 [command.MU_CMD_LOBBY]

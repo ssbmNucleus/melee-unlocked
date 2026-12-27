@@ -1,5 +1,7 @@
-/* Training Mode CE shares the ordinary Slippi search and hands back to the online CSS. */
+/* Training Mode CE shares the ordinary Slippi search, or a connection that is already up, and hands
+ * back to the online CSS. */
 #include "mu_slippi_stage_select.h"
+#include "mu_rotation.h"
 #include <dolphin/os.h>
 #include <dolphin/vi.h>
 #include <melee/gm/gm_1601.h>
@@ -14,6 +16,7 @@
 #include <mu_commands.h>
 #include <mu_native.h>
 #include <mu_lobby_list.h>
+#include <mu_slippi_chat.h>
 #include <mu_training_queue.h>
 #include <mu_tmce_ess.h>
 #include <string.h>
@@ -24,9 +27,13 @@ enum { CLOSED, PICK_MODE, PICK_CODE };
 
 static const char* const modes[] = { "Ranked", "Unranked", "Direct", "Teams", "Party" };
 
-/* Scene-independent search state. The actual ticket and connection always belong to the host. */
+/* Scene-independent search state. The actual ticket and connection always belong to the host.
+ * `connected`: Training was opened locked in on the select screen of a live connection, not from a search. */
 static struct {
     int active, handoff, mode, port, kept_pick, fighter, color, nametag;
+    int connected, took_zelda;
+    u32 left_with;          /* buttons down when Training ended that have not come up since */
+    char opponent[32];
     unsigned found_at, failed_at;
     char reason[SEARCH_REASON_SIZE];
     int menu, mode_row, glyph, length;
@@ -80,18 +87,24 @@ static int takes_code(int mode)
 int mu_training_queue_can_keep(int mode, int connection)
 {
     if (!mu_tmce_available() || mu_online_p2p_menus() || !mode_supported(mode) ||
-        connection < MU_SLP_MM_INITIALIZING || connection > MU_SLP_MM_OPPONENT_CONNECTING)
+        connection < MU_SLP_MM_INITIALIZING || connection > MU_SLP_MM_CONNECTION_SUCCESS)
         return 0;
-    return 1;
+    return connection != MU_SLP_MM_CONNECTION_SUCCESS || !mu_rotation_round;
 }
 
-int mu_training_queue_keep(int mode, char* reason, unsigned reason_size)
+int mu_training_queue_keep(int mode, const char* opponent, char* reason, unsigned reason_size)
 {
     if (ask(MU_TRAINING_QUEUE_KEEP, reason, reason_size) != 1) return 0;
     queue.active = 1;
+    queue.connected = opponent != NULL;
+    if (opponent) {
+        /* Teams connects several players, and its summary names only some of them. */
+        snprintf(queue.opponent, sizeof queue.opponent, "%.31s",
+                 mode == MU_SLP_MODE_TEAMS ? "your lobby" : opponent[0] ? opponent : "your opponent");
+    }
     queue.mode = mode;
     queue.port = gm_801677F0();
-    queue.failed_at = 0;
+    queue.failed_at = queue.found_at = 0;
     mu_practice_request_major(GM_MENU);
     return 1;
 }
@@ -108,7 +121,7 @@ void mu_training_queue_save_pick(int fighter, int color, int nametag)
 
 static void clear_search(void)
 {
-    queue.active = queue.handoff = queue.kept_pick = 0;
+    queue.active = queue.connected = queue.handoff = queue.kept_pick = 0;
     queue.found_at = 0;
 }
 
@@ -125,8 +138,14 @@ void mu_training_queue_begin_major(int mode)
     if (mode == GM_HANYU_CSS && queue.handoff) {
         MuSlippiMenuState* slp = mu_slippi_state();
         slp->mode = queue.mode;
-        slp->is_winner = MU_SLP_WINNER_NULL;
-        slp->chose_stage = MU_SLP_STAGE_UNSET;
+        if (queue.connected) {
+            /* The drill and its recording have ended, so the session can be online again. Who won
+             * the last game and the stage choice still owed belong to this same opponent. */
+            ask(MU_TRAINING_QUEUE_RESUME, NULL, 0);
+        } else {
+            slp->is_winner = MU_SLP_WINNER_NULL;
+            slp->chose_stage = MU_SLP_STAGE_UNSET;
+        }
         slp->callback = 0;
         slp->code_entry = 0;
         gm_801677E8(queue.port);
@@ -135,6 +154,7 @@ void mu_training_queue_begin_major(int mode)
             ev->x2 = queue.fighter;
             ev->x3 = queue.color;
             ev->nametag = queue.nametag;
+            queue.took_zelda = queue.connected && queue.fighter == CKind_Zelda;
         }
         clear_search();
     } else if (mode != GM_EVENT && mode != GM_MENU) {
@@ -142,9 +162,36 @@ void mu_training_queue_begin_major(int mode)
     }
 }
 
+/* The select screen's holds. A button that was down when Training ended may still be down when the
+ * select screen opens, and holding Z there disconnects: it counts again once it has come up. */
+unsigned mu_training_queue_new_holds(unsigned held)
+{
+    queue.left_with &= held;
+    return held & ~queue.left_with;
+}
+
+/* Once: this select screen opens with the Zelda its player left with. The shared icon would start on
+ * Sheik again and drop that pick. */
+int mu_training_queue_took_zelda(void)
+{
+    const int took = queue.took_zelda;
+    queue.took_zelda = 0;
+    return took;
+}
+
+/* The next chat message from another player, or 0. */
+int mu_training_queue_next_chat(int* player_index)
+{
+    char player[2];
+    const int message_id = ask(MU_TRAINING_QUEUE_CHAT, player, sizeof player);
+    *player_index = (unsigned char) player[0];
+    return message_id;
+}
+
 void mu_training_queue_begin_scene(void)
 {
     text = NULL;  /* the SIS scene teardown owns the old canvas and text */
+    mu_slippi_training_chat_begin(-1, 0.0f, 0.0f);
     memset(lines, 0, sizeof lines);
     chord_label_port = -1;
     queue.menu = CLOSED;
@@ -199,6 +246,9 @@ static void set_lines(const char* title, const char* detail, const char* help)
         canvas = HSD_SisLib_803A611C(0, NULL, 9, 0x14, 0, 0xF, 0, 0x13);
         text = HSD_SisLib_803A6754(0, canvas);
         if (!text) return;
+        /* Chat goes over the right half of the list, or at the left under these lines and the drill's timer. */
+        if (queue.connected)
+            mu_slippi_training_chat_begin(canvas, major == GM_MENU ? 322.0f : 0.0f, major == GM_MENU ? 139.0f : 88.0f);
         text->font_size.x = text->font_size.y = above_header ? 0.40f : 0.64f;
         text->default_kerning = text->default_alignment = 1;
         if (above_header) {
@@ -383,10 +433,12 @@ static void pick_search(u32 buttons, u32 direction)
 }
 
 /* The list reads Back from any pad. On the frame a match first arrives, a Back already pressed
- * still belongs to the list. In later frames consume it before the retail menu reads the pads. */
+ * still belongs to the list. In later frames consume it before the retail menu reads the pads.
+ * Back in the OSD toggles only returns to the list. */
 static int list_back_before_notice(void)
 {
     int i, back = 0;
+    if (mn_804A04F0.cur_menu != MENU_KIND_EVENT) return 0;
     for (i = 0; i < 4; ++i) {
         HSD_PadStatus* pad = &HSD_PadMasterStatus[i];
         if (queue.found_at) mask_pad(pad, HSD_PAD_B);
@@ -394,6 +446,66 @@ static int list_back_before_notice(void)
             back = 1;
     }
     return back;
+}
+
+/* Ends the drill or leaves its list for the online select. begin_major finishes the handoff. */
+static void return_to_select(int major)
+{
+    queue.handoff = 1;
+    queue.left_with = ~0u;   /* whatever is still down when the select screen first looks */
+    if (major == GM_EVENT && gm_GetCurrentSceneIndex() == 1)
+        fn_8016CF4C(-1, OUTCOME_NO_CONTEST);
+    mu_practice_request_major(GM_HANYU_CSS);
+}
+
+static void search_failed(unsigned now)
+{
+    cancel_search();
+    queue.failed_at = now;
+    lbAudioAx_80024030(3);
+    show_failure();
+}
+
+/* Connected and locked in before Training opened: once the others lock in too, it returns by itself and the
+ * match starts. The player can go back sooner, still locked in, and no way out disconnects. */
+static void connected_frame(HSD_PadStatus* pad, int port, int major, int event_list, int back, unsigned now)
+{
+    const int state = ask(MU_TRAINING_QUEUE_POLL, queue.reason, sizeof queue.reason);
+    const int ready = state == MU_TRAINING_QUEUE_OPPONENT_READY;
+    char status[64], help[96];
+    if (!ready && state != MU_SLP_MM_CONNECTION_SUCCESS) {
+        search_failed(now);
+        return;
+    }
+    if (queue.kept_pick && queue.mode == MU_SLP_MODE_TEAMS) mu_lobby_css_frame(MU_SLP_MM_CONNECTION_SUCCESS);
+    if (back) {
+        consume_pad(pad, HSD_PAD_Z);
+        lbAudioAx_80024030(0);
+    }
+    /* The list keeps its B and plays its own sound. A B taken from it while held would be a new press
+     * on the select screen, where it lifts the coin. */
+    if (back || (event_list && list_back_before_notice())) {
+        return_to_select(major);
+        return;
+    }
+    if (!ready) {
+        queue.found_at = 0;   /* also when one of them has to pick again */
+        snprintf(status, sizeof status, "Connected to %s", queue.opponent);
+        snprintf(help, sizeof help, "%s  Back to %s", search_button_label(port, event_list), queue.opponent);
+    } else {
+        if (!queue.found_at) {
+            queue.found_at = now;
+            lbAudioAx_80024030(1);
+            OSReport("training queue: opponent locked in during major %d, scene %d\n", major, gm_GetCurrentSceneIndex());
+        } else if (now - queue.found_at >= NOTICE_FRAMES) {
+            return_to_select(major);
+            return;
+        }
+        snprintf(status, sizeof status, "%s is ready", queue.mode == MU_SLP_MODE_TEAMS ? "Everyone" : queue.opponent);
+        strcpy(help, "Starting the match");
+    }
+    set_lines(status, help, "");
+    mu_slippi_training_chat_take();
 }
 
 static int queue_shortcut(const HSD_PadStatus* pad, int event_list)
@@ -409,15 +521,20 @@ static int queue_shortcut(const HSD_PadStatus* pad, int event_list)
 void mu_training_queue_frame(void)
 {
     const int major = gm_GetCurrentGameMode();
-    const int event_list = major == GM_MENU && mn_804A04F0.cur_menu == MENU_KIND_EVENT;
+    /* L in the list opens TM-CE's OSD toggles, and B or START there goes back to the list. */
+    const int osd_toggles = major == GM_MENU && mn_804A04F0.cur_menu == MENU_KIND_RULES_STAGE &&
+                            mn_804A04F0.entering_menu >= 2;
+    const int event_list = osd_toggles || (major == GM_MENU && mn_804A04F0.cur_menu == MENU_KIND_EVENT);
     HSD_PadStatus* pad;
     int port, chord;
     unsigned now;
     char help[96];
 
     if (major != GM_MENU && major != GM_EVENT) return;
+    mu_slippi_training_chat_frame();
     if ((!event_list && major != GM_EVENT) || !mu_tmce_active()) {
-        if (queue.active) cancel_search();
+        if (queue.active && queue.connected) return_to_select(major);
+        else if (queue.active) cancel_search();
         if (text) set_lines("", "", "");
         return;
     }
@@ -430,6 +547,10 @@ void mu_training_queue_frame(void)
     if (queue.menu == CLOSED && held_by_menu) consume_pad(pad, held_by_menu);
     chord = queue_shortcut(pad, event_list);
 
+    if (queue.connected) {
+        connected_frame(pad, port, major, event_list, chord, now);
+        return;
+    }
     if (queue.active) {
         int state;
         if (!queue.found_at && chord) {
@@ -446,10 +567,7 @@ void mu_training_queue_frame(void)
             /* Claim the connection before ending the drill or committing a major change. */
             state = ask(MU_TRAINING_QUEUE_RESUME, queue.reason, sizeof queue.reason);
             if (state == MU_SLP_MM_CONNECTION_SUCCESS) {
-                queue.handoff = 1;
-                if (major == GM_EVENT && gm_GetCurrentSceneIndex() == 1)
-                    fn_8016CF4C(-1, OUTCOME_NO_CONTEST);
-                mu_practice_request_major(GM_HANYU_CSS);
+                return_to_select(major);
                 return;
             }
         }
@@ -463,10 +581,7 @@ void mu_training_queue_frame(void)
             }
             set_lines("Match found!", "Returning to Character Select", "");
         } else if (state <= MU_SLP_MM_IDLE || state == MU_SLP_MM_ERROR) {
-            cancel_search();
-            queue.failed_at = now;
-            lbAudioAx_80024030(3);
-            show_failure();
+            search_failed(now);
         } else {
             char status[64];
             snprintf(status, sizeof status, "Searching for a %s match", modes[queue.mode]);
@@ -477,6 +592,10 @@ void mu_training_queue_frame(void)
     }
     if (queue.failed_at && now - queue.failed_at < SEARCH_ERROR_FRAMES) {
         show_failure();
+        return;
+    }
+    if (osd_toggles) {
+        if (text) set_lines("", "", "");
         return;
     }
     if (mu_online_p2p_menus() || !mu_slippi_menus_enabled()) return;

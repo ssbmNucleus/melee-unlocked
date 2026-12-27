@@ -154,6 +154,7 @@ ExitCode configure_replay_frames(StartupOptions& opt) {
   gfx.subframe = gx::SubFrameMode::AuthoredInterpolate;
   gx::RenderOptions::live_slippi_spectator() = false;
   gx::RenderOptions::live_clean_replays() = true;
+  gx::RenderOptions::live_crt_filter() = 0;   // a recording keeps the plain picture
   host::options.fast = true;
   host::options.frames = 0;
   host::options.volume = 0;

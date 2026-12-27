@@ -55,6 +55,13 @@ add_custom_command(OUTPUT "${moltenvk_framework}" "${CMAKE_CURRENT_BINARY_DIR}/M
 add_custom_target(mac_moltenvk DEPENDS "${moltenvk_framework}" "${CMAKE_CURRENT_BINARY_DIR}/MoltenVK/LICENSE")
 add_dependencies(melee_source mac_moltenvk)
 
+add_executable(port_moltenvk_settings_test moltenvk_settings_test.cpp)
+target_include_directories(port_moltenvk_settings_test PRIVATE ../runtime/gx ../third_party/vulkan-headers/include)
+target_compile_features(port_moltenvk_settings_test PRIVATE cxx_std_17)
+add_dependencies(port_moltenvk_settings_test mac_moltenvk)
+add_test(NAME port_moltenvk_settings COMMAND port_moltenvk_settings_test "${moltenvk_framework}")
+set_tests_properties(port_moltenvk_settings PROPERTIES LABELS quick TIMEOUT 30)
+
 add_custom_target(mac_game_files ALL
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different
     "${game_build}/melee_game.so" "${game_build}/melee_game.snapexcl" "$<TARGET_FILE_DIR:melee_source>"

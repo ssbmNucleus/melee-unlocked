@@ -1,6 +1,7 @@
 // Fighters installed beside the game, for a disc that has no m-ex table of its own (roster.h).
 
 #include "roster.h"
+#include "texture_pixels.h"
 #include "dat_check.h"
 #include "host_events.h"
 #include "host_log.h"
@@ -448,25 +449,6 @@ std::vector<uint8_t> placeholder(int width, int height) {
       const bool edge = x < 2 || y < 2 || x >= width - 2 || y >= height - 2;
       uint8_t* p = &out[((size_t)y * width + x) * 4];
       p[0] = edge ? 150 : 52; p[1] = edge ? 150 : 56; p[2] = edge ? 160 : 68; p[3] = 255;
-    }
-  return out;
-}
-
-// RGBA pixels as the console's RGBA8 texture: 4x4 blocks, each its 16 alpha and red bytes, then its
-// 16 green and blue bytes. The width and height are multiples of 4.
-std::vector<uint8_t> gx_rgba8(const std::vector<uint8_t>& px, int width, int height) {
-  std::vector<uint8_t> out;
-  out.reserve(px.size());
-  for (int by = 0; by < height; by += 4)
-    for (int bx = 0; bx < width; bx += 4) {
-      for (int i = 0; i < 16; ++i) {
-        const uint8_t* p = &px[((size_t)(by + i / 4) * width + bx + i % 4) * 4];
-        out.push_back(p[3]); out.push_back(p[0]);
-      }
-      for (int i = 0; i < 16; ++i) {
-        const uint8_t* p = &px[((size_t)(by + i / 4) * width + bx + i % 4) * 4];
-        out.push_back(p[1]); out.push_back(p[2]);
-      }
     }
   return out;
 }

@@ -8,17 +8,11 @@
 // fighter is handed the skin's file in place of that costume's (served_for below; the game's half is
 // sourceport/game/shim/mu_css_skins.c and mu_port_costume.c).
 //
-// What a port is handed online is the skin's served form (costume_served_form.h): its meshes,
-// materials and textures on the retail skeleton bit for bit, so a match plays the same with or without
-// skins. Only the peer form (costume_served_form.h wearer_form, by own_skin_policy, which is
-// peer_skin_policy: any rest pose replaced, the other skeleton checks strict; what an opponent's machine
-// builds from the same file, so a skin that passes it is announced). A skin it refuses is offline only:
-// online its slot plays the retail costume it was made for, on both machines (the log says why, and the
-// Mods menu's list says "Offline only", plays_online below). So online a skin is shown on both machines
-// on a skeleton bit-equal to retail, or on neither. Offline (owner, 2026-11-24) the port is handed
-// costume_offline_form: the strict form when the skin passes it, else the skin as installed, its own
-// bones and all, whenever the game can load it; a skin that fails that cannot be picked. The forms are
-// cached for recently tried skins, per retail slot and mode.
+// Only skins that pass the peer rule (own_skin_policy == peer_skin_policy) are announced.
+// They use retail bones and rest poses. Otherwise both machines play retail online.
+// Offline, costume_offline_form tries the strict form, then the installed model if safe.
+// Character select skips a skin without an offline form, even on the online screen.
+// Manage distinguishes that refusal from a skin that works offline only.
 //
 // Pictures: the skin's own portrait (csp.png kept at install) for the select screen, 136x188, and
 // its stock icon (stc.png, or the card's stock_url) for the match HUD and the results, 24x24, both
@@ -88,11 +82,12 @@ std::shared_ptr<const std::vector<uint8_t>> served_for(int port, const std::stri
 // skin for a two-file pick, when it has one that passes.
 std::string online_announce(int character, int costume, std::string* partner_asset);
 
-// Whether the installed skin `asset_id` has an online form for `slot` (its own slot, "PlMrNr.dat"),
-// the form its slot plays online; its verdict is kept for Manage. False: offline only (*why: the
-// reason), or no such skin.
-bool plays_online(const std::string& asset_id, const std::string& slot, std::string* why,
-                  bool* read_failed = nullptr);
+// Manage uses the same forms as character select. Never cache a transient read failure.
+struct Playability {
+  enum Status { Online, OfflineOnly, Unavailable, ReadFailed, Project } status;
+  std::string reason;
+};
+Playability playability(const std::string& asset_id, const std::string& slot);
 
 // A slot's picture as a console RGBA8 texture: what 1 the portrait (136x188), 2 the stock icon
 // (24x24). Empty when it has none. A project picture may be pending on the costume worker.

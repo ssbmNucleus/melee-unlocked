@@ -179,8 +179,8 @@ Built build(const std::string& asset, const std::string& slot, bool online, uint
   Built b;
   std::vector<uint8_t> retail, dat;
   std::string thumbnail, why;
-  if (!host::cosmetics::costume_file(asset, &dat, &thumbnail, &b.read_failed, &b.extra_colour) || dat.empty()) {
-    b.reason = "its file cannot be read";
+  if (!host::cosmetics::costume_file(asset, &dat, &thumbnail, &b.read_failed, &b.extra_colour, &why) || dat.empty()) {
+    b.reason = why.empty() ? "its file cannot be read" : why;
   } else if (!project && !b.extra_colour.empty() && !default_slot(slot)) {
     // An extra color plays in its Default slot only (owner, 2026-11-30): any other color played (a
     // Teams color) is the retail costume, as on an opponent's machine (costume_served_form).
@@ -206,9 +206,9 @@ Built build(const std::string& asset, const std::string& slot, bool online, uint
   else if (project && !b.bytes)
     host::log("project costumes: %s for %s refused: %s", asset.c_str(), slot.c_str(), b.reason.c_str());
   else if (online && !b.bytes)
-    host::log("costume slots: %s for %s: offline only; online the slot plays the retail costume for both players (%s)",
+    host::log("costume slots: %s for %s: online the slot plays the retail costume for both players (%s)",
               asset.c_str(), slot.c_str(), b.reason.c_str());
-  else if (b.bytes)
+  else
     host::log("costume slots: %s for %s (%s): %s%s", asset.c_str(), slot.c_str(), online ? "online" : "offline",
               b.bytes ? "ready, " : "refused: ", b.reason.c_str());
   std::lock_guard<std::mutex> lock(g_cache_mutex);
@@ -661,12 +661,22 @@ std::string online_announce(int character, int costume, std::string* partner_ass
   return g_online.asset_id;
 }
 
-bool plays_online(const std::string& asset_id, const std::string& slot, std::string* why, bool* read_failed) {
-  why->clear();
-  if (asset_id.empty() || slot.empty()) return false;
-  // Manage needs only the verdict. The generation changes on repair, even for the same asset id.
-  using Verdict = std::pair<bool, std::string>;
-  static std::map<std::pair<std::string, std::string>, Verdict> verdicts;
+// A skin problem must fit the install line as well as the Manage description.
+// A missing retail reference says nothing about the download itself.
+static std::string skin_problem(const std::string& why) {
+  if (why.rfind("no retail reference:", 0) == 0) return {};
+  if (why.find("GX draws up to 1024") != std::string::npos) return "Texture exceeds 1024 pixels.";
+  if (why.find("image's data runs past") != std::string::npos) return "Incomplete texture.";
+  if (why.find("joints, fewer") != std::string::npos) return "Missing bones.";
+  if (why.find("meshes; a fighter") != std::string::npos) return "Too many model parts.";
+  if (why.find("hash no longer matches") != std::string::npos) return "File changed. Reinstall it.";
+  return "Invalid costume file.";
+}
+
+Playability playability(const std::string& asset_id, const std::string& slot) {
+  if (host::cosmetics::is_project_costume(asset_id)) return {Playability::Project, {}};
+  // Keep just the verdict across visits. A repair changes the generation even for the same id.
+  static std::map<std::pair<std::string, std::string>, Playability> verdicts;
   static uint32_t verdict_generation = 0;
   const uint32_t generation = host::cosmetics::catalog_generation();
   const auto key = std::make_pair(asset_id, lower(slot));
@@ -676,17 +686,20 @@ bool plays_online(const std::string& asset_id, const std::string& slot, std::str
       verdicts.clear();
       verdict_generation = generation;
     }
-    if (const auto found = verdicts.find(key); found != verdicts.end()) {
-      *why = found->second.second;
-      return found->second.first;
-    }
+    if (const auto found = verdicts.find(key); found != verdicts.end()) return found->second;
   }
-  const Built b = build(asset_id, slot, true, generation);
-  if (!b.bytes) *why = b.reason;
-  if (read_failed) *read_failed = b.read_failed;
+  const Built online = build(asset_id, slot, true, generation);
+  if (online.read_failed) return {Playability::ReadFailed, online.reason};
+  Playability result{Playability::Online, {}};
+  if (!online.bytes) {
+    const Built offline = build(asset_id, slot, false, generation);
+    if (offline.read_failed) return {Playability::ReadFailed, offline.reason};
+    result = offline.bytes ? Playability{Playability::OfflineOnly, online.reason}
+                           : Playability{Playability::Unavailable, skin_problem(offline.reason)};
+  }
   std::lock_guard<std::mutex> lock(g_cache_mutex);
-  if (!b.read_failed && verdict_generation == generation) verdicts.emplace(key, Verdict{b.bytes != nullptr, *why});
-  return b.bytes != nullptr;
+  if (verdict_generation == generation) verdicts.emplace(key, result);
+  return result;
 }
 
 Bytes picture(int character, int index, int what, uint32_t generation, size_t offset, bool* stale, bool* pending) {

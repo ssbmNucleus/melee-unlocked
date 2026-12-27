@@ -368,6 +368,7 @@ void run_install(const Card& card, int batch, const Post& post) {
             result.ok ? (result.already ? "already installed" : "installed") : "failed: ",
             result.ok ? "" : result.message.c_str());
   std::vector<Card> previews;
+  std::string unavailable;
   if (result.ok && !done.empty()) {
     // What Manage shows offline, and (the download_url route) the card's own pictures.
     std::vector<std::string> assets;
@@ -401,6 +402,9 @@ void run_install(const Card& card, int batch, const Post& post) {
       preview.local_picture = a->preview_path;
       preview.local_stock = a->stock_path;
       if (card.kind == "character_costume" && file == card.file_id) {
+        const auto check = host::costume_slots::playability(asset, a->target_path);
+        if (check.status == host::costume_slots::Playability::Unavailable && !check.reason.empty())
+          unavailable = "Unusable. " + check.reason;
         if (a->csp_path.empty() && !card.withhold_csp) attach_picture(asset, card.csp_url, "csp", file);
         if (a->stock_path.empty() && !card.withhold_stock) attach_picture(asset, card.stock_url, "stock", file);
       }
@@ -417,7 +421,8 @@ void run_install(const Card& card, int batch, const Post& post) {
   if (result.ok) {
     p.state = kInstalled;
     // (47 characters at most are drawn: the reasons are check_voice's few words)
-    p.message = !result.voice_note.empty() ? "Installed. No voice: " + result.voice_note + "."
+    p.message = !unavailable.empty() ? unavailable
+                : !result.voice_note.empty() ? "Installed. No voice: " + result.voice_note + "."
                 : result.already ? "Already installed."
                 : !one_climber.empty() ? one_climber
                 : result.voice ? "Installed with its voice." : "Installed.";

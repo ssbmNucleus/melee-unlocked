@@ -139,6 +139,11 @@ void mu_mods_gallery_row_words(HSD_Text* name, HSD_Text* mark, HSD_Text* count, 
         if (d != NULL && d->pobj != NULL && d->pobj->verts == nobox_desc) d->pobj->verts = box_desc;
         return;
     }
+    if (mu_fx_grid_active()) {
+        row_box(jobj, 0);
+        mu_fx_grid_draw(name, mark, count, row, jobj);
+        return;
+    }
     r = &mu_mods_rows[row];
     if (r->kind == ROW_PACK || r->kind == ROW_INSTALL_ALL) {
         right = r->kind == ROW_PACK && r->state == CARD_INSTALLED ? "Installed" : r->right;
@@ -197,6 +202,7 @@ const char* mu_mods_gallery_count_words(void)
 {
     char page[sizeof mu_mods_head.message];
     if (!mu_mods_gallery_running()) return NULL;
+    if (mu_fx_grid_active()) return mu_fx_grid_bar();
     /* The bar under the list (its sort tabs are hidden, ty/tylist.c): the fighter L and R step
      * through, and how many the list has in all, as the host counts them ("3,373 mods": the site's
      * count of posts; "245 skins"; "12 installed"); in a pack, its count (or how "Install all" goes);
@@ -266,7 +272,7 @@ void mu_mods_gallery_bar(HSD_Text* bar)
     const char* legend;
     SisBuffer* alloc;
     if (words == NULL || bar == NULL || (alloc = (SisBuffer*) bar->alloc_data) == NULL || alloc->data == NULL) return;
-    legend = legend_words();
+    legend = mu_fx_grid_active() ? NULL : legend_words();
     alloc->end = alloc->data;
     alloc->data[0] = 0;
     alloc->count = 0;
@@ -274,6 +280,13 @@ void mu_mods_gallery_bar(HSD_Text* bar)
     bar->x60 = NULL;
     bar->box_size_x = legend != NULL ? COUNT_ROOM : BAR_BOX;
     bar->default_fitting = legend != NULL;
+    if (mu_fx_grid_active()) {
+        bar->font_size.x = .030f;
+        bar->default_fitting = 1;
+        bar->box_size_x = 840;
+        HSD_SisLib_803A6B98(bar, 350, 320, "%s", words);
+        return;
+    }
     HSD_SisLib_803A6B98(bar, 290.0f, 320.0f, "%s", words);
     if (legend != NULL) HSD_SisLib_803A6B98(bar, LEGEND_RIGHT, 320.0f, "%s", legend);
 }

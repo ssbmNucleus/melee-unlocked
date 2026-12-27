@@ -32,7 +32,7 @@ struct CSSData { struct { struct { struct { u8 is_teams; } rules; struct { u8 co
 CSSData css_data;
 CSSData* mnCharSel_804D6CB0 = &css_data;
 u8 mnCharSel_804D6CF5;   // 1: the one-player layout (the online select), 4: the VS screen
-struct { s8 ckind; u8 skin, costume; unsigned int generation; s8 sent_port, sent_ckind; u8 sent_skin; } mu_door_slot[4];
+struct MuDoorSlot { s8 ckind; u8 skin, costume; unsigned int generation; s8 sent_port, sent_ckind; u8 sent_skin; } mu_door_slot[4];
 int online, teams_mode, local_ready, skinnable = 1, skin_count = 2;
 int skin_made_for[3] = { -1, 0, 4 };   // skin 1 for costume 0, skin 2 for costume 4
 int ring_calls, ring_teams, change_calls, change_door;
@@ -155,7 +155,8 @@ class CssTeamsSkinsTest(unittest.TestCase):
         source = SOURCE.read_text(encoding="utf-8")
         press = source[source.index("static struct MuSkinPress"):source.index("static void mu_css_cancel_skin_press")]
         online_css = (ROOT / "sourceport/game/shim/mu_slippi_css.c").read_text(encoding="utf-8")
-        online_inputs = fixture.extract(online_css, "mu_slippi_css_inputs")
+        online_inputs = "".join(
+            fixture.extract(online_css, name) for name in ("mu_slippi_css_poll", "open_training", "mu_slippi_css_inputs"))
         production = "".join(fixture.extract(source, name) for name in (
             "mu_css_costume_port", "mu_css_skins_teams", "mu_css_door_skin", "mu_css_skins_ring",
             "mu_css_project_fix_color", "mu_css_random_color", "mu_css_door_slots_frame"))
@@ -213,16 +214,19 @@ enum { MU_SLP_MM_IDLE, MU_SLP_MM_INITIALIZING, MU_SLP_MM_MATCHMAKING, MU_SLP_MM_
        MU_SLP_MM_ERROR, MU_SLP_MM_CONNECTION_SUCCESS };
 enum { MU_SLP_MODE_RANKED, MU_SLP_MODE_UNRANKED, MU_SLP_MODE_PARTY, MU_SLP_MODE_DIRECT, MU_SLP_MODE_TEAMS };
 enum { MU_SLP_WINNER_NULL, MU_SLP_WINNER_LOST, MU_SLP_WINNER_WON, MU_SLP_CB_SSS_LOCK_IN,
-       SB_RAND, SB_NOTSEL, HSD_PAD_B = 0x200, HSD_PAD_Z = 0x10, DISCONNECT_HOLD_DELAY = 60,
+       SB_RAND, SB_NOTSEL, HSD_PAD_B = 0x200, HSD_PAD_Z = 0x10, HOLD_DELAY = 48,
        MU_CMD_CLEANUP_CONNECTION };
-struct MuMatchState { u8 local_ready, remote_ready, connection_state, local_index; };
+struct MuMatchState { u8 local_ready, remote_ready, connection_state, local_index; const char* opp_name; u8 raw[2]; } polled;
+u8 muw_match_state_rx_chat_id(const u8* raw) { return raw[0]; }
+void muw_match_state_rx_set_chat_id(u8* raw, int id) { raw[0] = (u8) id; }
+void muw_match_state_rx_set_chat_player_index(u8* raw, int port) { raw[1] = (u8) port; }
 struct MuSlippiMenuState { int is_winner, chose_stage, mode, callback; };
 static struct {
     MuMatchState msrb;
     u8 prev_lock_in, prev_connected, chat_window_opened;
     u8 training_refusal_frames;
     char training_refusal[64];
-    int z_hold_timer;
+    int z_hold_timer, unread_chat, unread_chat_player;
 } dt;
 static MuSlippiMenuState slippi;
 static CSSData** css_ptr = &mnCharSel_804D6CB0;
@@ -235,16 +239,21 @@ void lbAudioAx_80024030(int) {}
 int mu_online_p2p_menus() { return 0; }
 int gm_801A4BB8() { return 1; }
 int mu_lobby_css_search() { return 0; }
-int mu_training_queue_can_keep(int, int) { return 0; }
-int mu_training_queue_keep(int, char*, unsigned) { return 0; }
+static int trainings, disconnects, options_open;
+static u32 held_buttons;
+void mu_slippi_load_match_state(void*) {}
+const MuMatchState* mu_slippi_match_state() { return &polled; }
+int mu_training_queue_can_keep(int, int connection) { return connection == MU_SLP_MM_CONNECTION_SUCCESS; }
+int mu_training_queue_keep(int, const char* opponent, char*, unsigned) { CHECK(opponent); ++trainings; return 1; }
+u32 mu_training_queue_new_holds(u32 held) { return held; }
 void load_code_entry() {}
 void lock_in_and_search(int) {}
 void mu_lobby_css_cancel() {}
 void mu_slippi_cleanup_connections() {}
-int mu_online_options_busy() { return 0; }
+int mu_online_options_busy() { return options_open; }
 void mu_online_options_leave() {}
-int gm_GetButtonsPressed(u8) { return 0; }
-void mu_slippi_cmd(int, u8*, int, void*, int, void*) {}
+u32 gm_GetButtonsPressed(u8) { return held_buttons; }
+void mu_slippi_cmd(int command, u8*, int, void*, int, void*) { disconnects += command == MU_CMD_CLEANUP_CONNECTION; }
 int mu_slippi_ranked_available() { return 1; }
 const char* gmSquad_CssNotice() { return nullptr; }
 int gmSquad_CssPickCount() { return -1; }
@@ -278,6 +287,63 @@ static void reset(int mode)
     mnCharSel_803F0DFC.doors[0] = {0, 2, 0};
     for (int door = 1; door < 4; ++door) mnCharSel_803F0DFC.doors[door].sel_icon = CSS_NONE;
     icons[2].char_kind = 2;
+}
+
+// Frames of the connected select screen, in the order its procs run. mnCharSel_CostumeChange ignores X and Y
+// once locked in.
+static void hold(u32 buttons, int frames)
+{
+    u32 pressed = buttons & ~held_buttons;
+    polled = dt.msrb;
+    held_buttons = buttons;
+    for (; frames > 0; --frames, pressed = 0) {
+        mu_slippi_css_poll();
+        if ((pressed & (HSD_PAD_X | HSD_PAD_Y)) && !dt.msrb.local_ready) mu_css_skins_ring(0, pressed);
+        mu_slippi_css_inputs(pressed);
+        mu_css_door_slots_frame();
+    }
+}
+
+static void train_once_locked_in()
+{
+    CSSDoor& door = mnCharSel_803F0DFC.doors[0];
+    reset(1);
+    skin_count = 2;
+    dt = {};
+    dt.msrb = {0, 0, MU_SLP_MM_CONNECTION_SUCCESS, 0, "Ben"};
+    worker_done = 1;
+    // A chat message read on the way in reaches the first poll, once.
+    dt.unread_chat = 0x88;
+    dt.unread_chat_player = 1;
+    hold(0, 1);
+    CHECK(dt.msrb.raw[0] == 0x88 && dt.msrb.raw[1] == 1);
+    dt.msrb.raw[0] = 0;
+    hold(0, 1);
+    CHECK(dt.msrb.raw[0] == 0);
+    // Before locking in, Y only steps the costume, once a press however long it is held: from the first
+    // color back to the last skin, made for costume 4.
+    hold(HSD_PAD_Y, 6);
+    hold(0, 60);
+    CHECK(trainings == 0 && mu_css_door_skin(0) == 2 && door.costume == 4);
+    hold(HSD_PAD_Y, 200);
+    CHECK(trainings == 0 && mu_css_door_skin(0) == 1 && door.costume == 0);
+    // Locking in with Y still down opens nothing. The next press opens Training once.
+    dt.msrb.local_ready = 1;
+    hold(HSD_PAD_Y, 100);
+    CHECK(trainings == 0);
+    hold(0, 1);
+    hold(HSD_PAD_Y, 100);
+    CHECK(trainings == 1 && mu_css_door_skin(0) == 1 && door.costume == 0);
+    // Not once both are ready, in chat or in Options, or with Z down, which still disconnects.
+    for (int blocked = 0; blocked < 4; ++blocked) {
+        hold(0, 1);
+        dt.msrb.remote_ready = blocked == 0;
+        dt.chat_window_opened = blocked == 1;
+        options_open = blocked == 2;
+        hold(HSD_PAD_Y | (blocked == 3 ? HSD_PAD_Z : 0), 49);
+        CHECK(trainings == 1 && disconnects == (blocked == 3));
+    }
+    hold(0, 1);
 }
 
 static int select_and_ready(bool fast)
@@ -361,6 +427,7 @@ int main()
     CHECK(mnCharSel_803F0DFC.doors[0].costume == 1);
     random_index = 0;
     CHECK(mu_css_random_color(2, -1) == 0 && mu_css_random_color(2, -1) == 1);
+    train_once_locked_in();
     std::puts("css skin ready: fast and held workers agree offline and online; timeout keeps the previous pick");
 }
 """)

@@ -24,7 +24,7 @@ def png():
 @contextmanager
 def site(first, second, broken, *, gallery=False, release_download=None, hold_file=101,
          first_name="Folder/MNSLCHR v1.USD", effects=False, screenshot=None, unchanged=None,
-         effect_title="Blue Laser Ring Pack"):
+         effect_title="Blue Laser Ring Pack", effect_fighter=""):
     requests = Counter()
     downloads = threading.Event()
     image = screenshot or png()
@@ -81,6 +81,7 @@ def site(first, second, broken, *, gallery=False, release_download=None, hold_fi
                 status = 502 if search == "outage" else 200 if kind == ("effects" if effects else "other") else 400
                 if effects:
                     posts = [post(201, effect_title, [(101, first_name)], 90)]
+                    posts[0]["files"][0]["character"] = effect_fighter
                 if search == "pack":
                     posts = [post(211, "Menu Pack", [(101, "Red MnSlChr.usd"), (102, "Blue MnSlChr.dat")], 100)]
                 if screenshot is not None:
@@ -89,6 +90,8 @@ def site(first, second, broken, *, gallery=False, release_download=None, hold_fi
                 body = json.dumps({"data": posts, "total": len(posts)}).encode()
             elif screenshot is not None and path.path == "/api/public/v1/mods/201":
                 status, body = 200, json.dumps({"data": posts[0]}).encode()
+            elif path.path == "/api/public/v1/interrupted":
+                status, body = 200, first
             elif path.path == "/preview.png":
                 status, body = 200, image
             elif path.path.startswith("/files/"):
@@ -104,7 +107,7 @@ def site(first, second, broken, *, gallery=False, release_download=None, hold_fi
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             try:
-                self.wfile.write(body)
+                self.wfile.write(body[:len(body) // 2] if path.path == "/api/public/v1/interrupted" else body)
             except OSError:
                 pass  # A timed-out game closes its own request.
 

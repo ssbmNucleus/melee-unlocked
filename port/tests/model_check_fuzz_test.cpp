@@ -11,6 +11,7 @@
 
 #include "cosmetic_mods.h"
 #include "costume_served_form.h"
+#include "gx_texture.h"
 #include "host_disc.h"
 #include "host_events.h"
 #include "host_log.h"
@@ -1890,6 +1891,51 @@ void known_cases() {
     expect(!host::model_check::usable(Kind::Stage, costume, &why), "a verdict is kept by kind");
     host::model_check::usable_counts(&checked1, &remembered1);
     expect(checked1 - checked0 == 3 && remembered1 - remembered0 == 2, "two files and a kind are checked once each, the repeats remembered");
+  }
+  // Two descriptors share a complete CMPR image too wide for GX. Use solid red tiles
+  // with a blue right half to catch wrapping or cropping the width instead of scaling.
+  {
+    Dat d;
+    Parts p;
+    d.alloc(0x20);
+    d.root(make_model(d, p), "PlyMario5K_Share_joint");
+    d.root(make_matanim(d, p), "PlyMario5K_Share_matanim_joint");
+    const uint32_t pixels = d.alloc(296 * 108 * 32, 32);
+    for (uint32_t i = 0; i < 296 * 108 * 32; i += 8)
+      d.half(pixels + i, i / 32 % 296 < 148 ? 0xf800 : 0x001f);
+    d.word(p.image, pixels);
+    d.word(p.image + 4, (2368u << 16) | 857);
+    d.word(p.image2, pixels);
+    d.word(p.image2 + 4, (2368u << 16) | 857);
+    d.word(p.image2 + 8, 14);
+    const Bytes large = d.build();
+    expect(!host::model_check::check(Kind::Costume, large).ok, "GX cannot take the original image");
+    const auto vs = host::skins::wearer_form(costume, large, "PlMrNr.dat", false);
+    const auto direct = host::skins::wearer_form(costume, large, "PlMrNr.dat", true);
+    const auto peer = host::skins::costume_served_form(costume, large, "PlMrNr.dat", host::skins::peer_skin_policy());
+    expect(vs.ok && direct.ok && peer.ok && vs.bytes == direct.bytes && direct.bytes == peer.bytes,
+           "a complete wide texture works offline and on both machines (" + direct.reason + ")");
+    if (direct.ok) {
+      const auto& b = direct.bytes;
+      expect(b.size() == large.size() && host::model_check::check(Kind::Costume, b).ok && Shadow(b, false).run().empty() &&
+                 host::skins::skeleton_identical(costume, b, nullptr), "converted skin fits and keeps retail bones");
+      const uint32_t dims = get32(b, 0x24 + p.image);
+      expect(dims == get32(b, 0x24 + p.image2) && (dims >> 16) <= 1024 && (dims & 65535) <= 1024,
+             "both descriptors fit GX");
+      std::vector<uint8_t> rgba;
+      gx::decode_texture(b.data() + 0x20 + pixels, dims >> 16, dims & 65535, get32(b, 0x28 + p.image), nullptr, 0, rgba);
+      expect(!rgba.empty() && rgba[0] == 255 && rgba[2] == 0 && rgba[rgba.size() - 4] == 0 && rgba[rgba.size() - 2] == 255,
+             "the full image from red to blue is visible");
+    }
+    const auto truncated = word(large, p.image, pixels + 32);
+    expect(!host::skins::wearer_form(costume, truncated, "PlMrNr.dat", false).ok, "missing final source tile is refused");
+    expect(!host::skins::wearer_form(costume, word(large, p.image2 + 12, 1), "PlMrNr.dat", true).ok,
+           "a shared image with mip levels cannot be converted as one flat texture");
+    d.ptr(pixels, p.joint1);
+    expect(!host::skins::wearer_form(costume, d.build(), "PlMrNr.dat", true).ok,
+           "texture conversion cannot overwrite a relocated pointer");
+    expect(!host::skins::wearer_form(costume, byte(large, p.list + 27, 0x40), "PlMrNr.dat", true).ok,
+           "a wide texture never excuses an unsafe display list");
   }
   // The later stages refuse a file the check refuses, and serve one it passes as before.
   {

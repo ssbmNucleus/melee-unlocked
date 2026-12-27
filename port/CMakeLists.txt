@@ -76,6 +76,7 @@ set(MU_COSMETIC_SOURCES runtime/host/cosmetic_mods.cpp runtime/host/cosmetic_cat
   runtime/host/cosmetic_stage_skins.cpp runtime/host/cosmetic_vault.cpp runtime/host/effect_slots.cpp
   runtime/host/cosmetic_effect_slots.cpp runtime/host/cosmetic_effect_check.cpp
   runtime/host/model_check.cpp      # the structure check every costume and stage file passes
+  runtime/gx/gx_texture.cpp
   mods/release_scope.cpp)   # publishing reads the Particles release switch
 
 if(MELEE_BUILD_NATIVE_MAC)
@@ -440,6 +441,9 @@ if(NOT NUCLEUS_PUBLIC_BUILD)
   add_test(NAME source_chat_pair COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/slippi_chat_pair_test.py" $<TARGET_FILE:melee_source>)
   set_tests_properties(source_chat_pair PROPERTIES LABELS game TIMEOUT 270 SKIP_RETURN_CODE 77)
+  add_test(NAME source_training_connected COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/training_connected_pair_test.py" $<TARGET_FILE:melee_source>)
+  set_tests_properties(source_training_connected PROPERTIES LABELS game TIMEOUT 240 SKIP_RETURN_CODE 77)
   add_test(NAME source_offline_form COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/offline_form_test.py" $<TARGET_FILE:melee_source>)
   set_tests_properties(source_offline_form PROPERTIES LABELS game TIMEOUT 500 SKIP_RETURN_CODE 77)

@@ -159,12 +159,10 @@ static void retake_words(HSD_Text* about, HSD_Text* line1, HSD_Text* line2)
     /* The retail viewer initialized active_color before it asked us for these words. */
     line1->active_color = line1->text_color =
         retake_state == MU_PORTRAIT_OFFLINE || retake_state == MU_PORTRAIT_CHECKING ? dim : normal;
-    mu_mods_set_words(line1, retake_state == MU_PORTRAIT_OFFLINE ? "Z: Retake portrait" :
+    mu_mods_set_words(line1, retake_state == MU_PORTRAIT_OFFLINE ? "Retake needs SSBM Nucleus" :
                       retake_state == MU_PORTRAIT_CHECKING ? "Checking SSBM Nucleus..." :
                       retake_state == MU_PORTRAIT_RENDERING ? "Rendering portrait..." :
                       retake_state == MU_PORTRAIT_SAVED ? "Portrait saved.   Z: Retake portrait" : "Z: Retake portrait");
-    if (retake_state == MU_PORTRAIT_OFFLINE)
-        mu_mods_set_words(about, "SSBM Nucleus isn't running");
 }
 
 static void spinner_frame(int on)

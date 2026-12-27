@@ -450,7 +450,7 @@ void ColorDraft::read_layers(const Layout& layout, int owner, const std::map<std
 
 bool normalize_layout(const std::vector<uint8_t>& retail, const std::vector<uint8_t>& mod,
                       std::vector<uint8_t>* out, std::string* error, size_t* merged_tail_bytes,
-                      const char* fighter_root) {
+                      const char* fighter_root, int model, const char* fragment) {
   if (merged_tail_bytes) *merged_tail_bytes = 0;
   constexpr size_t max_bytes = 32 * 1024 * 1024, max_relocations = 32768;
   const auto refuse = [&](const char* reason) { *error = reason; return false; };
@@ -461,7 +461,7 @@ bool normalize_layout(const std::vector<uint8_t>& retail, const std::vector<uint
       return refuse("The effect file lists too many pointers.");
 
   Dat disk, edit;
-  if (!disk.parse(retail, error, fighter_root) || !edit.parse(mod, error, disk.table_name.c_str())) return false;
+  if (!disk.parse(retail, error, fighter_root) || !edit.parse(mod, error, fragment ? fragment : disk.table_name.c_str())) return false;
   if (disk.root_count != 1 || edit.root_count != 1 || disk.ref_count || edit.ref_count ||
       !std::equal(retail.begin() + 0x14, retail.begin() + 0x20, mod.begin() + 0x14))
     return refuse("It changes the effect file's root table or archive version.");
@@ -475,7 +475,7 @@ bool normalize_layout(const std::vector<uint8_t>& retail, const std::vector<uint
   // Pair them as edges just like DAT relocations. Keep their retail encodings.
   const auto edges = [&](Dat& d, std::map<uint32_t, uint32_t>* links) {
     for (uint32_t at : d.relocs) links->emplace(at, d.word(at));
-    if (fighter_root) return true;  // Article models use ordinary DAT relocations.
+    if (fighter_root || model >= 0) return true;  // Models use ordinary DAT relocations.
     Effects e;
     if (!read_effects(d, &e, error)) return false;
     const auto add = [&](uint32_t at, uint32_t base, uint32_t bank_end, uint64_t object_size) {
@@ -523,11 +523,28 @@ bool normalize_layout(const std::vector<uint8_t>& retail, const std::vector<uint
   };
   std::map<uint32_t, uint32_t> source, edited;
   if (!edges(disk, &source) || !edges(edit, &edited)) return false;
-  if (!fighter_root && source.size() != edited.size())
+  if (!fighter_root && model < 0 && source.size() != edited.size())
     return refuse("It adds or removes links between effect objects.");
 
   struct Visit { uint32_t stock, mod; bool finish = false; };
   std::vector<Visit> stack{{disk.table, edit.table}};
+  if (model >= 0) {
+    // HSDRaw can export just one EF_EffectDesc, or include replacement
+    // models next to an otherwise ordinary recolor. Start at its four links.
+    const uint64_t offset = 8 + 20ull * model;
+    if (offset + 20 > disk.table_end - disk.table ||
+        (fragment ? edit.table_end - edit.table != 20 : offset + 20 > edit.table_end - edit.table))
+      return refuse("Missing model descriptor.");
+    const uint32_t x = disk.table + uint32_t(offset), y = edit.table + (fragment ? 0 : uint32_t(offset));
+    if (disk.word(x) != edit.word(y)) return refuse("Different model lifetime.");
+    stack.clear();
+    for (unsigned field = 4; field < 20; field += 4) {
+      uint32_t u, v;
+      const bool linked = disk.ptr(x + field, &u);
+      if (linked != edit.ptr(y + field, &v)) return refuse("Different model links.");
+      if (linked) stack.push_back({u, v});
+    }
+  }
   std::map<uint32_t, uint32_t> matched, reverse, merged_leaf_ends;
   std::set<uint32_t> active;
   const auto leaf = [](const Dat& d, const std::map<uint32_t, uint32_t>& edges, uint32_t at) {
@@ -598,7 +615,7 @@ bool normalize_layout(const std::vector<uint8_t>& retail, const std::vector<uint
   }
   // The retail fighter has unreachable objects that a repacker can drop.
   // Only paired objects were copied, leaving unreachable bytes at retail.
-  if (!fighter_root && (matched.size() + 1 != disk.starts.size() || reverse.size() + 1 != edit.starts.size() ||
+  if (!fighter_root && model < 0 && (matched.size() + 1 != disk.starts.size() || reverse.size() + 1 != edit.starts.size() ||
       links_seen != source.size()))
     return refuse("It has objects outside the effect's structure.");
   *out = std::move(normalized);

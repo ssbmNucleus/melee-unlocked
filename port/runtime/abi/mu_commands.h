@@ -108,14 +108,19 @@ enum MuCommandId { MU_COMMAND_LIST(MU_COMMAND_ENUM_) MU_COMMAND_LIST_END_ };
 #undef MU_COMMAND_ENUM_
 
 /* POLL and RESUME reply with the matchmaking state. KEEP, START and CANCEL reply with 1
- * on acceptance. An error reply is ERROR_ENCOUNTERED followed by the reason in Shift-JIS. */
+ * on acceptance. An error reply is ERROR_ENCOUNTERED followed by the reason in Shift-JIS.
+ * KEEP also works on a connected select screen before this player locks in. POLL then replies
+ * OPPONENT_READY once every other player has. CHAT, while connected, replies with the next quick-chat
+ * message from another player (0 for none) and that player's index, and hands each out once. */
 enum MuTrainingQueueOp {
     MU_TRAINING_QUEUE_KEEP,
     MU_TRAINING_QUEUE_START,   /* followed by the ordinary Find Opponent payload */
     MU_TRAINING_QUEUE_POLL,
     MU_TRAINING_QUEUE_CANCEL,
     MU_TRAINING_QUEUE_RESUME,
+    MU_TRAINING_QUEUE_CHAT,
 };
+enum { MU_TRAINING_QUEUE_OPPONENT_READY = 6 };   /* past Matchmaking::ERROR_ENCOUNTERED */
 
 enum MuRotationOp {
     MU_ROT_POLL, MU_ROT_CREATE, MU_ROT_JOIN, MU_ROT_LEAVE, MU_ROT_READY, MU_ROT_WATCH,

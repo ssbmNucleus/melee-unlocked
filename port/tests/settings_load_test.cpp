@@ -120,7 +120,7 @@ void check_settings_view() {
   CHECK(read_text(path) == "volume 37\nlegacy keep\n");
 
   const std::set<std::string> expected = {
-      "fullscreen", "aspect_ratio", "truewscustomw", "truewscustomh", "window", "scale",
+      "fullscreen", "aspect_ratio", "truewscustomw", "truewscustomh", "window", "scale", "crt_filter",
       "borderart", "borderedge", "open_borders_folder", "videobackgrounds", "open_video_backgrounds",
       "music", "music_muted", "volume", "audio_device", "gamelanguage", "unlock_all",
       "zelda_as_sheik", "results_screen", "onlinedelay", "quickchat", "directpause",
@@ -739,6 +739,19 @@ int main(int argc, char** argv) {
     CHECK(!has_key_line(read_text(audio_path), "fps"));
     CHECK(retry_write(o, true));
     CHECK(has_key_line(read_text(audio_path), "fps"));
+
+    // The CRT look changes in a running game too, and the game's own save leaves the new line alone.
+    const auto crt_look = [] { return gx::RenderOptions::live_crt_filter().load(); };
+    CHECK(crt_look() == 0);
+    replace_audio("volume 35\ncrt_filter 2\n");
+    poll_audio();
+    CHECK(crt_look() == 2);
+    o.hide_match_hud = !o.hide_match_hud;
+    CHECK(retry_write(o, true));
+    CHECK(read_text(audio_path).find("crt_filter 2\n") != std::string::npos);
+    replace_audio("volume 35\ncrt_filter 3\n");   // a look this version does not have
+    poll_audio();
+    CHECK(crt_look() == 0);
 
     host::audio_set_music_volume_override(-1);
     slippi::jukebox::set_user_volume(100);

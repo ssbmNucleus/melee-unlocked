@@ -44,6 +44,9 @@ Registry make_registry(Platform platform) {
 
   r.toggle("arcade_look", "Arcade look",
            "Adds a grid backdrop and 2D camera. Offline matches and replays also show attack and projectile hitboxes and a combo counter.");
+  auto& crt = r.choice("crt_filter", "CRT look", "Makes the game look like it is on a tube TV: a flat studio monitor, or a home television with curved glass.",
+                       {"Off", "Studio monitor", "Home television"});
+  if (platform != Platform::Windows) crt.enabled("backend", {"vulkan"}, "The CRT look needs the Vulkan graphics backend.");
 
   r.group = "Graphics";
   auto& backend = r.choice("backend", "Graphics backend", "Takes effect at the next launch: save settings, then restart.", {}).next();

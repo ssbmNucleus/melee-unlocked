@@ -16,6 +16,7 @@
 #include "sound_bank_fixture.h"
 #undef near  // The Windows SDK macro conflicts with stage_graft.h.
 #include "cosmetic_mods_internal.h"
+#include "test_fixtures.h"
 
 #define STB_IMAGE_WRITE_STATIC
 #define STBI_WRITE_NO_STDIO
@@ -129,15 +130,6 @@ struct Site {
 void browser_pictures(const Site& site, const fs::path& work) {
   namespace menu = host::mods_menu;
   using namespace std::chrono_literals;
-  const auto png = [](int width) {
-    const std::vector<uint8_t> rgba(width * 8 * 4, 255);
-    int size = 0;
-    auto* bytes = stbi_write_png_to_mem(rgba.data(), width * 4, width, 8, 4, &size);
-    if (!bytes) return std::vector<uint8_t>{};
-    const std::vector<uint8_t> result(bytes, bytes + size);
-    std::free(bytes);
-    return result;
-  };
   const auto wait_for = [](const auto& ready) {
     const auto until = std::chrono::steady_clock::now() + 25s;
     do {
@@ -160,18 +152,31 @@ void browser_pictures(const Site& site, const fs::path& work) {
     constexpr size_t at = 9 + 0x20 + 0xE4;
     return reply.size() > at + 1 ? reply[at] * 256 + reply[at + 1] : 0;
   };
-  site.server->route("/media/listing.png", {200, "", png(16)});
+  site.server->route("/media/listing.png", {200, "", small_png(16)});
   site.server->route("/media/missing.png", {404, "", {}});
-  site.server->route("/media/older.png", {200, "", png(20)});
+  site.server->route("/media/older.png", {200, "", small_png(20)});
   std::string page = "{\"data\":[";
   for (int i = 0; i < 4; ++i) {
     const int mod = 200 + i, file = 300 + i;
-    const auto dat = costume_dat("PlyFox5KGr", (uint8_t)i);
+    auto dat = costume_dat("PlyFox5KGr", (uint8_t)i);
+    if (i == 3) {
+      // A real costume layout with an oversized texture whose pixels are missing.
+      test_fixture::Dat d;
+      const auto joint = d.alloc(0x40), display = d.alloc(16), material = d.alloc(24);
+      const auto texture = d.alloc(0x5C), image = d.alloc(24);
+      d.ptr(joint + 16, display); d.ptr(display + 8, material);
+      d.ptr(material + 8, texture); d.ptr(material + 12, d.alloc(20));
+      d.word(texture + 0x3C, 0x01010000); d.ptr(texture + 0x4C, image);
+      d.word(image + 4, (2368u << 16) | 857); d.word(image + 8, 14);
+      d.root(joint, "PlyFox5KGr_Share_joint");
+      d.root(d.alloc(32), "PlyFox5KGr_Share_matanim_joint");
+      dat = d.build();
+    }
     const std::string url = i < 2 ? site.base + "/media/listing.png" :
                             i == 3 ? site.base + "/media/missing.png" : "";
     const auto post = site.post(mod, {{file, "PlFxGr.dat", "Fox", "Green", dat, false, true, url}});
     page += (i ? "," : "") + post.substr(8, post.size() - 9);
-    if (i == 1) site.pack(mod, file, {{"PlFxGr.dat", dat}, {"csp.png", png(12)}});
+    if (i == 1) site.pack(mod, file, {{"PlFxGr.dat", dat}, {"csp.png", small_png(12)}});
     else site.pack(mod, file, {{"PlFxGr.dat", dat}});
   }
   page += "],\"next_cursor\":null,\"total\":4}";
@@ -189,6 +194,9 @@ void browser_pictures(const Site& site, const fs::path& work) {
       menu::detail(i, reply);
       return reply.size() > 1 && reply[0] == menu::kInstalled;
     }), "install finishes, including when the listing picture is missing or fails");
+    if (i == 3)
+      check(std::string(reply.begin(), reply.end()).find("Unusable. Texture exceeds 1024 pixels.") != std::string::npos,
+            "the install line explains why the costume cannot be used");
   }
   const auto older = costume_dat("PlyFox5KGr", 4);
   site.post(204, {{304, "PlFxGr.dat", "Fox", "Green", older, false, true, site.base + "/media/older.png"}});
@@ -201,12 +209,25 @@ void browser_pictures(const Site& site, const fs::path& work) {
   menu::open(1, 0);
   check(wait_for([&] { menu::list(0, 5, reply); return !reply.empty() && reply[0] == menu::kReady; }),
         "open Manage Characters");
+  // A portrait can be installed even when neither mode can load the costume (no disc here).
+  uint32_t generation;
+  int color;
+  const auto fox = host::costume_slots::list(2, &generation);
+  check(!fox.empty() && host::costume_slots::pick(0, 2, 1, false, generation, &color) == 0,
+        "character select refuses the installed Fox model without a retail reference");
+  menu::detail(0, reply);
+  const std::string details(reply.begin(), reply.end());
+  check(details.find("Unavailable") != std::string::npos && details.find("Offline only") == std::string::npos,
+        "Manage marks a skin that character select skips as unavailable");
   const auto kept = picture(0);
   check(width(kept) == 16 && kept.size() == browse.size() &&
         std::equal(kept.begin() + 9, kept.end(), browse.begin() + 9), "Manage shows the same listing picture as Browse");
   check(width(picture(1)) == 12, "the ZIP picture wins");
   check(width(picture(2)) == 4, "the stand stays empty when there is no picture");
   check(width(picture(3)) == 4 && site.server->saw("/media/missing.png"), "a failed picture leaves the stand empty");
+  menu::detail(3, reply);
+  check(std::string(reply.begin(), reply.end()).find("Unavailable. Texture exceeds 1024 pixels.") != std::string::npos,
+        "Manage explains the same rejected texture");
   check(width(picture(4)) == 20 && site.server->saw("/media/older.png"), "Manage fills in an older install's picture");
   const auto saved = work / "CosmeticMods" / "nucleus-pictures";
   std::error_code ec;
@@ -368,11 +389,10 @@ void read_retry(const Site& site, const fs::path& work, const fs::path& retail) 
   }
   const HANDLE stored_lock = CreateFileW(stored.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
   check(stored_lock != INVALID_HANDLE_VALUE, "lock the stored costume before Manage checks it");
-  std::string why;
-  bool failed = false;
-  check(!slots::plays_online(id, names[0], &why, &failed) && failed, "Manage sees a transient stored-DAT read failure");
+  check(slots::playability(id, names[0]).status == slots::Playability::ReadFailed, "Manage sees a transient stored-DAT read failure");
   if (stored_lock != INVALID_HANDLE_VALUE) CloseHandle(stored_lock);
-  check(slots::plays_online(id, names[0], &why) && why.empty(), "Manage's next check recovers without changing the catalog");
+  const auto retry = slots::playability(id, names[0]);
+  check(retry.status == slots::Playability::Online && retry.reason.empty(), "Manage's next check recovers without changing the catalog");
 
   site.post(190, {{1, names[0], "Ice Climbers", "Default", costume[0], true},
                   {2, names[1], "Ice Climbers (Nana)", "Default", costume[1], true}});

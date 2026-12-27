@@ -224,6 +224,7 @@ int mu_mods_sync_rows(int recount, int* differ)
     }
     memcpy(mu_mods_rows, staged, sizeof(Row) * n);
     mu_mods_head = h;
+    if (mu_fx_grid_active()) mu_fx_grid_load();
     if (recount) {
         mu_mods_row_count = n;
         mu_mods_base = from;
@@ -263,6 +264,7 @@ static int list_row(int h)
  * last row. The game's red line marks it. */
 int mu_mods_gallery_end_shown(void)
 {
+    if (mu_mods_gallery_running() && mu_fx_grid_active()) return 0;
     if (!mu_mods_gallery_running() || mu_mods_head.status != ST_READY) return 1;
     if (mu_mods_head.flags & FLAG_AFTER) return 0;
     return mu_mods_base + (mu_mods_row_count - mu_mods_top) >= mu_mods_head.cards;

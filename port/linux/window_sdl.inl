@@ -316,7 +316,7 @@ void* window_create(int w, int h, const wchar_t* title, bool visible) {
   Uint32 flags = (g_vulkan_window ? SDL_WINDOW_VULKAN : SDL_WINDOW_OPENGL) | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
   flags |= visible ? SDL_WINDOW_SHOWN : SDL_WINDOW_HIDDEN;
 #ifdef __APPLE__
-  if (g_vulkan_window && SDL_Vulkan_LoadLibrary(gx::kMoltenVKLibrary) != 0) {
+  if (g_vulkan_window && SDL_Vulkan_LoadLibrary(gx::moltenvk_library()) != 0) {
     log("vulkan: SDL could not load MoltenVK: %s", SDL_GetError());
     return nullptr;
   }

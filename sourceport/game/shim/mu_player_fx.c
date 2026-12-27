@@ -4,18 +4,24 @@
 #include <string.h>
 
 #include <dolphin/os.h>
+#include <dolphin/gx.h>
+#include <sysdolphin/baselib/state.h>
+#include <sysdolphin/baselib/pobj.h>
 #include <melee/ef/eflib.h>
 #include <melee/ef/types.h>
 #include <melee/ft/types.h>
 #include <melee/it/types.h>
+#include <melee/it/kinds/itlinkhookshot.h>
 #include <sysdolphin/baselib/archive.h>
 #include <sysdolphin/baselib/aobj.h>
 #include <sysdolphin/baselib/dobj.h>
 #include <sysdolphin/baselib/gobj.h>
 #include <sysdolphin/baselib/jobj.h>
+#include <sysdolphin/baselib/lobj.h>
 #include <sysdolphin/baselib/psstructs.h>
 
 #include <mu_player_fx.h>
+#include <mu_effect_mesh.h>
 #include <mu_test_env.h>
 #include <mu_wire_calls.h>
 
@@ -40,6 +46,15 @@ static Binding bindings[MAX_BINDINGS];
  * image range is demand-zero and the active prefix holds only picked bytes. */
 static u8 draw_storage[MU_FX_LIMIT] __attribute__((aligned(MU_FX_ALIGN)));
 static unsigned binding_count, retained;
+// Only drawing needs the loop count. The live retail AObj gives the
+// phase (including hit pauses) but wraps at its own, often different end.
+typedef struct {
+    const HSD_JObj* root;
+    const u8* data;
+    int frame;
+    unsigned phase, age;
+} DrawClock;
+static DrawClock draw_clocks[64];
 static int spawn_owner = -1;
 static int draw_owner = -1;
 static bool trace;
@@ -56,7 +71,7 @@ typedef struct {
 } ParticleDraw;
 static ParticleDraw* particle_draws;
 static unsigned particle_draw_count, particle_trace;
-MU_EXCLUSIONS(player_fx, MU_EXCLUDE(draw_storage), MU_EXCLUDE(bindings), MU_EXCLUDE(binding_count), MU_EXCLUDE(retained),
+MU_EXCLUSIONS(player_fx, MU_EXCLUDE(draw_clocks), MU_EXCLUDE(draw_storage), MU_EXCLUDE(bindings), MU_EXCLUDE(binding_count), MU_EXCLUDE(retained),
               MU_EXCLUDE(spawn_owner), MU_EXCLUDE(draw_owner), MU_EXCLUDE(trace), MU_EXCLUDE(mu_fx_particle_picks),
               MU_EXCLUDE(particle_draws), MU_EXCLUDE(particle_draw_count), MU_EXCLUDE(particle_trace))
 
@@ -105,6 +120,7 @@ static u32 read32(const u8* p)
 
 void mu_fx_reset(void)
 {
+    memset(draw_clocks, 0, sizeof(draw_clocks));
     memset(bindings, 0, sizeof(bindings));
     binding_count = retained = 0;
     spawn_owner = draw_owner = -1;
@@ -146,11 +162,14 @@ void mu_fx_bind(const char* file, const HSD_Archive* archive, const void* root)
     for (unsigned i = 0; i < read32(header + 12); ++i) {
         if (end - at < MU_FX_RECORD) return;
         const unsigned offset = read32(at), count = read32(at + 4);
-        if (offset >= archive->header.data_size || count == 0 || count > archive->header.data_size - offset ||
+        if (offset >= archive->header.data_size || count == 0 ||
             count > (unsigned) (end - at - MU_FX_RECORD) || read32(at + 8) >= MU_FX_KINDS) return;
+        const unsigned kind = read32(at + 8);
+        if (kind == MU_FX_MESH ? !mu_mesh_valid(at + MU_FX_RECORD, count) :
+            kind == MU_FX_SHINE ? count != MU_FX_SHINE_BYTES : count > archive->header.data_size - offset) return;
         const unsigned padded = (count + MU_FX_ALIGN - 1) & ~(MU_FX_ALIGN - 1);
         if (padded > (unsigned) (end - at - MU_FX_RECORD)) return;
-        colors |= read32(at + 8) == MU_FX_PARTICLE_COLOR;
+        colors |= kind == MU_FX_PARTICLE_COLOR || kind == MU_FX_PARTICLE_HIDE;
         at += MU_FX_RECORD + padded;
     }
     if (at != end) return;
@@ -317,7 +336,8 @@ void mu_fx_particle_remove(const HSD_Particle* particle)
 
 int mu_fx_particle_recolored(const HSD_Particle* particle)
 {
-    return particle_draw(particle) != NULL;
+    return particle_draw(particle) != NULL ||
+           (particle->cmdList && replacement(particle->cmdList, MU_FX_PARTICLE_HIDE, particle->mu_fx_owner, 0));
 }
 
 static GXColor particle_color(const HSD_Particle* particle, const ParticleDraw* draw, int env)
@@ -364,6 +384,10 @@ void mu_fx_particle_command(const HSD_Particle* particle, const u8* timing, unsi
 
 void mu_fx_particle_colors(const HSD_Particle* particle, GXColor* primary, GXColor* environment)
 {
+    if (particle->cmdList && replacement(particle->cmdList, MU_FX_PARTICLE_HIDE, particle->mu_fx_owner, 0)) {
+        *primary = *environment = (GXColor){0};
+        return;
+    }
     const ParticleDraw* draw = particle_draw(particle);
     if (!draw) return;
     if (draw->channels & 1) *primary = particle_color(particle, draw, 0);
@@ -393,6 +417,11 @@ void mu_fx_particle_snapshot(MuSnapshotSidecar* sidecar)
 int mu_fx_draw_owner(const HSD_JObj* joint)
 {
     HSD_GObj* current = HSD_GObj_804D7814;
+    // A chain segment is its own draw object. Its anchor joint belongs to
+    // the fighter, while the segment has no Item::owner.
+    if (current && current->classifier == HSD_GOBJ_CLASS_ITEMLINK &&
+        current->user_data && current->user_data_remove_func == it_802A2474)
+        return owner_of(mu_fx_jobj_owner(((ItemLink*) current->user_data)->jobj));
     if (current != NULL && (current->classifier == HSD_GOBJ_CLASS_FIGHTER ||
                             current->classifier == HSD_GOBJ_CLASS_ITEM ||
                             current->classifier == HSD_GOBJ_CLASS_EFFECT))
@@ -486,6 +515,328 @@ static u8 keyed_color(const HSD_AObj* anim, const HSD_FObj* track, const u8* key
     return picked >= 1 ? 255 : (u8) (255.0 * picked);
 }
 
+/* Older image-only installs use the exporter's 16-unit quad. */
+static void draw_shine(HSD_PObj* mesh, Mtx view, Mtx model, unsigned mode, const u8* pixels)
+{
+    GXTexObj tex;
+    HSD_POBJ_METHOD(mesh)->setup_mtx(mesh, view, model, mode);
+    GXInitTexObj(&tex, (void*) pixels, MU_FX_SHINE_SIDE, MU_FX_SHINE_SIDE, GX_TF_RGBA8, GX_CLAMP, GX_CLAMP, GX_FALSE);
+    GXInitTexObjLOD(&tex, GX_LINEAR, GX_LINEAR, 0, 0, 0, GX_FALSE, GX_FALSE, GX_ANISO_1);
+    GXLoadTexObj(&tex, GX_TEXMAP0);
+    GXSetNumChans(0);
+    GXSetNumTexGens(1);
+    GXSetTexCoordGen(GX_TEXCOORD0, GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY);
+    GXSetNumTevStages(1);
+    GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, GX_TEXMAP0, GX_COLOR_NULL);
+    GXSetTevOp(GX_TEVSTAGE0, GX_REPLACE);
+    GXSetCullMode(GX_CULL_NONE);
+    GXSetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE);
+    GXSetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_CLEAR);
+    GXSetAlphaCompare(GX_GREATER, 0, GX_AOP_AND, GX_ALWAYS, 0);
+    GXClearVtxDesc();
+    GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+    GXSetVtxDesc(GX_VA_TEX0, GX_DIRECT);
+    GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+    GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_TEX0, GX_TEX_ST, GX_F32, 0);
+    GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+    GXPosition3f32(-8, 8, 0); GXTexCoord2f32(0, 0);
+    GXPosition3f32(8, 8, 0); GXTexCoord2f32(1, 0);
+    GXPosition3f32(8, -8, 0); GXTexCoord2f32(1, 1);
+    GXPosition3f32(-8, -8, 0); GXTexCoord2f32(0, 1);
+    GXEnd();
+    HSD_StateInvalidate(HSD_STATE_ALL);
+}
+
+static float mesh_coord(const u8* p, float unit)
+{
+    return (s16) ((p[0] << 8) | p[1]) * unit;
+}
+
+// The disc supplies the animated attachment matrix. No replacement pointers,
+// display lists, state changes or callbacks are passed through to GX.
+static unsigned mesh_tick(HSD_JObj* root, const u8* data)
+{
+    HSD_AObj* a = root->aobj;
+    for (HSD_JObj* j = root->child; j && !a; j = j->next) a = j->aobj;
+    int now = mu_replay_match_frame();
+    unsigned phase = a && a->curr_frame >= 0 && a->curr_frame < 65536 ? (unsigned)a->curr_frame : 0;
+    unsigned period = a && (a->flags & AOBJ_LOOP) && a->end_frame > 0 && a->end_frame < 65536 ?
+                      (unsigned)a->end_frame : 0;
+    DrawClock* clock = draw_clocks;
+    for (unsigned i = 0; i < 64; ++i) {
+        DrawClock* c = &draw_clocks[i];
+        if (c->root == root && c->data == data) { clock = c; break; }
+        if (!c->root || c->frame < clock->frame) clock = c;
+    }
+    unsigned elapsed = (unsigned)now - (unsigned)clock->frame;
+    unsigned age = phase;
+    if (clock->root == root && clock->data == data && now >= clock->frame && elapsed <= 8) {
+        if (!a) age = clock->age + elapsed;
+        else if (period) {
+            unsigned delta = (phase + period - clock->phase) % period;
+            if (delta <= elapsed) age = clock->age + delta;
+        }
+    }
+    *clock = (DrawClock){root, data, now, phase, age};
+    if (trace) OSReport("[effect pose] port=%d frame=%d phase=%u age=%u period=%u\n",
+                        draw_owner, now, phase, age, period);
+    return age;
+}
+
+static float pose_value(const u8* p)
+{
+    return (s32)read32(p) * (1.f / 65536);
+}
+
+static void draw_mesh(HSD_DObj* dobj, Mtx view, Mtx model, unsigned mode, const u8* data)
+{
+    HSD_PObj* mesh = dobj->pobj;
+    const unsigned size = read32(data);
+    if (size == 32) return; // The replacement has fewer draws.
+    Mtx anchor;
+    unsigned tick = 0;
+    if (data[43] & 1) {
+        HSD_JObj* root = HSD_JObjGetCurrent();
+        if (!root) return;
+        while (root->parent) root = root->parent;
+        MTXConcat(view, root->mtx, anchor);
+        tick = mesh_tick(root, data);
+    }
+    GXSetNumIndStages(0);
+    GXSetTevDirect(GX_TEVSTAGE0);
+    GXSetTevSwapMode(GX_TEVSTAGE0, GX_TEV_SWAP0, GX_TEV_SWAP0);
+    GXSetNumChans(1);
+    GXSetChanCtrl(GX_COLOR0A0, GX_DISABLE, GX_SRC_REG, GX_SRC_VTX, 0, GX_DF_NONE, GX_AF_NONE);
+    GXSetNumTexGens(1);
+    GXSetTexCoordGen(GX_TEXCOORD0, GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY);
+    GXSetNumTevStages(1);
+    GXSetCullMode(GX_CULL_NONE);
+    GXSetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE);
+    GXSetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_CLEAR);
+    GXSetAlphaCompare(GX_GREATER, 0, GX_AOP_AND, GX_ALWAYS, 0);
+    GXSetZCompLoc(GX_FALSE);
+    GXClearVtxDesc();
+    GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+    GXSetVtxDesc(GX_VA_CLR0, GX_DIRECT);
+    GXSetVtxDesc(GX_VA_TEX0, GX_DIRECT);
+    GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+    GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_CLR0, GX_CLR_RGBA, GX_RGBA8, 0);
+    GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_TEX0, GX_TEX_ST, GX_F32, 0);
+    for (unsigned at = 32; at < size;) {
+        unsigned side = read32(data + at), length = read32(data + at + 4);
+        unsigned matrices = 0;
+        unsigned frames = data[at + 9], frame = 0;
+        float sx = 1, sy = 1, tx = 0, ty = 0;
+        HSD_TObj* base = dobj->mobj->tobj;
+        bool lit = data[at+15] == 1, reflection = data[at+15] == 2;
+        Mtx position;
+        unsigned selector = data[at+14];
+        bool overlay = selector >= 3;
+        HSD_TObj* layer = base && selector != 1 ? base->next : base;
+        const unsigned flags = data[at + 11], wrap = data[at + 12];
+        const u8* pose = NULL;
+        float uv[6];
+        GXSetCullMode(data[at+13]);
+        if (flags & 1) {
+            unsigned count = data[at + 10] + 1;
+            unsigned index = flags & 2 ? tick % count : tick < count ? tick : count - 1;
+            // Sprite sheets include the initial empty tail, then a
+            // repeating period with the previous burst still in flight.
+            if ((flags & 16) && tick >= count) index = count/2 + tick % (count/2);
+            unsigned extra = data[at+8], stride = mu_pose_stride(extra), blend = data[at+16];
+            pose = data + at + 32 + index * stride;
+            at += count * stride;
+            if (!pose[77]) {
+                at = (at + 32 + 4 * side * side * (frames ? frames : 1) + length + 31) & ~31u;
+                continue;
+            }
+            frame = pose[76];
+            Mtx local;
+            for (unsigned k = 0; k < 12; ++k) local[k / 4][k % 4] = pose_value(pose + 4*k);
+            for (unsigned k = 0; k < 6; ++k) uv[k] = pose_value(pose + 48 + 4*k);
+            if (flags & 16) {
+                // A sprite faces the camera at the live effect origin.
+                MTXIdentity(position);
+                for (unsigned k = 0; k < 3; ++k) position[k][3] = anchor[k][3];
+            } else MTXConcat(anchor, local, position);
+            if (!(flags & 16) && pose[80]) {
+                for (unsigned k = 0; k < 3; ++k) {
+                    float scale = 0;
+                    for (unsigned j = 0; j < 3; ++j) scale += position[j][k] * position[j][k];
+                    for (unsigned j = 0; j < 3; ++j)
+                        position[j][k] = j == k ? __builtin_sqrtf(scale) : 0;
+                }
+            }
+            GXSetCurrentMtx(GX_PNMTX0);
+            GXLoadPosMtxImm(position, GX_PNMTX0);
+            if (extra) {
+                matrices = extra + 1;
+                for (unsigned i = 0; i < extra; ++i) {
+                    const u8* joint = pose + MU_POSE_BYTES + 48*i;
+                    Mtx m;
+                    for (unsigned k = 0; k < 12; ++k) local[k/4][k%4] = pose_value(joint + 4*k);
+                    MTXConcat(anchor, local, m);
+                    GXLoadPosMtxImm(m, 3*(i+1));
+                }
+            }
+            GXSetZMode((flags & 16) || !pose[80], GX_LEQUAL, flags & 4 ? GX_FALSE : GX_TRUE);
+            GXSetBlendMode(GX_BM_BLEND, blend ? (blend >> 3) & 7 : GX_BL_SRCALPHA,
+                           blend ? blend & 7 : flags & 8 ? GX_BL_ONE : GX_BL_INVSRCALPHA, GX_LO_CLEAR);
+            GXSetAlphaCompare(blend ? GX_ALWAYS : GX_GREATER, 0, GX_AOP_AND, GX_ALWAYS, 0);
+        } else if (frames && layer && layer->imagetbl && frames == layer->mu_n_imagetbl) {
+            DISC_PTR(struct HSD_ImageDesc)* images = (void*) layer->imagetbl;
+            for (unsigned i = 0; i < frames; ++i)
+                if (DP(images[i]) == layer->imagedesc) frame = i;
+            if (selector && layer->aobj && layer->aobj->curr_frame >= 0 && layer->aobj->curr_frame < 16)
+                frame = data[at + 16 + (unsigned)layer->aobj->curr_frame];
+            if (layer->scale.x && layer->scale.y) {
+                sx = layer->repeat_s / layer->scale.x;
+                sy = layer->repeat_t / layer->scale.y;
+                tx = layer->translate.x;
+                ty = layer->translate.y;
+            }
+        }
+        if (!pose && data[at + 8] && mesh && pobj_type(mesh) == POBJ_ENVELOPE) {
+            for (HSD_SList* e = mesh->u.envelope_list; e && matrices < 10; e = e->next) ++matrices;
+        }
+        if (matrices && !pose) HSD_POBJ_METHOD(mesh)->setup_mtx(mesh, view, model, mode);
+        else if (!pose) {
+            GXSetCurrentMtx(GX_PNMTX0);
+            GXLoadPosMtxImm(model, GX_PNMTX0);
+        }
+        GXSetVtxDesc(GX_VA_PNMTXIDX, matrices ? GX_DIRECT : GX_NONE);
+        GXSetVtxDesc(GX_VA_NRM, lit ? GX_DIRECT : GX_NONE);
+        if (lit) {
+            HSD_LObj* ambient = HSD_LObjGetActiveByID(0x100);
+            GXColor c = {0, 0, 0, 255};
+            if (ambient && (ambient->flags & 4)) {
+                c.r = ambient->color.r * data[at+16] / 255;
+                c.g = ambient->color.g * data[at+17] / 255;
+                c.b = ambient->color.b * data[at+18] / 255;
+            }
+            GXSetChanAmbColor(GX_COLOR0, c);
+            GXSetChanCtrl(GX_COLOR0, GX_ENABLE, GX_SRC_REG, GX_SRC_VTX,
+                          HSD_LObjGetLightMaskDiffuse(), GX_DF_CLAMP, GX_AF_NONE);
+            GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_NRM, GX_NRM_XYZ, GX_F32, 0);
+            GXLoadNrmMtxImm(model, GX_PNMTX0);
+        } else GXSetChanCtrl(GX_COLOR0A0, GX_DISABLE, GX_SRC_REG, GX_SRC_VTX, 0, GX_DF_NONE, GX_AF_NONE);
+        const u8* diffuse = data + at + 20;
+        if (mesh) mesh = mesh->next;
+        at += 32;
+        if (side) {
+            GXTexObj tex;
+            GXInitTexObj(&tex, (void*) (data + at + frame * 4 * side * side), side, side, GX_TF_RGBA8,
+                         pose ? wrap & 3 : frames ? GX_CLAMP : GX_REPEAT,
+                         pose ? wrap >> 2 : frames ? GX_CLAMP : GX_REPEAT, GX_FALSE);
+            GXInitTexObjLOD(&tex, GX_LINEAR, GX_LINEAR, 0, 0, 0, GX_FALSE, GX_FALSE, GX_ANISO_1);
+            GXLoadTexObj(&tex, GX_TEXMAP0);
+            at += 4 * side * side * (frames ? frames : 1);
+        }
+        GXSetTevOrder(GX_TEVSTAGE0, side ? GX_TEXCOORD0 : GX_TEXCOORD_NULL,
+                      side ? GX_TEXMAP0 : GX_TEXMAP_NULL, GX_COLOR0A0);
+        GXSetTevOp(GX_TEVSTAGE0, side ? GX_MODULATE : GX_PASSCLR);
+        bool ramp = pose && !(flags & 16) && side && pose[81];
+        GXSetNumTevStages(ramp || overlay ? 2 : 1);
+        GXSetNumTexGens(overlay ? 2 : 1);
+        GXSetVtxDesc(GX_VA_TEX1, overlay ? GX_DIRECT : GX_NONE);
+        if (reflection) GXSetTevOp(GX_TEVSTAGE0, GX_REPLACE);
+        if (overlay) {
+            GXTexObj ground;
+            GXInitTexObj(&ground, (void*) (data+at), wrap, wrap, GX_TF_RGBA8, GX_CLAMP, GX_CLAMP, GX_FALSE);
+            GXInitTexObjLOD(&ground, GX_LINEAR, GX_LINEAR, 0, 0, 0, GX_FALSE, GX_FALSE, GX_ANISO_1);
+            GXLoadTexObj(&ground, GX_TEXMAP1);
+            at += 4 * wrap * wrap;
+            GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_TEX1, GX_TEX_ST, GX_F32, 0);
+            GXSetTexCoordGen(GX_TEXCOORD1, GX_TG_MTX2x4, GX_TG_TEX1, GX_IDENTITY);
+            GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD1, GX_TEXMAP1, GX_COLOR_NULL);
+            GXSetTevOp(GX_TEVSTAGE0, GX_REPLACE);
+            GXSetTevDirect(GX_TEVSTAGE1);
+            GXSetTevSwapMode(GX_TEVSTAGE1, GX_TEV_SWAP0, GX_TEV_SWAP0);
+            GXSetTevOrder(GX_TEVSTAGE1, GX_TEXCOORD0, GX_TEXMAP0, GX_COLOR_NULL);
+            GXSetTevOp(GX_TEVSTAGE1, GX_MODULATE);
+            if (selector == 3) {
+                GXSetTevColorIn(GX_TEVSTAGE1, GX_CC_TEXC, GX_CC_ZERO, GX_CC_ZERO, GX_CC_CPREV);
+                GXSetTevColorOp(GX_TEVSTAGE1, GX_TEV_SUB, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+                GXSetTevAlphaIn(GX_TEVSTAGE1, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_APREV);
+            }
+        } else if (ramp) {
+            GXColor light = {pose[82],pose[83],pose[84],pose[85]};
+            GXColor dark = {pose[86],pose[87],pose[88],pose[89]};
+            GXSetTevColor(GX_TEVREG1, light);
+            GXSetTevColor(GX_TEVREG2, dark);
+            GXSetTevOp(GX_TEVSTAGE0, GX_REPLACE);
+            GXSetTevColorIn(GX_TEVSTAGE0, GX_CC_C2, GX_CC_C1, GX_CC_TEXC, GX_CC_ZERO);
+            GXSetTevDirect(GX_TEVSTAGE1);
+            GXSetTevSwapMode(GX_TEVSTAGE1, GX_TEV_SWAP0, GX_TEV_SWAP0);
+            GXSetTevOrder(GX_TEVSTAGE1, GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR0A0);
+            GXSetTevOp(GX_TEVSTAGE1, GX_PASSCLR);
+            if (pose[79]) {
+                GXColor weight = {pose[78],pose[78],pose[78],pose[78]};
+                GXSetTevColor(GX_TEVREG0, weight);
+                GXSetTevColorIn(GX_TEVSTAGE1, GX_CC_RASC, GX_CC_CPREV, GX_CC_C0, GX_CC_ZERO);
+                GXSetTevAlphaIn(GX_TEVSTAGE1, GX_CA_RASA, GX_CA_APREV, GX_CA_A0, GX_CA_ZERO);
+            } else {
+                GXSetTevColorIn(GX_TEVSTAGE1, GX_CC_ZERO, GX_CC_CPREV, GX_CC_RASC, GX_CC_ZERO);
+                GXSetTevAlphaIn(GX_TEVSTAGE1, GX_CA_ZERO, GX_CA_APREV, GX_CA_RASA, GX_CA_ZERO);
+            }
+        } else if (pose && side && pose[79]) {
+            if (pose[78] == 255) GXSetTevOp(GX_TEVSTAGE0, GX_REPLACE);
+            else {
+                GXColor weight = {pose[78], pose[78], pose[78], pose[78]};
+                GXSetTevColor(GX_TEVREG0, weight);
+                GXSetTevColorIn(GX_TEVSTAGE0, GX_CC_RASC, GX_CC_TEXC, GX_CC_C0, GX_CC_ZERO);
+                GXSetTevAlphaIn(GX_TEVSTAGE0, GX_CA_RASA, GX_CA_TEXA, GX_CA_A0, GX_CA_ZERO);
+            }
+        }
+        const unsigned end = at + length;
+        while (at < end) {
+            unsigned primitive = read32(data + at);
+            unsigned n = primitive & 65535;
+            at += 4;
+            if (flags & 16) {
+                at += 16 * read32(pose+80);
+                n = read32(pose+84);
+            }
+            GXBegin(primitive >> 16, GX_VTXFMT0, n);
+            for (; n; --n, at += 16) {
+                const u8* v = data + at;
+                if (matrices) GXMatrixIndex1u8(v[10] < 3 * matrices && !(v[10] % 3) ? v[10] : 0);
+                GXPosition3f32(mesh_coord(v, 1.f/32), mesh_coord(v + 2, 1.f/32), mesh_coord(v + 4, 1.f/32));
+                float s = mesh_coord(v + 6, 1.f/1024), t = mesh_coord(v + 8, 1.f/1024);
+                if (reflection) {
+                    float normal[3] = {0};
+                    for (unsigned j = 0; j < 3; ++j) {
+                        float length = 0;
+                        for (unsigned k = 0; k < 3; ++k) length += position[k][j]*position[k][j];
+                        if (length > .000001f)
+                            for (unsigned k = 0; k < 3; ++k)
+                                normal[k] += position[k][j] * (s8)v[6+j] / length;
+                    }
+                    float length = __builtin_sqrtf(normal[0]*normal[0] + normal[1]*normal[1] + normal[2]*normal[2]);
+                    float half = length > 0 ? .5f / length : 0;
+                    s = .5f + normal[0]*half;
+                    t = .5f - normal[1]*half;
+                }
+                if (pose && !(flags & 16)) {
+                    GXColor4u8(v[12]*pose[72]/255, v[13]*pose[73]/255, v[14]*pose[74]/255, v[15]*pose[75]/255);
+                    GXTexCoord2f32(uv[0]*s + uv[1]*t + uv[2], uv[3]*s + uv[4]*t + uv[5]);
+                } else {
+                    if (lit) {
+                        GXPosition3f32((s8)v[12]/127.f, (s8)v[13]/127.f, (s8)v[14]/127.f);
+                        GXColor4u8(diffuse[0], diffuse[1], diffuse[2], diffuse[3]);
+                    } else GXColor4u8(v[12], v[13], v[14], v[15]);
+                    GXTexCoord2f32((s - tx) * sx, (t - ty) * sy);
+                    if (overlay) GXTexCoord2f32(mesh_coord(v+12, 1.f/1024), mesh_coord(v+14, 1.f/1024));
+                }
+            }
+            GXEnd();
+            at = end;
+        }
+        at = (at + 31) & ~31u;
+    }
+    HSD_StateInvalidate(HSD_STATE_ALL);
+}
+
 void mu_fx_disp_dobj(HSD_DObj* dobj, const HSD_DObjDesc* desc, Mtx view, Mtx model, unsigned mode)
 {
     HSD_MObj* mobj = dobj->mobj;
@@ -494,6 +845,16 @@ void mu_fx_disp_dobj(HSD_DObj* dobj, const HSD_DObjDesc* desc, Mtx view, Mtx mod
         return;
     }
     const HSD_MObjDesc* mdesc = DP(desc->mobjdesc);
+    const u8* mesh = replacement(desc, MU_FX_MESH, draw_owner, 0);
+    if (mesh) {
+        draw_mesh(dobj, view, model, mode, mesh);
+        return;
+    }
+    const u8* pixels = replacement(desc, MU_FX_SHINE, draw_owner, 0);
+    if (pixels && dobj->pobj) {
+        draw_shine(dobj->pobj, view, model, mode, pixels);
+        return;
+    }
     const u32 saved_mode = mobj->rendermode;
     HSD_Material saved_mat = *mobj->mat;
     HSD_PEDesc saved_pe;

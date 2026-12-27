@@ -17,7 +17,7 @@
 #include "mu_commands.h"
 
 /* Fingerprint of the layouts below. */
-#define MUW_SCHEMA_HASH 0x337a6a52u
+#define MUW_SCHEMA_HASH 0x8bc82574u
 
 /* The accessors assume 8-bit bytes and 32-bit int, as every target of this port has. */
 typedef char muw_int_is_32_bits[(sizeof(int) == 4 && sizeof(short) == 2) ? 1 : -1];
@@ -802,8 +802,9 @@ enum {
     MUW_ROTATION_RX_INVITE = 196,
     MUW_ROTATION_RX_INVITE_BYTES = 12,
     MUW_ROTATION_RX_HANDOFF = 208,
-    MUW_ROTATION_RX_SIZE = 209,
-    MUW_ROTATION_RX_MIN_SIZE = 209,
+    MUW_ROTATION_RX_LEFT = 209,   /* Seconds left to press Start, zero for no clock */
+    MUW_ROTATION_RX_SIZE = 210,
+    MUW_ROTATION_RX_MIN_SIZE = 210,
     MUW_ROTATION_RX_OPEN_TAIL = 0,
 };
 static inline unsigned int muw_rotation_rx_local_code(const unsigned char* p) { const unsigned char* q = p + MUW_ROTATION_RX_LOCAL_CODE; return (((unsigned int)q[0] << 8) | q[1]); }
@@ -854,6 +855,8 @@ static inline const unsigned char* muw_rotation_rx_invite(const unsigned char* p
 static inline unsigned char* muw_rotation_rx_invite_mut(unsigned char* p) { return p + MUW_ROTATION_RX_INVITE; }
 static inline unsigned int muw_rotation_rx_handoff(const unsigned char* p) { const unsigned char* q = p + MUW_ROTATION_RX_HANDOFF; return q[0]; }
 static inline void muw_rotation_rx_set_handoff(unsigned char* p, unsigned int v) { unsigned char* q = p + MUW_ROTATION_RX_HANDOFF; q[0] = (unsigned char)v; }
+static inline unsigned int muw_rotation_rx_left(const unsigned char* p) { const unsigned char* q = p + MUW_ROTATION_RX_LEFT; return q[0]; }
+static inline void muw_rotation_rx_set_left(unsigned char* p, unsigned int v) { unsigned char* q = p + MUW_ROTATION_RX_LEFT; q[0] = (unsigned char)v; }
 
 /* ---- MU_CMD_LOBBY reply ---- */
 enum {

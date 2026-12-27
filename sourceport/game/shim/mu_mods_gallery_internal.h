@@ -93,6 +93,15 @@ int mu_mods_changed_at(int row, int line);
 int mu_mods_changed(void);
 int mu_mods_moved_to(int h, int selected, int line);
 
+/* Particles: the retail cursor stays pinned to the first row. */
+void mu_fx_grid_load(void);
+int mu_fx_grid_active(void);
+int mu_fx_grid_beam(void);
+int mu_fx_grid_input(unsigned trigger, int l, int r);
+struct HSD_JObj;
+void mu_fx_grid_draw(struct HSD_Text*, struct HSD_Text*, struct HSD_Text*, int, struct HSD_JObj*);
+const char* mu_fx_grid_bar(void);
+
 /* ---- mu_mods_gallery_input.c: the list's keys ---- */
 int mu_mods_row_action(const Row* r, int selected, int line);
 

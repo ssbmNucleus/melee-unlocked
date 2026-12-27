@@ -45,6 +45,7 @@
 #include <mu_display_menu.h>
 #include <mu_slippi_css_data.h>
 #include <mu_chat_settings.h>
+#include <mu_training_queue.h>
 #include "mu_test_env.h"
 enum {
     CHAT_PLAYERS = 4,
@@ -71,6 +72,7 @@ enum { STATE_NONE, STATE_STARTING, STATE_IDLE, STATE_CLEANUP };
 
 /* SIS text opcodes. */
 enum {
+    SIS_PLACE = 0x07,   /* then x and y, two bytes each */
     SIS_COLOR = 0x0C,
     SIS_LEFT = 0x12,
     SIS_KERN = 0x16,
@@ -419,11 +421,11 @@ static void st_text(SysText* st, const u8* s, int len, int is_sjis)
 
 /* BuildChatTextData: "<LEFT><KERN><COLOR player>name:<S><COLOR white>message", or the
  * "has chat disabled" line. */
-static u8* build_chat_text_data(const u8* player_name, int player_name_len, int player_index,
-                                int group_id, int message_id, const char* disabled)
+static void build_chat_text_data(u8* chars, const u8* player_name, int player_name_len, int player_index,
+                                 int group_id, int message_id, const char* disabled)
 {
     SysText st;
-    st.chars = HSD_MemAlloc(SYSTEXT_SIZE);
+    st.chars = chars;
     memset(st.chars, 0, SYSTEXT_SIZE);
     st.count = 0;
 
@@ -454,7 +456,16 @@ static u8* build_chat_text_data(const u8* player_name, int player_name_len, int 
         st_text(&st, message, message_len, 1);
     }
     st.chars[SYSTEXT_SIZE - 1] = 0;
-    return st.chars;
+}
+
+/* A message by its sender, named as in the select screen's last match state. */
+static void build_message_text(u8* chars, int player_index, int message_id)
+{
+    const u8* m = msrb();
+    const u8* name = player_index == muw_match_state_rx_local_player_index(m) ?
+                     muw_match_state_rx_local_name(m) : muw_match_state_rx_player_name(m, player_index);
+    build_chat_text_data(chars, name, msrb_strlen(name), player_index, message_id >> 4, message_id & 0xF,
+                         message_id == CHAT_MESSAGE_ID_DISABLED ? "has chat disabled" : NULL);
 }
 
 #ifndef NUCLEUS_PUBLIC_BUILD
@@ -464,13 +475,16 @@ static void trace_chat_draw(void* object)
     HSD_GObj* gobj = object;
     HSD_Text* text = gobj->user_data;
     const u8* s = text->sis_buffer;
-    const u8* name_color = s + 3;   /* LEFT, KERN, COLOR, then RGB */
+    const u8* name_color = NULL;
     char line[SYSTEXT_SIZE];
     int length = 0;
 
     while (*s != 0) {
         if (*s == SIS_COLOR) {
+            if (name_color == NULL) name_color = s + 1;
             s += 4;
+        } else if (*s == SIS_PLACE) {
+            s += 5;
         } else if (*s >= SIS_COMMON_CHAR) {
             unsigned glyph = ((s[0] - SIS_COMMON_CHAR) << 8) | s[1];
             unsigned ch = glyph < CHAR_MAP_SIZE ? char_map[glyph] : '?';
@@ -490,21 +504,14 @@ static void trace_chat_draw(void* object)
 /* CreateChatMessageTextFromLocalSysText */
 static HSD_Text* create_chat_message_text(NotificationMessage* msg, const char* local_status)
 {
-    const u8* m = msrb();
-    int is_local = msg->player_index == muw_match_state_rx_local_player_index(m);
-    int group_id = msg->message_id >> 4;
-    int message_id = (group_id << 4) ^ msg->message_id;
-    const u8* name;
     HSD_Text* text;
     f32 x, y;
 
+    msg->text_data = HSD_MemAlloc(SYSTEXT_SIZE);
     if (local_status != NULL) {
-        msg->text_data = build_chat_text_data((const u8*) "Chat", 4, 0, 0, 0, local_status);
+        build_chat_text_data(msg->text_data, (const u8*) "Chat", 4, 0, 0, 0, local_status);
     } else {
-        const char* disabled = msg->message_id == CHAT_MESSAGE_ID_DISABLED ? "has chat disabled" : NULL;
-        name = is_local ? muw_match_state_rx_local_name(m) : muw_match_state_rx_player_name(m, msg->player_index);
-        msg->text_data = build_chat_text_data(name, msrb_strlen(name), msg->player_index,
-                                             group_id, message_id, disabled);
+        build_message_text(msg->text_data, msg->player_index, msg->message_id);
     }
 
     x = -29.5f;
@@ -762,6 +769,25 @@ static int valid_group_bit(int v)
            v == HSD_PAD_DPADDOWN;
 }
 
+/* Whether a chat id names a message to show. Its words come from the sender's current list. */
+static int take_message(const char* kind, int message_id, int player_index)
+{
+    if (message_id <= 0 || player_index > 3 || !valid_group_bit(message_id >> 4) ||
+        (!valid_group_bit(message_id & 0xF) && message_id != CHAT_MESSAGE_ID_DISABLED))
+    {
+        return 0;
+    }
+    refresh_player_settings();
+#ifndef NUCLEUS_PUBLIC_BUILD
+    if (mu_test_getenv("MELEE_TEST_CHAT_TRACE")) {
+        const char* message = message_id == CHAT_MESSAGE_ID_DISABLED ? "Chat disabled" :
+                              (const char*)chat_text(message_id >> 4, message_id & 0xF, player_index);
+        OSReport("[chat] %s %02x: %.50s\n", kind, message_id, message);
+    }
+#endif
+    return 1;
+}
+
 /* UpdateChatNotifications: one bubble per chat id in the MSRB (the host hands each message out
  * once). The local echo wins over the remote message. */
 static void update_chat_notifications(HSD_GObj* gobj)
@@ -775,23 +801,11 @@ static void update_chat_notifications(HSD_GObj* gobj)
     if (message_id == 0) {
         message_id = muw_match_state_rx_chat_id(m);
     }
-    if (message_id <= 0 || player_index > 3 || css == NULL) {
-        return;
-    }
-    if (!valid_group_bit(message_id >> 4) ||
-        (!valid_group_bit(message_id & 0xF) && message_id != CHAT_MESSAGE_ID_DISABLED))
+    if (css != NULL &&
+        take_message(muw_match_state_rx_sent_chat_id(m) ? "sent" : "received", message_id, player_index))
     {
-        return;
+        add_chat_message(css, player_index, message_id, NULL);
     }
-    refresh_player_settings();
-#ifndef NUCLEUS_PUBLIC_BUILD
-    if (mu_test_getenv("MELEE_TEST_CHAT_TRACE")) {
-        const char* message = message_id == CHAT_MESSAGE_ID_DISABLED ? "Chat disabled" :
-                              (const char*)chat_text(message_id >> 4, message_id & 0xF, player_index);
-        OSReport("[chat] %s %02x: %.50s\n", muw_match_state_rx_sent_chat_id(m) ? "sent" : "received", message_id, message);
-    }
-#endif
-    add_chat_message(css, player_index, message_id, NULL);
 }
 
 static void listen_for_chat_notifications(void)
@@ -804,6 +818,70 @@ static void listen_for_chat_notifications(void)
     GObj_InitUserData(gobj, 4, free_chat_notifications, NULL);
     GObj_SetupGXLink(gobj, HSD_GObj_JObjCallback, 1, 0x81);
     HSD_GObj_SetupProc(gobj, update_chat_notifications, 4);
+}
+
+/* ---- the other players' messages in Training Mode (mu_training_queue.c) ---- */
+
+/* The bubble's text, sound and time on screen, over a plain dark bar: the bubble's own model is not
+ * loaded there. All of it is allocated with the status lines as the scene starts, so a message in the
+ * middle of a drill only fills a line. */
+enum { TRAINING_LINES = 6 };
+static const u8 training_inset[] = { SIS_PLACE, 0, 10, 0, 5 };
+static struct {
+    HSD_Text* text;
+    int frames_left;
+    u8 chars[sizeof training_inset + SYSTEXT_SIZE];
+} training_lines[TRAINING_LINES];
+static int training_next;
+
+/* A scene's lines, on CANVAS from X, Y down; none before the canvas exists (-1). A message that was up
+ * when the last scene ended has the rest of its time here. */
+void mu_slippi_training_chat_begin(int canvas, float x, float y)
+{
+    const f32 scale = 0.35f;   /* the bubble's text on the 640 by 480 canvas */
+    int i;
+    for (i = 0; i < TRAINING_LINES; i++) {
+        HSD_Text* text = canvas < 0 ? NULL : HSD_SisLib_803A5ACC(0, canvas, x, y + 24.0f * (f32) i, 0.0f, 318.0f, 22.0f);
+        training_lines[i].text = text;
+        if (text == NULL) continue;
+        text->bg_color.a = 0xC8;
+        text->default_fitting = HSD_SIS_FIT_INSET;
+        text->x34.x = text->x34.y = scale;
+        HSD_SisLib_803A6368(text, 0);
+        text->sis_buffer = training_lines[i].chars;
+        text->hidden = training_lines[i].frames_left == 0;
+    }
+}
+
+/* Every frame, also once the connection is gone. */
+void mu_slippi_training_chat_frame(void)
+{
+    int i, shown = 0;
+    for (i = 0; i < TRAINING_LINES; i++) {
+        if (training_lines[i].frames_left == 0) continue;
+        if (--training_lines[i].frames_left != 0) shown = 1;
+        else if (training_lines[i].text != NULL) training_lines[i].text->hidden = 1;
+    }
+    if (!shown) training_next = 0;
+}
+
+/* The next message goes under the last one, or waits with the host until that line is free. */
+void mu_slippi_training_chat_take(void)
+{
+    HSD_Text* text = training_lines[training_next].text;
+    int message_id, player_index;
+    if (text == NULL || training_lines[training_next].frames_left != 0) return;
+    message_id = mu_training_queue_next_chat(&player_index);
+    if (!take_message("received", message_id, player_index)) return;
+    memcpy(training_lines[training_next].chars, training_inset, sizeof training_inset);
+    build_message_text(training_lines[training_next].chars + sizeof training_inset, player_index, message_id);
+#ifndef NUCLEUS_PUBLIC_BUILD
+    if (mu_test_getenv("MELEE_TEST_CHAT_TRACE")) text->render_callback = trace_chat_draw;
+#endif
+    text->hidden = 0;
+    training_lines[training_next].frames_left = CHAT_FRAMES * 17 / 2;   /* the bubble's STATE_IDLE */
+    training_next = (training_next + 1) % TRAINING_LINES;
+    Ground_801C53EC(SND_NEW_MESSAGE);
 }
 
 /* ---- chat window (Scenes/CSS/Chat) ---- */
@@ -1047,7 +1125,7 @@ static void update_sheik_selector(void)
 /* The online major's OnLoad writes Sheik into the Zelda icon and OnUnload writes Zelda back; the
  * selector writes it in between. mnCharSel_Scene_OnEnter re-applies the load/unload value only
  * outside the online major or on the first CSS after an OnLoad, so a selector choice survives the
- * CSS reloads of one online session as it does on the console. */
+ * CSS reloads of one online session as it does on the console, and a drill between two of them. */
 int mu_slippi_css_zelda_icon_reset(void)
 {
     unsigned loads = mu_slippi_online_load_count();
@@ -1057,7 +1135,7 @@ int mu_slippi_css_zelda_icon_reset(void)
     }
     if (loads != zelda_icon_load) {
         zelda_icon_load = loads;
-        return 1;
+        return !mu_training_queue_took_zelda();
     }
     return 0;
 }
@@ -1085,6 +1163,7 @@ void mu_slippi_chat_enter(void)
     if (!mu_slippi_css_online()) {
         return;
     }
+    memset(training_lines, 0, sizeof training_lines);   /* shown there, so not on the next visit */
     player_settings_loaded = 0;
     refresh_player_settings();
     init_sheik_selector();

@@ -18,6 +18,7 @@
 #include "release_scope.h"
 #include "../runtime/abi/mu_effect_draw.h"
 #include "effect_slots_fixture.h"
+#include "effect_mesh.h"
 #include "effect_slots.h"
 #include "disc_file_fixture.h"
 #include "stored_zip_fixture.h"
@@ -192,11 +193,17 @@ void parts_checks(const fs::path& folder) {
         served == parts[0].bytes && served[clean.image0] == clean.bytes[clean.image0],
         "unanimous picks publish exactly the checked part");
 
+  auto incompatible = paint;
+  incompatible[0x14] ^= 1;  // different archive version
+  const auto rejected = inspect_effect_parts({"EfCaData.dat", incompatible});
+  check(rejected.size() == 1 && rejected.front().bytes.empty() &&
+        rejected.front().reason == "Incompatible file. Try another mod.",
+        "an incompatible layout gives a short next step in Particles");
   auto mixed = paint;
   mixed[clean.gen4001] ^= 1;
   const auto refused = inspect_effect_parts({"EfCaData.dat", mixed});
   check(refused.size() == 2 && refused[0].name == "Falcon Punch" &&
-        refused[0].reason == "It changes data used by the game." && refused[0].bytes.empty(),
+        refused[0].reason == "This could affect gameplay." && refused[0].bytes.empty(),
         "a texture in a part with a particle program edit is refused");
   auto forged = parts[0];
   forged.bytes[clean.gen4001] ^= 1;
@@ -217,13 +224,36 @@ void parts_checks(const fs::path& folder) {
         effect_pick("EfCaData.dat", "Falcon Punch", 2).texture == second.asset_id &&
         effect_pick("EfCaData.dat", "Falcon Punch", 3).texture == applied.asset_id &&
         effect_pick("EfCaData.dat", "Falcon Punch", 4).texture == applied.asset_id, "four picks survive reload independently");
+  check(host::skins::local_effects(1, 0).empty() && host::skins::local_effects(2, 0).empty(),
+        "offline slot changes never announce a different pick");
+  check(set_effect_pick("EfCaData.dat", "Falcon Punch", kEffectOnline, second.asset_id, &error), "change Online alone");
+  configure(settings);
+  check(effect_pick("EfCaData.dat", "Falcon Punch", kEffectOnline).texture == second.asset_id &&
+        effect_pick("EfCaData.dat", "Falcon Punch", 1) == EffectPick{} &&
+        effect_pick("EfCaData.dat", "Falcon Punch", 3).texture == applied.asset_id, "Online survives restart independently");
   const auto announced = host::skins::local_effects(1, 0);
   check(announced.legacy.size() == 1 && announced.legacy[0].file.mod_id == 104 &&
-        announced.website == announced.legacy && !announced.direct.count && host::skins::local_effects(2, 0).empty(),
+        announced.website == announced.legacy && !announced.direct.count &&
+        host::skins::local_effects(2, 0).website == announced.website &&
+        host::skins::local_effects(0, 0).website == announced.website &&
+        host::skins::local_effects(3, 0).website == announced.website,
         "only the part installed with sharing info is announced");
   check(compose_effect_file_locked(g_profile, "EfCaData.dat", clean.bytes, &served, nullptr, &error) &&
         served == clean.bytes, "a disagreed part uses Standard on the global draw path");
   check(!set_effect_pick("EfCaData.dat", "Falcon Punch", 0, applied.asset_id, &error), "an owned part has no Everyone pick");
+
+  auto blue = parts[0], red = variant[0];
+  blue.origin = {104, 2, std::string(64, 'b')};
+  blue.variant = "Blue";
+  red.variant = "Red";
+  check(install_effect_parts("Punch pack", {blue, red}).ok, "reinstall a pack with two looks for one move");
+  configure(settings);
+  const auto saved = assets();
+  const auto named = [&](const auto& id, const char* name) {
+    return std::any_of(saved.begin(), saved.end(), [&](const auto& a) { return a.id == id && a.name == name; });
+  };
+  check(named(applied.asset_id, "Blue - Punch pack") && named(second.asset_id, "Red - Punch pack"),
+        "pack variants remain distinguishable after restarting");
 
   auto common_dat = effect_slots_fixture::make(0, nullptr, true, "effCommonDataTable");
   g_disc["EfCoData.dat"] = common_dat.bytes;
@@ -251,6 +281,369 @@ void parts_checks(const fs::path& folder) {
         "a damaged saved part stays listed as unavailable");
   check(compose_effect_file_locked(g_profile, "EfCaData.dat", clean.bytes, &served, nullptr, &error) &&
         served == parts[1].bytes, "the damaged part falls back and its neighbor still loads");
+}
+
+// Indexed triangle with its own material and texture. Give the retail copy
+// a different display list and image format, with no external game assets.
+void mesh_checks() {
+  using namespace host::cosmetics;
+  using namespace effect_mesh;
+  Bytes data(0x340);
+  std::vector<unsigned> links;
+  const auto link = [&](unsigned at, unsigned to) { put32(data, at, to); links.push_back(at); };
+  link(12, 0x20);
+  link(0x30, 0x60);
+  link(0x68, 0x70);
+  link(0x6c, 0x90);
+  link(0x78, 0x180);
+  link(0x7c, 0x100);
+  link(0x98, 0xb0);
+  put32(data, 0x9c, 1);
+  link(0xa0, 0x140);
+  put32(data, 0xb0, 9);
+  put32(data, 0xb4, 2);
+  put32(data, 0xb8, 1);
+  put32(data, 0xbc, 3);
+  put32(data, 0xc0, 6);
+  link(0xc4, 0x120);
+  put32(data, 0xc8, 255);
+  put32(data, 0x104, 0xffffffff);
+  put32(data, 0x120, 0x00010002);
+  put32(data, 0x140, 0x90000300);
+  put32(data, 0x144, 0x01020000);
+  link(0x1cc, 0x200);
+  link(0x200, 0x220);
+  put32(data, 0x204, 0x80008);
+  const auto retail = archive(data, links, {{"effFoxDataTable", 0}});
+  g_disc["EfFxData.dat"] = retail;
+  put32(data, 0x208, 6);
+  put32(data, 0x220, 0xff22ff33);
+  data[0x145] = 0;
+  const auto mod = archive(data, links, {{"Models_0_(SBM_EffectModel[])", 8}});
+  const auto parts = inspect_effect_parts({"loose.dat", mod});
+  check(parts.size() == 1 && parts.front().reason.empty() && parts.front().components == EffectPart::Model,
+        "a loose textured replacement is a model pick");
+  if (parts.empty() || parts.front().bytes.empty()) return;
+  {
+    const auto remote = peer_draw_parts(20, mod, {cosmetic_internal::sha256(parts.front().bytes)});
+    check(remote.size() == 1 && remote[0].patches.size() == 1 && remote[0].patches[0].offset == 0x60 &&
+          remote[0].patches[0].kind == MU_FX_MESH, "the website peer binds only to the disc's draw object");
+    if (!remote.empty() && !remote.front().patches.empty()) {
+      const auto& bytes = remote.front().patches.front().bytes;
+      check(bytes.size() == 384 && bytes[64] == 255 && bytes[65] == 0x22 && get32(bytes, 320) == 0x900003 &&
+            get32(bytes, 324) == 0x00200040, "the draw contains converted pixels and decoded vertex coordinates");
+      for (unsigned n = 0; n < bytes.size(); ++n)
+        check(!mu_mesh_valid(bytes.data(), n), "no record prefix is drawable");
+      auto animated = bytes;
+      animated[41] = 2;
+      check(!mu_mesh_valid(animated.data(), unsigned(animated.size())), "a second frame must be in bounds");
+      animated.insert(animated.begin() + 320, bytes.begin() + 64, bytes.begin() + 320);
+      put32(animated, 0, unsigned(animated.size()));
+      check(mu_mesh_valid(animated.data(), unsigned(animated.size())), "two complete frames draw");
+      animated[41] = 9;
+      check(!mu_mesh_valid(animated.data(), unsigned(animated.size())), "bound the animation table");
+      for (unsigned at : {0u, 32u, 36u, 320u}) {
+        auto damaged = bytes;
+        put32(damaged, at, UINT32_MAX);
+        check(!mu_mesh_valid(damaged.data(), unsigned(damaged.size())), "reject corrupt batch sizes or primitives");
+      }
+    }
+  }
+  for (unsigned type : {0x80u, 0x98u, 0xa0u}) {
+    auto strip = mod;
+    put32(strip, 32 + 0x140, (type << 24) | 0x400);
+    put32(strip, 32 + 0x144, 0x01020000);
+    auto part = inspect_effect_parts({"loose.dat", strip});
+    check(part.size() == 1 && part.front().bytes.size() >= 333 &&
+          get32(part.front().bytes, 329) == 0x900006, "one quad, strip or fan yields two triangles");
+  }
+  for (const auto& [target, root, slot, name] : {
+           std::tuple{"PlFc.dat", "ftDataFalco", 0, "Laser"},
+           std::tuple{"PlFx.dat", "ftDataFox", 1, "Blaster model"},
+           std::tuple{"PlFc.dat", "ftDataFalco", 3, "Falco Phantasm"},
+           std::tuple{"PlDr.dat", "ftDataDrmario", 1, "Pill"},
+           std::tuple{"PlMr.dat", "ftDataMario", 2, "Cape"},
+           std::tuple{"PlPe.dat", "ftDataPeach", 1, "Turnip"}}) {
+    // Move the ftData root beyond the display list. The mod adds a UV
+    // array and changes the image. The old part cannot express the layout.
+    auto article = data;
+    article.resize(0x480);
+    auto pointers = links;
+    const auto connect = [&](unsigned field, unsigned to) {
+      put32(article, field, to);
+      pointers.push_back(field);
+    };
+    connect(0x388, 0x3a0);
+    connect(0x3a0 + 4 * slot, 0x3c0);
+    connect(0x3d0, 0x3e0);
+    connect(0x3e0, 0x20);
+    put32(article, 0x208, 0);
+    g_disc[target] = archive(article, pointers, {{root, 0x340}});
+    put32(article, 0x208, 6);
+    put32(article, 0xc8, 13);
+    put32(article, 0xcc, 2);
+    put32(article, 0xd0, 1);
+    put32(article, 0xd4, 3);
+    put32(article, 0xd8, 4);
+    connect(0xdc, 0x130);
+    put32(article, 0xe0, 255);
+    article[0x144] = 0;
+    article[0x145] = 1;
+    const auto result = inspect_effect_parts({target, archive(article, pointers, {{root, 0x340}})});
+    check(std::any_of(result.begin(), result.end(), [&](const EffectPart& part) {
+      return part.name == name && part.reason.empty() && part.components == EffectPart::Model;
+    }), name);
+  }
+  for (const auto& [target, root, name] : {
+           std::tuple{"EfCaData.dat", "effCaptainDataTable", "Falcon Punch"},
+           std::tuple{"EfLkData.dat", "effLinkDataTable", "Spin Attack"},
+           std::tuple{"EfKbData.dat", "effKirbyDataTable", "Final Cutter"},
+           std::tuple{"EfFxData.dat", "effFoxDataTable", "Shine"}}) {
+    auto original = data;
+    put32(original, 0x208, 0);
+    g_disc[target] = archive(original, links, {{root, 0}});
+    auto other = data;
+    other.resize(data.size() + 32);
+    auto result = inspect_effect_parts({target, archive(other, links, {{root, 0}})});
+    check(result.size() == 1 && result[0].name == name && result[0].components == EffectPart::Model, name);
+    put32(other, 0x6c, 0);
+    auto deleted = links;
+    deleted.erase(std::find(deleted.begin(), deleted.end(), 0x6c));
+    result = inspect_effect_parts({target, archive(other, deleted, {{root, 0}})});
+    check(result.size() == 1 && result[0].name == name && result[0].components == EffectPart::Model,
+          "an empty model hides only the corresponding draw");
+  }
+  for (auto [at, value] : {std::pair{0x28u, 0x20u}, {0x64u, 0x60u}, {0x94u, 0x90u},
+                          {0xc4u, 0x33fu}, {0x9cu, 65535u}, {0x140u, 0x90ffff00u},
+                          {0x204u, 0xffffffffu}, {0x208u, 7u}, {0x208u, 9u}}) {
+    auto malformed = mod;
+    put32(malformed, 32 + at, value);
+    check(peer_draw_parts(20, malformed, {cosmetic_internal::sha256(parts.front().bytes)}).empty(),
+          "cycles, invalid vertex spans and truncated or unsupported textures cannot match");
+  }
+  // Mutate both the archive and its list. Every successful conversion must
+  // pass the independent game reader, including truncated and cyclic inputs.
+  unsigned seed = 3119, accepted = 0, rejected = 0;
+  const auto random = [&]() { return seed = seed * 1664525 + 1013904223; };
+  for (unsigned n = 0; n < 10000; ++n) {
+    auto sample = mod;
+    for (unsigned j = 0; j < 1 + n % 4; ++j) sample[random() % sample.size()] ^= uint8_t(1 + random() % 255);
+    if (!(n % 7)) sample.resize(random() % sample.size());
+    Archive a(sample);
+    std::vector<unsigned> calls;
+    Bytes record(32);
+    bool valid = a.parse() && draws(a, 0x20, calls) && !calls.empty();
+    Compiler compiler{a, sample};
+    for (auto draw : calls) valid = valid && compiler.compile(draw, record);
+    put32(record, 0, unsigned(record.size()));
+    if (valid && mu_mesh_valid(record.data(), unsigned(record.size()))) ++accepted;
+    else ++rejected;
+  }
+  check(accepted && rejected, "mutation fuzzing exercises both outcomes");
+  // Replace a pulsing disc attachment with an independent child. A
+  // half-turn must trail below the fighter, even when the disc joint grows.
+  data.resize(0x520);
+  put32(data, 12, 0x340);
+  link(0x348, 0x20);
+  for (unsigned axis : {0u, 4u, 8u}) {
+    put32(data, 0x360+axis, 0x3f800000);
+    put32(data, 0x40+axis, 0x40b0f5c3); // 5.53 on the retail child
+  }
+  put32(data, 0x208, 0);
+  put32(data, 0x10c, 0x3f800000);
+  g_disc["EfFxData.dat"] = archive(data, links, {{"effFoxDataTable", 0}});
+  put32(data, 0x208, 6);
+  for (unsigned axis : {0u, 4u, 8u}) put32(data, 0x40+axis, 0x3f800000);
+  put32(data, 0x34, 0x40490fdb); // half-turn around X
+  put32(data, 0x4c, 0x40000000);
+  put32(data, 0x19c, 0x3f800000);
+  put32(data, 0x1a0, 0x3f800000);
+  put32(data, 0x1bc, 0x01010000);
+  link(16, 0x380);
+  link(0x380, 0x390);
+  link(20, 0x3a0);
+  link(0x3a0, 0x3b0);
+  link(0x3b8, 0x3c0);
+  link(0x3c8, 0x3d0);
+  const auto track = [&](unsigned field, unsigned aobj, unsigned type, unsigned last) {
+    link(field, aobj);
+    put32(data, aobj, 0x20000000);
+    put32(data, aobj+4, 0x40800000);
+    link(aobj+8, aobj+16);
+    put32(data, aobj+20, 5);
+    put32(data, aobj+28, type << 24 | 0x820000);
+    link(aobj+32, aobj+36);
+    put32(data, aobj+36, 0x12000400 | last);
+  };
+  track(0x398, 0x400, 6, 16); // rise by one unit each tick
+  track(0x3c4, 0x440, 10, 4); // transparency
+  track(0x3d8, 0x480, 2, 4); // U translation
+  std::sort(links.begin(), links.end());
+  const auto moving = archive(data, links, {{"Models_0_(SBM_EffectModel[])", 8}});
+  auto selected = inspect_effect_parts({"moving.dat", moving});
+  check(selected.size() == 1 && selected[0].reason.empty(), "an animated replacement installs");
+  if (!selected.empty() && !selected[0].bytes.empty()) {
+    auto remote = peer_draw_parts(20, moving, {cosmetic_internal::sha256(selected[0].bytes)});
+    check(remote.size() == 1 && remote[0].patches.size() == 1, "one root-relative pose per retail trigger");
+    if (remote.size() == 1 && remote[0].patches.size() == 1) {
+      auto record = remote[0].patches[0].bytes;
+      const unsigned at = 64+2*MU_POSE_BYTES;
+      check(record.size() > at+77 && (record[43]&3) == 3 && record[42] == 3 &&
+            get32(record, at) == 65536 && get32(record, at+20) == unsigned(-65536) &&
+            get32(record, at+40) == unsigned(-65536) && get32(record, at+12) == 2*65536 &&
+            get32(record, at+28) == 2*65536 && get32(record, at+56) == unsigned(-32768) &&
+            record[at+75] == 127 && record[at+77],
+            "source rotation, unit scale, moving offset, UV and alpha survive the 5.53x retail joint");
+      if (record.size() > at+77) {
+        record[40] = 2;
+        check(!mu_mesh_valid(record.data(), unsigned(record.size())), "all attachment matrices must fit");
+        record[40] = 0;
+        record[4] = 1;
+        check(!mu_mesh_valid(record.data(), unsigned(record.size())), "only a sprite batch can replace a burst");
+        record[4] = 0;
+        record[at+76] = 1;
+        check(!mu_mesh_valid(record.data(), unsigned(record.size())), "a sampled image must exist");
+        record[at+76] = 0;
+        put32(record, at+12, 0x7fffffff);
+        check(!mu_mesh_valid(record.data(), unsigned(record.size())), "bound the mesh translation");
+      }
+    }
+  }
+  auto animation_only = moving;
+  put32(animation_only, 32+0x208, 0);
+  auto motion = inspect_effect_parts({"motion.dat", animation_only});
+  check(motion.size() == 1 && motion.front().reason.empty() && (motion.front().components & EffectPart::Model),
+        "a pose change survives identical triangles and pixels");
+  for (auto [offset, value] : std::array<std::pair<unsigned, unsigned>, 4>{{
+           {0x380, 0x380}, {0x404, 0x7fc00000}, {0x414, 0xffffffff}, {0x424, 0x1f000000}}}) {
+    auto corrupt = moving;
+    put32(corrupt, 32+offset, value);
+    Archive a(corrupt);
+    check(!a.parse() || !Pose(a).read(8), "reject circular animation, NaN time, bad length or opcode");
+  }
+  accepted = rejected = 0;
+  for (unsigned n = 0; n < 10000; ++n) {
+    auto sample = moving;
+    for (unsigned j = 0; j <= n % 4; ++j)
+      sample[32 + 0x340 + random()%0x170] ^= uint8_t(1 + random()%255);
+    if (!(n%9)) sample.resize(random()%sample.size());
+    Archive a(sample);
+    Pose pose(a);
+    Bytes record(32);
+    bool ok = a.parse() && pose.read(8) && pose.surfaces.count(0x60) &&
+              Compiler{a,sample}.compile(0x60, record, &pose);
+    if (ok) {
+      put32(record, 0, unsigned(record.size()));
+      check(mu_mesh_valid(record.data(), unsigned(record.size())), "sampled poses satisfy the game reader");
+      ++accepted;
+    } else ++rejected;
+  }
+  check(accepted && rejected, "animation mutation fuzz reaches successful and refused reads");
+}
+
+// A tiny model, an extra image descriptor for the disc checker, and no game assets.
+void compatibility_checks() {
+  using namespace host::cosmetics;
+  std::vector<uint8_t> data(0x240);
+  std::vector<uint32_t> links;
+  const auto link = [&](uint32_t at, uint32_t to) { put32(data, at, to); links.push_back(at); };
+  put32(data, 8, 0x3dcccccd);
+  link(12, 0x1c);
+  link(0x24, 0x5c);
+  link(0x6c, 0x9c);
+  link(0xa4, 0xac);
+  link(0xb8, 0xc4);
+  link(0xd8, 0x200);
+  put32(data, 0xdc, 0x00080008);
+  const auto stock = archive(data, links, {{"effFoxDataTable", 0}});
+  g_disc["EfFxData.dat"] = stock;
+  auto expected = stock;
+  expected[32 + 0xc8] = data[0xc8] = 255;
+  const auto model = archive(data, links, {{"Models_0_(SBM_EffectModel[]) (pink)", 8}});
+  const auto loose = inspect_effect_parts({"fragment.dat", model});
+  check(loose.size() == 1 && loose[0].bytes == expected, "an exported model gives only its stock-backed color");
+  auto bad_time = model;
+  bad_time[40] ^= 1;
+  const auto wrong = inspect_effect_parts({"fragment.dat", bad_time});
+  check(wrong.size() == 1 && wrong[0].bytes.empty(), "different lifetime cannot identify the exported model");
+  const auto inside = inspect_effect_parts({"pack.dat", with_pointer(expected, 0x1f0, 0x220)});
+  check(inside.size() == 1 && inside[0].bytes.empty(), "a new link in the material prevents matching that model");
+  const auto extra = with_pointer(expected, 0, 0x220); // Separate bank pointer in the table.
+  const auto isolated = inspect_effect_parts({"pack.dat", extra});
+  check(isolated.size() == 1 && isolated[0].bytes == expected, "an independent extra object stays outside a recolor");
+
+  link(0xb4, 0x100);
+  link(0x14c, 0xd8);
+  link(0xa8, 0x160);
+  link(0x170, 0x180);
+  put32(data, 0x180, 0x90000300);
+  put32(data, 0x18c, 0x90000300);
+  data[0x200] = 0xff;
+  auto quad = archive(data, links, {{"effFoxDataTable", 0}});
+  const auto logo = inspect_effect_parts({"quad.dat", quad});
+  check(logo.size() == 1 && logo[0].components == EffectPart::Texture &&
+        logo[0].bytes.size() > MU_FX_SHINE_BYTES && logo[0].bytes.back() == 0,
+        "an added textured quad extracts an image");
+  if (logo.size() == 1 && !logo[0].bytes.empty()) {
+    const auto peer = peer_draw_parts(2, quad, {cosmetic_internal::sha256(logo[0].bytes)});
+    check(peer.size() == 1 && peer[0].patches.size() == 1 && peer[0].patches[0].kind == MU_FX_SHINE &&
+          peer[0].patches[0].offset == 0x9c && peer[0].patches[0].bytes.size() == MU_FX_SHINE_BYTES &&
+          peer[0].patches[0].bytes[0] == 255, "the peer receives just pixels at the retail draw object");
+  }
+  put32(quad, 32 + 0xdc, 0x01000100);
+  const auto short_image = inspect_effect_parts({"quad.dat", quad});
+  check(short_image.size() == 1 && short_image[0].bytes.empty(), "reject a quad with truncated pixels");
+
+  const auto bank = effect_slots_fixture::make(0, nullptr, true);
+  g_disc["EfCaData.dat"] = bank.bytes;
+  auto repacked = with_pointer(bank.bytes, 0x1e8 + 4, 0x1e8 + 12);
+  repacked[bank.image0] ^= 1;
+  const auto pixels = inspect_effect_parts({"pack.dat", repacked});
+  auto only_image = bank.bytes;
+  only_image[bank.image0] ^= 1;
+  check(pixels.size() == 1 && pixels[0].bytes == only_image, "repacked models leave particle textures installable");
+
+  data.assign(0x300, 0);
+  links.clear();
+  link(4, 0x200);
+  link(0x48, 0x60);
+  link(0x6c, 0x70); // Falco's fourth item, leaving the third absent.
+  link(0x80, 0x98);
+  link(0x98, 0xa0);
+  link(0xb0, 0xe0);
+  link(0xe8, 0xf0);
+  link(0xfc, 0x108);
+  link(0x120, 0x140);
+  put32(data, 0x124, 0x80008);
+  for (const auto& [file, name, label] : {std::tuple{"PlFc.dat", "ftDataFalco", "Falco Phantasm"},
+       std::tuple{"PlSk.dat", "ftDataSeak", "All effects"}, std::tuple{"PlMs.dat", "ftDataMars", "Sword trail"}}) {
+    auto before = archive(data, links, {{name, 0}});
+    g_disc[file] = before;
+    const bool trail = std::strcmp(file, "PlMs.dat") == 0;
+    auto after = before;
+    after[32 + (trail ? 0x280 : 0x10c)] = 42;
+    auto mixed = after;
+    if (std::strcmp(file, "PlFc.dat")) mixed[32 + 0x72] = 99;
+    if (std::strcmp(file, "PlSk.dat") == 0) mixed = effect_slots_fixture::move_root(mixed, 32);
+    const auto result = inspect_effect_parts({file, mixed});
+    check(std::any_of(result.begin(), result.end(), [&](const EffectPart& p) {
+      return p.name == label && p.bytes == after;
+    }), label);
+  }
+  link(0xe4, 0x170);
+  link(0x178, 0x180);
+  link(0x18c, 0x198);
+  link(0xf8, 0x210);
+  link(0x25c, 0x120);
+  put32(data, 0x24c, 0x01010000);
+  auto two = archive(data, links, {{"ftDataSeak", 0}});
+  g_disc["PlSk.dat"] = two;
+  two[32 + 0x19c] = 67;
+  auto converted = two;
+  put32(converted, 32 + 0x128, 14); // I4 -> CMPR, same length but different encoding.
+  converted[32 + 0x140] = 71;
+  const auto adjacent = inspect_effect_parts({"PlSk.dat", effect_slots_fixture::move_root(converted, 32)});
+  check(adjacent.size() == 1 && adjacent[0].bytes == two, "keep the next recolor without misreading converted pixels");
 }
 
 int made_here(const fs::path& folder) {
@@ -342,6 +735,8 @@ int made_here(const fs::path& folder) {
   v = check_effect((folder / "Honduran Punch.dat").u8string());
   check(v.verdict.empty() && v.reason == "The game disc is needed to check it.", "no disc: not checked");
   parts_checks(folder);
+  compatibility_checks();
+  mesh_checks();
   return failures;
 }
 
@@ -452,6 +847,26 @@ int schema_checks(const fs::path& iso) {
   }
   check(layers == 199, "all named layers");
   const auto& stock = g_disc.at("EfFxData.dat");
+  // Build standalone resources from the pinned retail bank. Compare the
+  // entire reconstructed file, including commands next to the operands.
+  for (const auto& [label, start, bytes, pixel] : {
+           std::tuple{"Particles", 0x80, 1344, 0x107},
+           std::tuple{"Particles_0_(HSD_Particle[])", 0xb8, 128, 0x107},
+           std::tuple{"ParticleImages_0_(HSD_TexGraphic[])", 0x600, 4128, 0x620}}) {
+    auto expected = stock;
+    expected[32 + pixel] ^= 0x40;
+    std::vector<uint8_t> data(expected.begin() + 32 + start, expected.begin() + 32 + start + bytes);
+    if (pixel == 0x620) {
+      put32(data, 24, 32);
+      put32(data, 28, bytes);
+    }
+    if (start == 0x80) data[0x52a] ^= 1;
+    auto parts = inspect_effect_parts({"loose.dat", archive(data, {}, {{label, 0}})});
+    check(parts.size() == 1 && parts[0].bytes == expected, "only the loose color or image reaches the renderer");
+    data[0] ^= 1;
+    parts = inspect_effect_parts({"loose.dat", archive(data, {}, {{label, 0}})});
+    check(parts.size() == 1 && !parts[0].reason.empty(), "reject a different particle header");
+  }
   for (const auto& [target, fighter, name, offset, kind, invalid] : {
            std::tuple{"EfFxData.dat", 2, "Shine", 0x1C284u, fx::Kind::Rgba, 0x01020304u},
            std::tuple{"EfFxData.dat", 2, "Laser ring", get32(stock, 0x20 + 0x1D96C) + 1, fx::Kind::TevValue, 0xFFFFu},
@@ -517,7 +932,7 @@ int schema_checks(const fs::path& iso) {
         auto unsafe = edited;
         unsafe[0x20 + protected_byte] ^= 1;
         const auto refused = inspect_effect_parts({"EfFxData.dat", effect_slots_fixture::move_root(unsafe, 40)});
-        check(refused.size() == 1 && refused.front().reason == "It changes data used by the game." &&
+        check(refused.size() == 1 && refused.front().reason == "This could affect gameplay." &&
               refused.front().bytes.empty(), "timing, opcode and generator rate edits are refused");
       }
     }
@@ -691,8 +1106,9 @@ int real(const fs::path& folder) {
       const auto altered_attr = get32(retail, 0x20 + article + 4);
       model[0x20 + altered_attr] ^= 1;
       const auto mixed = host::cosmetics::inspect_effect_parts({file, model});
-      check(!mixed.empty() && std::all_of(mixed.begin(), mixed.end(), [](const auto& p) { return p.bytes.empty(); }),
-            "a projectile attribute edit refuses the mixed article file");
+      check(!mixed.empty() && std::all_of(mixed.begin(), mixed.end(), [](const auto& p) {
+              return p.bytes.empty() && p.reason == "This could affect gameplay.";
+            }), "a projectile attribute edit refuses the mixed article file");
     }
     auto tint = g_disc.at("PlFx.dat");
     // Laser files saved by an editor can move every object and switch a

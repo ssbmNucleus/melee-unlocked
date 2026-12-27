@@ -929,7 +929,12 @@ void NetplayClient::OnData(Packet& packet, ENetPeer* peer) {
     }
     case NP_MSG_SLIPPI_CHAT_MESSAGE: {
       auto s = ReadChatMessage(packet);
-      if (!s->error) { std::lock_guard<std::mutex> lk(chat_mutex_); remote_chat_message_selection_ = std::move(s); }
+      if (!s->error) {
+        std::lock_guard<std::mutex> lk(chat_mutex_);
+        if (!keep_every_chat) remote_chat_.clear();
+        else if (remote_chat_.size() == REMOTE_CHAT_MAX) remote_chat_.pop_front();
+        remote_chat_.push_back(*s);
+      }
       break;
     }
     case NP_MSG_MU_BUILD: {
@@ -2860,22 +2865,18 @@ void NetplayClient::SendChatMessage(int message_id) {
 PlayerSelections NetplayClient::GetSlippiRemoteChatMessage(bool chat_enabled) {
   std::lock_guard<std::mutex> lk(chat_mutex_);
   PlayerSelections copied;
-  if (remote_chat_message_selection_ && chat_enabled) {
-    copied.message_id = remote_chat_message_selection_->message_id;
-    copied.player_idx = remote_chat_message_selection_->player_idx;
-    remote_chat_message_selection_->message_id = 0;
-    remote_chat_message_selection_->player_idx = 0;
-  } else {
-    copied.message_id = 0; copied.player_idx = 0;
-    if (remote_chat_message_selection_ && !chat_enabled && remote_chat_message_selection_->message_id > 0 &&
-        remote_chat_message_selection_->message_id != CHAT_MSG_CHAT_DISABLED) {
-      auto spac = std::make_unique<Packet>();
-      *spac << (uint8_t)NP_MSG_SLIPPI_CHAT_MESSAGE << (int)CHAT_MSG_CHAT_DISABLED << player_idx_;
-      SendAsync(std::move(spac));
-      remote_sent_chat_message_id = 0;
-      remote_chat_message_selection_ = nullptr;
-    }
+  copied.message_id = 0; copied.player_idx = 0;
+  if (remote_chat_.empty()) return copied;
+  if (chat_enabled) {
+    copied.message_id = remote_chat_.front().message_id;
+    copied.player_idx = remote_chat_.front().player_idx;
+  } else if (remote_chat_.front().message_id != CHAT_MSG_CHAT_DISABLED) {
+    auto spac = std::make_unique<Packet>();
+    *spac << (uint8_t)NP_MSG_SLIPPI_CHAT_MESSAGE << (int)CHAT_MSG_CHAT_DISABLED << player_idx_;
+    SendAsync(std::move(spac));
+    remote_sent_chat_message_id = 0;
   }
+  remote_chat_.pop_front();
   return copied;
 }
 uint8_t NetplayClient::GetSlippiRemoteSentChatMessage(bool chat_enabled) {

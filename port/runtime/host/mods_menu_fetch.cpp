@@ -36,14 +36,17 @@ void fetch_page(const std::string& key) {
   if (mode == 1) {
     InstalledFiles by_file;
     auto rows = scan_installed(category, &by_file);
-    // A character skin with no online form (costume_slots.h): it plays offline as installed, and online
-    // its slot is the standard costume. Said first in its description; nothing else changes.
     for (auto& c : rows) {
-      std::string why;
-      bool read_failed = false;
-      if (c.kind == "character_costume" && !c.file_name.empty() &&
-          !host::costume_slots::plays_online(c.asset_id, c.file_name, &why, &read_failed) && !read_failed)
-        c.description = "Offline only: online it plays as the standard costume. " + c.description;
+      if (c.kind != "character_costume" || c.file_name.empty()) continue;
+      const auto [status, reason] = host::costume_slots::playability(c.asset_id, c.file_name);
+      if (status == host::costume_slots::Playability::Project)
+        c.description = "Project replacement. Uses a standard color slot. Removed colors are skipped. " + c.description;
+      else if (status == host::costume_slots::Playability::Unavailable)
+        c.description = "Unavailable. " + (reason.empty() ? "Cannot verify the standard costume." : reason) +
+                        " Character select skips this skin. " + c.description;
+      else if (status == host::costume_slots::Playability::OfflineOnly)
+        c.description = "Offline only. In Versus, pick your fighter and press X or Y to cycle skins. "
+                        "Online matches use the standard costume even if you select this skin. " + c.description;
     }
     // Manage is one whole list (what is installed), no pages.
     result.status = kReady;

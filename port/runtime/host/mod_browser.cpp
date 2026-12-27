@@ -188,7 +188,7 @@ std::string player_message(const host::http::Response& r) {
            : r.status == 404 || r.status == 410 ? "SSBM Nucleus no longer offers this."
            : r.status >= 500                  ? "SSBM Nucleus had an error."
                                               : "SSBM Nucleus answered " + std::to_string(r.status) + ".";
-  default: return "The download stopped before it finished.";   // dropped, cancelled, not written
+  default: return "Download interrupted.";   // dropped, cancelled, not written
   }
 }
 

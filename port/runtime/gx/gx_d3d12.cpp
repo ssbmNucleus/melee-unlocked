@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <fstream>
+#include <future>
 #include <string>
 #include <filesystem>
 #include <unordered_map>
@@ -40,6 +41,7 @@
 #include "slippi_host.h"
 #include "gx_shader.h"
 #include "d3d_fallback_shader.h"
+#include "crt_shader.h"
 #include "present_shader.h"
 #include "gx_texture.h"
 #include "texture_cache_lru.h"
@@ -718,6 +720,9 @@ class D3D12Backend : public Backend {
   ComPtr<ID3D12PipelineState> blit_pso_, blit_msaa_pso_;
   ComPtr<ID3DBlob> blit_vs_, blit_ps_;
   ID3D12PipelineState* efb_blit_pso();
+  HRESULT make_blit_pso(ID3DBlob* pixel_shader, UINT samples, ComPtr<ID3D12PipelineState>& pso);
+  std::shared_future<ComPtr<ID3D12PipelineState>> crt_pso_;
+  ID3D12PipelineState* crt_pso();
   UINT rtv_size_ = 0, srv_size_ = 0, sampler_size_ = 0;
   Ring vertex_ring_, index_ring_, constant_ring_, upload_ring_;
   // One simulation frame's geometry: its whole vertex stream and each draw's index list, uploaded on
@@ -1841,17 +1846,34 @@ ID3D12Resource* D3D12Backend::update_video_texture(
 
 ID3D12PipelineState* D3D12Backend::efb_blit_pso() {
   auto& pso = msaa_on() ? blit_msaa_pso_ : blit_pso_;
-  if (pso) return pso.Get();
+  if (!pso) check(make_blit_pso(blit_ps_.Get(), msaa_on() ? msaa_samples_ : 1, pso), "blit pso");
+  return pso.Get();
+}
+
+HRESULT D3D12Backend::make_blit_pso(ID3DBlob* pixel_shader, UINT samples, ComPtr<ID3D12PipelineState>& pso) {
   D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
   pd.pRootSignature = blit_root_.Get();
-  pd.VS = {blit_vs_->GetBufferPointer(), blit_vs_->GetBufferSize()}; pd.PS = {blit_ps_->GetBufferPointer(), blit_ps_->GetBufferSize()};
+  pd.VS = {blit_vs_->GetBufferPointer(), blit_vs_->GetBufferSize()}; pd.PS = {pixel_shader->GetBufferPointer(), pixel_shader->GetBufferSize()};
   pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
   pd.SampleMask = UINT_MAX;
   pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID; pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE; pd.RasterizerState.DepthClipEnable = TRUE;
   pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-  pd.NumRenderTargets = 1; pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM; pd.SampleDesc.Count = msaa_on() ? msaa_samples_ : 1;
-  check(device_->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)), "blit pso");
-  return pso.Get();
+  pd.NumRenderTargets = 1; pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM; pd.SampleDesc.Count = samples;
+  return device_->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso));
+}
+
+// The CRT look's pipeline, or null while its thread still builds it (see the Vulkan renderer).
+ID3D12PipelineState* D3D12Backend::crt_pso() {
+  if (!crt_pso_.valid())
+    crt_pso_ = std::async(std::launch::async, [this] {
+      ComPtr<ID3DBlob> code, err;
+      ComPtr<ID3D12PipelineState> pso;
+      if (FAILED(D3DCompile(kCrtShader, strlen(kCrtShader), nullptr, nullptr, nullptr, "PS", "ps_5_0", 0, 0, &code, &err)) ||
+          FAILED(make_blit_pso(code.Get(), 1, pso)))
+        host::log("d3d12: the CRT look is unavailable (%s)", err ? (const char*)err->GetBufferPointer() : "pipeline creation failed");
+      return pso;
+    }).share();
+  return crt_pso_.wait_for(std::chrono::seconds(0)) == std::future_status::ready ? crt_pso_.get().Get() : nullptr;
 }
 
 void D3D12Backend::draw_video_background(
@@ -2451,9 +2473,6 @@ void D3D12Backend::present_efb(const EfbCopy& c) {
   if (vh > wh) { vh = wh; vw = wh * aspect; }
   D3D12_VIEWPORT vp{(ww - vw) * 0.5f, (wh - vh) * 0.5f, vw, vh, 0, 1};
   D3D12_RECT sc{0, 0, client_w_, client_h_};
-  list_->RSSetViewports(1, &vp);
-  list_->RSSetScissorRects(1, &sc);
-  list_->SetPipelineState(blit_pso_.Get());
   list_->SetGraphicsRootSignature(blit_root_.Get());
   list_->SetGraphicsRootDescriptorTable(0, g);
   const float src_w = (float)efb_w_, src_h = (float)efb_h_;
@@ -2465,6 +2484,15 @@ void D3D12Backend::present_efb(const EfbCopy& c) {
   // own tap counts; using the horizontal count for both left vertical edges aliasing.
   constants.taps[0] = (float)std::clamp((int)std::lround((double)c.src_w * scale_ / std::max(vw, 1.0f)), 1, 4);
   constants.taps[1] = (float)std::clamp((int)std::lround((double)c.src_h * scale_ / std::max(vh, 1.0f)), 1, 4);
+  const int look = RenderOptions::live_crt_filter().load(std::memory_order_relaxed);
+  ID3D12PipelineState* crt = look ? crt_pso() : nullptr;
+  if (crt) {
+    vp.TopLeftX = std::floor(vp.TopLeftX); vp.TopLeftY = std::floor(vp.TopLeftY);
+    constants = crt_constants(look, constants, (float)c.src_h, vw, vh);
+  }
+  list_->RSSetViewports(1, &vp);
+  list_->RSSetScissorRects(1, &sc);
+  list_->SetPipelineState(crt ? crt : blit_pso_.Get());
   list_->SetGraphicsRoot32BitConstants(1, kPresentDwords, &constants, 0);
   list_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
   list_->DrawInstanced(3, 1, 0, 0);

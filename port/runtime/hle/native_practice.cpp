@@ -189,11 +189,11 @@ void tick() {
   {
     static bool played = false, session_was = false;
     static int session_mode_seen = -1;
-    const bool session = slippi::online::session_mode() >= 0;
+    const bool session = slippi::online::connection_mode() >= 0;   // a drill between games ends nothing
     const bool match_running = slippi::online::is_online_match();
     const bool session_ended = session_was && !session;
     session_was = session;
-    if (session) session_mode_seen = slippi::online::session_mode();
+    if (session) session_mode_seen = slippi::online::connection_mode();
     if (session && match_running) played = true;
     if (session_ended && played) {
       played = false;

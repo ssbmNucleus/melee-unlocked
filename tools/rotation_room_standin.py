@@ -385,8 +385,9 @@ class App:
                 r = next((r for r in self.rooms.values() if r.invite_hash == http.hash_token(b['invite'])), None)
                 if r:
                     self.expire(r, now)
-                require(r and r.id in self.rooms and now < min(r.invite_until, r.closes) and len(r.seats) < 8
-                        and (r.version, r.build) == (b['version'], b['build']), 'join_refused', 404)
+                require(r and r.id in self.rooms and now < min(r.invite_until, r.closes), 'join_refused', 404)
+                require((r.version, r.build) == (b['version'], b['build']), 'wrong_version', 404)
+                require(len(r.seats) < 8, 'room_full', 404)
             r.join(b, now, binding, mid)
         reply = dict(id=r.id, member_id=mid, token=r.seats[mid].rotate(), state=r.snapshot())
         if kind == 'create':

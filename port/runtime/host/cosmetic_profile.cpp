@@ -435,6 +435,7 @@ std::vector<uint8_t> load_runtime_asset_locked(const AssetRecord& asset, std::st
     *error = "Missing stock effect.";
     return {};
   }
+  if (is_effect_part(asset)) limit = std::max(limit, 1024u * 1024);
   if (!safe_relative_path(asset.stored_path) ||
       !read_bounded(stored_asset_path(asset.stored_path), limit, &bytes, error, read_failed)) return {};
   if (sha256(bytes) != asset.info.sha256) {
@@ -463,7 +464,12 @@ std::vector<uint8_t> load_runtime_asset_locked(const AssetRecord& asset, std::st
       return {};
     }
     if (!costume_structure_safe(bytes, retail, &defect)) {
-      *error = asset.info.name + ": " + defect + "."; return {};
+      // Only the working copy changes. Recheck its draw safety and joint count too.
+      auto fitted = model_check::fit_costume_textures(bytes, defect);
+      if (fitted.empty() || !costume_draw_safe(fitted, &defect) || !costume_structure_safe(fitted, retail, &defect)) {
+        *error = asset.info.name + ": " + defect + "."; return {};
+      }
+      bytes = std::move(fitted);
     }
     if (extra_colour) *extra_colour = dat.extra_colour;
   } else if (asset.info.kind == "fighter_sound") {
@@ -498,11 +504,15 @@ std::vector<uint8_t> load_runtime_asset_locked(const AssetRecord& asset, std::st
   } else if (asset.info.kind == "pause_screen") {
     if (asset.info.target_path != "GmPause.usd" || !pause_screen_valid(bytes, error)) return {};
   } else if (asset.info.kind == "stage_visual" || asset.info.kind == "effect_visual") {
-    VisualLayout layout;
-    if (!parse_visual_layout(bytes, &layout, error)) {
-      *error = asset.info.name + ": " + *error; return {};
+    // Parts have their own strict format check, including fixed-size draw images.
+    if (is_effect_part(asset)) {
+      if (!validate_effect_part(asset, bytes, error)) return {};
+    } else {
+      VisualLayout layout;
+      if (!parse_visual_layout(bytes, &layout, error)) {
+        *error = asset.info.name + ": " + *error; return {};
+      }
     }
-    if (is_effect_part(asset) && !validate_effect_part(asset, bytes, error)) return {};
     // A stage the game cannot draw is refused like a costume is: the stage keeps the disc's own file.
     std::string defect;
     if (asset.info.kind == "stage_visual" && !stage_draw_safe(bytes, &defect)) { *error = asset.info.name + ": " + defect; return {}; }

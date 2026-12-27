@@ -12,6 +12,7 @@ foreach(case IN ITEMS session_logs net_diagnostics)
 endforeach()
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 mu_fixture_test(port_online_menu "${CMAKE_CURRENT_LIST_DIR}/online_menu_test.py")
+mu_fixture_test(port_training_queue "${CMAKE_CURRENT_LIST_DIR}/training_queue_test.py")
 mu_fixture_test(port_results_sjis_labels "${CMAKE_CURRENT_LIST_DIR}/results_sjis_labels_test.py")
 mu_fixture_test(port_slippi_title "${CMAKE_CURRENT_LIST_DIR}/slippi_title_test.py")
 # X / Y on the online Teams select reaches the installed skins (mn/mncharsel.c mu_css_costume_press).

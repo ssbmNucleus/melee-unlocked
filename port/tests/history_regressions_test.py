@@ -71,6 +71,9 @@ void HSD_SisLib_803A6B98(Text* t, float x, float y, const char*) {
 void HSD_SisLib_803A74F0(Text*, int row, const GXColor*) { assert(row % 2 == 0); }
 std::string shown[6];
 int updates;
+struct { int connected; } queue;
+float chat_top;
+void mu_slippi_training_chat_begin(int canvas, float, float y) { assert(canvas == 3); chat_top = y; }
 void HSD_SisLib_803A70A0(Text*, int i, const char*, const char* text) {
   shown[i] = text;
   ++updates;
@@ -87,7 +90,12 @@ int main() {
   assert(shown[1] == "Searching" && shown[3] == "Direct" && shown[5] == "Press B to cancel");
   set_lines("Match found", "", "");
   assert(ys.size() == 6 && shown[1] == "Match found" && shown[3].empty() && shown[5].empty());
-  assert(updates == 12);
+  assert(updates == 12 && chat_top == 0);
+  // A drill with an opponent connected also has chat lines, under these and the timer.
+  text = nullptr;
+  queue.connected = 1;
+  set_lines("Connected to Ben", "L+R+Z", "");
+  assert(chat_top == 88);
 }
 ''')
 

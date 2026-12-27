@@ -87,6 +87,7 @@ int mu_mods_row_action(const Row* r, int selected, int line)
 int mu_mods_gallery_list_back(void)
 {
     if (!mu_mods_gallery_running()) return 0;
+    if (mu_fx_grid_active()) return mu_fx_grid_input(HSD_PAD_B, 0, 0) == MU_MODS_REBUILD;
     if (mu_mods_head.generation == MU_MENU_PARTS_LIST) {
         if (!mu_mods_host_change(MU_MENU_PARTS_BACK)) return 0;
         mu_mods_base = parts_base;
@@ -125,6 +126,7 @@ int mu_mods_gallery_list(int selected, int line, unsigned int trigger, int left,
     if (!mu_mods_gallery_running()) return MU_MODS_RETAIL;
     mu_mods_spinner_gone();   /* the list's scene: the viewer's texts went with the viewer */
     mu_mods_remove_asked = -1;   /* (Manage: back from the viewer, a removal asks again) */
+    if (mu_fx_grid_active()) return mu_fx_grid_input(trigger, left, right);
     if (mu_lobby_list_leaving()) return MU_MODS_LEAVE;   /* a lobby joined: to its Teams select */
     if (mu_mods_leave_for_search) {
         mu_mods_leave_for_search = 0;

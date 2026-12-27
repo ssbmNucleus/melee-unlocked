@@ -386,6 +386,9 @@ class NetplayClient {
   std::array<uint8_t, 6> FetchGamePrepStep(uint8_t index) { return game_prep_.fetch(index); }
   void SendAsync(std::unique_ptr<Packet> packet);
   uint8_t remote_sent_chat_message_id = 0;
+  // Training Mode shows every message, however close together. The select screen shows the newest of
+  // those that came while it was away, so it clears this once it has read what Training left.
+  std::atomic<bool> keep_every_chat{true};
   // The opponents' builds (NP_MSG_MU_BUILD), and when the connection completed. early_pads: the
   // build takes early inputs (a trailing byte older builds never sent and never read).
   struct RemoteBuild { bool received = false, incompatible_content = false; bool early_pads = false, pings = false;
@@ -550,7 +553,7 @@ class NetplayClient {
   bool recovering_ = false;
   std::mutex pad_mutex_, ack_mutex_, async_mutex_;
   // timing_mutex_: last_frame_timing_, has_game_started_, frame_offset_data_ (network thread and game
-  // thread). chat_mutex_: remote_chat_message_selection_. selection_mutex_: match_info_ (the network
+  // thread). chat_mutex_: remote_chat_. selection_mutex_: match_info_ (the network
   // thread merges remote selections, the game thread reads, resets and sets its own; the player_idx
   // fields are written once in the constructor and read without it).
   // Selection receipt takes selection_mutex_, timing_mutex_ and pad_mutex_ together so its
@@ -604,7 +607,8 @@ class NetplayClient {
   std::vector<int> failed_connections_;
   MatchInfo match_info_;
   const int mode_;
-  std::unique_ptr<PlayerSelections> remote_chat_message_selection_;
+  static constexpr size_t REMOTE_CHAT_MAX = 16;
+  std::deque<PlayerSelections> remote_chat_;   // oldest first
   std::mutex build_mutex_;
   RemoteBuild remote_build_[REMOTE_PLAYER_MAX];
   ChoiceVerdict ChoiceLocked(ChoiceRule rule);  // caller holds build_mutex_

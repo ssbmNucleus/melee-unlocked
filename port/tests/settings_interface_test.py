@@ -427,7 +427,7 @@ def check_quality(root):
         retro=1, look_fighter=2, look_stage=3, look_menus=4, look_unfiltered=1,
         look_full_models=1, look_cap_lifted=1, look_saved_fps=120, look_saved_subframe=1,
         look_colours=1, look_background=2, look_background_rgb="112233",
-        crt_filter=2, crt_curve=1.8, shaderpreset="legacy.slangp",
+        crt_curve=1.8, shaderpreset="legacy.slangp",
         sharpness=0.5, ssao=0.5, brightness=1.2, contrast=1.3, vibrance=1.4,
         dumptextures=1, arcade_hitboxes=1, arcade_projectile_hitboxes=1,
         arcade_hitboxes_behind=1, arcade_camera_2d=1, arcade_combo_counter=1, arcade_backdrop=2,
@@ -435,7 +435,7 @@ def check_quality(root):
     )
     original = ("scale 1\nssaa 1\nanisotropy 1\nfps 60\nsubframe 0\nfuture_setting keep\n"
                 + "".join(f"{key} {value}\n" for key, value in retired.items())
-                + "videobackgrounds 0\nvolume 55\n").encode("utf-8")
+                + "crt_filter 2\nvideobackgrounds 0\nvolume 55\n").encode("utf-8")
     path.write_bytes(original)
     loaded = rows(command(path))
     assert loaded["quality"]["value"] == 0 and loaded["volume"]["value"] == 55
@@ -443,6 +443,10 @@ def check_quality(root):
     assert not (retired.keys() & loaded.keys())
     arcade = loaded["arcade_look"]
     assert arcade["type"] == "toggle" and arcade["label"] == "Arcade look" and arcade["value"] is False
+    crt = loaded["crt_filter"]
+    assert (crt["type"], crt["label"], crt["tab"], crt["group"]) == ("choice", "CRT look", "Video", arcade["group"])
+    assert list(choices(crt)) == [0, 1, 2] and crt["default"] == 0 and crt["order"] == arcade["order"] + 1
+    assert crt["applies"] == "live" and crt["value"] == 2   # kept from the version that last had it
     assert path.read_bytes() == original
     # No-op Apply leaves the old file byte-identical.
     command(path, [edit("volume", 55)])
@@ -451,7 +455,7 @@ def check_quality(root):
     values = command(path, [edit("volume", 56)])["values"]
     assert values["volume"] == 56 and values["quality"] == 0
     written = dict(line.split(maxsplit=1) for line in path.read_text(encoding="utf-8").splitlines())
-    assert written["videobackgrounds"] == "0"
+    assert written["videobackgrounds"] == "0" and written["crt_filter"] == "2"
     assert not (retired.keys() & written.keys()) and written["future_setting"] == "keep" and written["volume"] == "56"
 
     before = path.read_bytes()
@@ -462,6 +466,14 @@ def check_quality(root):
         values = command(path, [edit("arcade_look", enabled)])["values"]
         assert values["arcade_look"] is enabled
         assert rows(command(path))["arcade_look"]["value"] is enabled
+
+    for look in (1, 2, 0):
+        assert command(path, [edit("crt_filter", look)])["values"]["crt_filter"] == look
+        assert rows(command(path))["crt_filter"]["value"] == look
+    command(path, [edit("crt_filter", 3)], error="'crt_filter'")
+    for unknown in ("3", "-1", "on"):
+        path.write_text(f"crt_filter {unknown}\n", encoding="utf-8")
+        assert rows(command(path))["crt_filter"]["value"] == 0
 
 
 def check_availability(root):
@@ -491,7 +503,15 @@ def check_availability(root):
     path.write_text("backend vulkan\nvulkanfound 0\n", encoding="utf-8")
     backend = rows(command(path, fixture="linux"))["backend"]
     assert backend["value"] == "vulkan" and choices(backend)["vulkan"]["available"] is False
+    assert rows(command(path, fixture="linux"))["crt_filter"].get("enabled", True)
     assert command(path, [edit("backend", "d3d12")], fixture="linux")["values"]["backend"] == "d3d12"
+    # Every renderer but OpenGL, "d3d12" on Linux and Mac, draws the CRT look.
+    reason = "The CRT look needs the Vulkan graphics backend."
+    for platform in ("linux", "macos"):
+        rejects(path, rows(command(path, fixture=platform))["crt_filter"], 1, reason, fixture=platform)
+    for backend in ("d3d12", "d3d11"):
+        path.write_text(f"backend {backend}\nvulkandefault 1\n", encoding="utf-8")
+        assert rows(command(path, fixture="windows"))["crt_filter"].get("enabled", True)
 
     path.write_text("", encoding="utf-8")
     registry = rows(command(path, **executable))

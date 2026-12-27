@@ -7,6 +7,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "cosmetic_mods_internal.h"
 #include "effect_slots.h"
+#include "../gx/gx_texture.h"
 #include "opponent_skins.h"
 #include "../abi/mu_effect_draw.h"
 #include "release_scope.h"
@@ -88,6 +89,27 @@ std::string selection_of(const std::string& target) { return target + "#effects"
 unsigned first_player(const std::string& target) { return effect_is_shared(target) ? 0 : 1; }
 unsigned last_player(const std::string& target) { return effect_is_shared(target) ? 0 : 4; }
 
+bool valid_player(const std::string& target, unsigned p) {
+  return effect_is_shared(target) ? p == 0 : p >= 1 && p <= kEffectOnline;
+}
+
+// Old profiles followed the seat assigned by matchmaking. Capture it once,
+// before either the first announcement or local binding. Until then the
+// gallery shows P1. An explicit edit commits the displayed choice instead.
+void migrate_online(unsigned seat) {
+  if (seat < 1 || seat > 4) return;
+  bool changed = false;
+  for (auto& [target, parts] : g_profile.effect_picks)
+    for (auto& [part, picks] : parts)
+      if (picks.needs_online_slot) {
+        picks[0] = picks[seat];
+        picks.needs_online_slot = false;
+        changed = true;
+      }
+  std::string error;
+  if (changed && !save_profile_locked(&error)) host::log("cosmetics: saving Online picks: %s", error.c_str());
+}
+
 EffectPick pick_of(const AssetRecord& asset) {
   const unsigned components = unsigned(asset.source_id[std::strlen(kEffectPartSource)] - '0');
   const auto& id = asset.info.id;
@@ -100,6 +122,13 @@ AssetRecord* picked_effect(const EffectPick& pick, const std::string& target, co
   auto* asset = asset_by_id(id);
   return asset && is_effect_part(*asset) && asset->info.target_path == target &&
          asset->info.costume == part && pick_of(*asset) == pick ? asset : nullptr;
+}
+
+bool website_ref(const AssetRecord& asset, slippi::skin_wire::Effect& ref) {
+  const auto& origin = asset.effect_origin;
+  ref = {{origin.mod, origin.file, {}}, {}};
+  return origin.mod && origin.file && slippi::skin_wire::from_hex(origin.sha256, &ref.file.sha256) &&
+         slippi::skin_wire::from_hex(asset.info.sha256, &ref.part);
 }
 
 const EffectPick* unanimous(const std::string& target, const std::array<EffectPick, 5>& picks) {
@@ -236,16 +265,15 @@ LocalEffects local_effects(uint8_t port, uint8_t fighter) {
     return effects;
   std::lock_guard<std::mutex> lock(g_mutex);
   if (!g_profile.enabled) return effects;
+  migrate_online(port + 1);
   for (const auto& [target, parts] : g_profile.effect_picks) {
     if (!effect_fighter_matches(fighter, target)) continue;
     std::vector<uint8_t> stock;
     for (const auto& [part, picks] : parts) {
-      const auto* asset = picked_effect(picks[port + 1], target, part);
+      const auto* asset = picked_effect(picks[0], target, part);
       if (!asset) continue;
-      const auto& origin = asset->effect_origin;
-      wire::Effect ref{{origin.mod, origin.file, {}}, {}};
-      const bool has_ref = origin.mod && origin.file && wire::from_hex(origin.sha256, &ref.file.sha256) &&
-                           wire::from_hex(asset->info.sha256, &ref.part);
+      wire::Effect ref{};
+      const bool has_ref = website_ref(*asset, ref);
       std::string error;
       const auto bytes = load_runtime_asset_locked(*asset, &error);
       if (bytes.empty()) continue;
@@ -280,6 +308,7 @@ static std::vector<uint8_t> effect_draw_payload(const std::string& target, unsig
   std::lock_guard<std::mutex> lock(g_mutex);
   const auto file = g_profile.effect_picks.find(target);
   const bool installed = g_profile.enabled && file != g_profile.effect_picks.end();
+  if (installed && lookup && !shared) migrate_online(local_port);
   const bool received = std::any_of(peers.begin(), peers.end(), [&](const auto& peer) {
     return peer && std::any_of(peer->begin(), peer->end(), [&](const auto& part) { return part->target == target; });
   });
@@ -325,7 +354,7 @@ static std::vector<uint8_t> effect_draw_payload(const std::string& target, unsig
     std::map<std::string, unsigned> owners;
     for (unsigned port = shared ? 0 : 1; port <= (shared ? 0u : 4u); ++port) {
       if (!(ports & (1u << port))) continue;
-      if (auto* asset = picked_effect(picks[port], target, part))
+      if (auto* asset = picked_effect(picks[lookup ? 0 : port], target, part))
         owners[asset->info.id] |= 1u << port;
     }
     for (const auto& [id, mask] : owners) {
@@ -460,7 +489,7 @@ bool assign_effect_locked(Profile* profile, const AssetRecord& asset, std::strin
     auto& parts = profile->effect_picks[target];
     const auto [added, inserted] = parts.try_emplace(asset.info.costume);
     if (inserted)
-      for (unsigned p = first_player(target); p <= last_player(target); ++p) added->second[p] = pick_of(asset);
+      for (unsigned p = 0; p <= last_player(target); ++p) added->second[p] = pick_of(asset);
     mark_picks(profile, target);
     return true;
   }
@@ -608,7 +637,7 @@ void load_effect_slots(const json& profile, Profile* out) {
       for (auto part = target->begin(); part != target->end(); ++part) {
         if (part.key().size() > 64 || !part->is_array() || part->size() != 5) continue;
         auto& ports = parts[part.key()];
-        for (unsigned p = first_player(target.key()); p <= last_player(target.key()); ++p) {
+        for (unsigned p = 0; p <= last_player(target.key()); ++p) {
           const auto& record = (*part)[p];
           if (!record.is_object()) continue;
           const auto read = [&](const char* key) {
@@ -617,6 +646,10 @@ void load_effect_slots(const json& profile, Profile* out) {
                        ? v->get<std::string>() : std::string();
           };
           ports[p] = {read("color"), read("texture"), read("model")};
+        }
+        if (!effect_is_shared(target.key()) && ports[0] == EffectPick{} && !(*part)[0].contains("online")) {
+          ports.needs_online_slot = true;
+          ports[0] = ports[1];
         }
       }
     }
@@ -640,6 +673,10 @@ json effect_picks_json(const Profile& profile) {
       auto& records = file[part] = json::array();
       for (const auto& pick : ports) {
         json record = json::object();
+        if (records.empty() && !effect_is_shared(target)) {
+          if (ports.needs_online_slot) { records.push_back(std::move(record)); continue; }
+          record["online"] = true;  // Distinguishes Standard from a pre-Online profile.
+        }
         if (!pick.color.empty()) record["color"] = pick.color;
         if (!pick.texture.empty()) record["texture"] = pick.texture;
         if (!pick.model.empty()) record["model"] = pick.model;
@@ -662,13 +699,78 @@ json effect_slots_json(const Profile& profile) {
 
 }  // namespace cosmetic_internal
 
+EffectSample effect_sample(const std::string& id, std::vector<uint8_t>* preview) {
+  namespace patch = slippi::effect_patch;
+  EffectSample sample;
+  std::lock_guard<std::mutex> lock(g_mutex);
+  const auto* asset = asset_by_id(id);
+  if (!asset || !is_effect_part(*asset)) return sample;
+  std::string error;
+  auto bytes = load_runtime_asset_locked(*asset, &error);
+  if (bytes.empty()) return sample;
+  const auto& target = asset->info.target_path;
+  std::vector<uint8_t> stock;
+  if (!clean_effect_file(target, &stock)) return sample;
+  std::vector<EffectDrawPatch> draws;
+  uint32_t root;
+  if (!effect_draw_patches(*asset, stock, bytes, &root, &draws)) return sample;
+  if (preview) {
+    // Only substitute a checked, stock-layout archive. Standalone pictures
+    // are renderer overlays, never an archive for HSD to parse.
+    if (bytes.size() == stock.size() && *preview == stock) preview->swap(bytes);
+    return sample;
+  }
+  slippi::skin_wire::Effect ref{};
+  patch::Patch changes;
+  const bool direct = derive_effect_patch(target, asset->info.costume, stock, bytes, &changes);
+  sample.shareable = !effect_is_shared(target) && (direct || website_ref(*asset, ref));
+  int best = -1;
+  const auto consider = [&](uint32_t rgb) {
+    const int r = rgb >> 16, g = (rgb >> 8) & 255, b = rgb & 255;
+    const int peak = std::max({r, g, b});
+    const int score = peak * 2 - std::min({r, g, b});
+    if (score > best) { best = score; sample.rgb = rgb; }
+  };
+  if (direct) for (unsigned i = 0; i < changes.count; ++i) {
+    const auto& e = changes.entries[i];
+    if (e.kind == patch::Kind::Rgba || e.kind == patch::Kind::ParticleColor) consider(e.value >> 8);
+    if (e.kind == patch::Kind::TextureTint) consider(effect_slots::palettes[e.value - 1].light);
+  }
+  if (best >= 0) return sample;
+  for (const auto& d : draws) {
+    const auto& b = d.bytes;
+    if (d.kind == MU_FX_TRAIL || d.kind == MU_FX_PARTICLE_COLOR || (d.kind == MU_FX_COLOR && !direct))
+      for (size_t i = 0; i + 3 <= b.size(); i += d.kind == MU_FX_TRAIL ? 3 : 4)
+        consider((b[i] << 16) | (b[i + 1] << 8) | b[i + 2]);
+    if (d.kind != MU_FX_SHINE && d.kind != MU_FX_TEXTURE) continue;
+    unsigned w = MU_FX_SHINE_SIDE, h = w, fmt = 6;
+    if (d.kind == MU_FX_TEXTURE) {
+      // The stock GX image descriptor points to this texture range.
+      w = 0;
+      for (size_t j = 32; j + 12 <= stock.size(); j += 4) {
+        const auto* p = stock.data() + j;
+        if (be32(p) != d.offset) continue;
+        const unsigned x = be32(p + 4) >> 16, y = be32(p + 4) & 65535, f = be32(p + 8);
+        if (x && y && x <= 1024 && y <= 1024 && !data_safety::gx_palette_bytes(f) &&
+            data_safety::gx_image_bytes(f, x, y) == b.size()) { w = x; h = y; fmt = f; break; }
+      }
+    }
+    if (!w || data_safety::gx_image_bytes(fmt, w, h) != b.size()) continue;
+    std::vector<uint8_t> pixels;
+    gx::decode_texture(b.data(), w, h, fmt, nullptr, 0, pixels);
+    for (size_t j = 0; j + 4 <= pixels.size(); j += 4)
+      if (pixels[j + 3] > 64) consider(be32(pixels.data() + j) >> 8);
+  }
+  return sample;
+}
+
 EffectPick effect_pick(const std::string& target, const std::string& part, unsigned player) {
   std::lock_guard<std::mutex> lock(g_mutex);
-  if (player < first_player(target) || player > last_player(target)) return {};
+  if (!valid_player(target, player)) return {};
   const auto file = g_profile.effect_picks.find(target);
   if (file == g_profile.effect_picks.end()) return {};
   const auto found = file->second.find(part);
-  return found == file->second.end() ? EffectPick{} : found->second[player];
+  return found == file->second.end() ? EffectPick{} : found->second[player == kEffectOnline ? 0 : player];
 }
 
 bool set_effect_pick(const std::string& target, const std::string& part, unsigned player,
@@ -677,7 +779,7 @@ bool set_effect_pick(const std::string& target, const std::string& part, unsigne
   if (!error) error = &local;
   std::lock_guard<std::mutex> lock(g_mutex);
   if (!mutable_profile_locked(error)) return false;
-  if (player < first_player(target) || player > last_player(target)) {
+  if (!valid_player(target, player)) {
     *error = "That player cannot own this part.";
     return false;
   }
@@ -692,7 +794,9 @@ bool set_effect_pick(const std::string& target, const std::string& part, unsigne
     pick = pick_of(*asset);
   }
   const Profile previous = g_profile;
-  g_profile.effect_picks[target][part][player] = std::move(pick);
+  auto& picks = g_profile.effect_picks[target][part];
+  picks.needs_online_slot = false;
+  picks[player == kEffectOnline ? 0 : player] = std::move(pick);
   mark_picks(&g_profile, target);
   g_profile.enabled = true;
   ++g_profile.generation;

@@ -1,10 +1,4 @@
-/* The Mods menu's Effects, "Particles" on its row and heading (the disc's label letters have no
- * lowercase f): effects for the fighters (the host's side: port/runtime/host/mods_menu_effect_slots.cpp).
- * Browse opens on the fighters, as Characters does; A on a fighter lists its moves ("Falcon Punch -
- * Standard"), A on a move the effects for it ("Standard", each one installed, "Get more": the fighter's
- * posts). Manage opens on the fighters with effects installed (A on a move steps it to its next effect)
- * and "All installed" (A removes one). Those lists are the fighters' list's kind, and the host's title
- * says which one it is: "moves", "sources", "files", "cycle", "All installed".
+/* Particles: the grid, editor, shared archives and installed cards use the Gallery.
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #include <string.h>
 
@@ -20,7 +14,7 @@ static const Piece label[] =
     {{F00, 53, 76}, {F04, 76, 92}, {F26, 47, 60}, {F08, 51, 63}, {F26, 93, 102}, {F26, 60, 77}, {F30, 55, 64},
      {F00, 139, 157}, {F02, 131, 147}, {-1}};
 
-/* B: one step back (a fighter's posts, its moves, a move's effects; Manage's moves and "All installed"),
+/* B: one step back from posts, the editor or "All installed",
  * the host knowing where; the first list (no filter) leaves, as the game's B does. */
 static int list_back(void)
 {
@@ -45,19 +39,7 @@ static int row_words(HSD_Text* name, HSD_Text* about, HSD_Text* line1, HSD_Text*
     static char words[600];
     const char* text;
     if (r->kind != ROW_FIGHTER) return 0;
-    if (strcmp(mu_mods_head.title, "moves") == 0) {
-        text = strncmp(r->name, "All effects", 11) == 0
-                   ? "Every move of this fighter at once. Press A to choose one effect for all of them, or the "
-                     "standard ones."
-                   : "Press A to choose the effect this move shows: one you installed, the standard one, or more "
-                     "from SSBM Nucleus.";
-    } else if (strcmp(mu_mods_head.title, "sources") == 0) {
-        text = strcmp(r->name, "Get more") == 0   ? "Press A for more effects of this fighter from SSBM Nucleus."
-               : strcmp(r->name, "Standard") == 0 ? "The game's own effect. Press A to show it."
-                                                  : "An effect you installed. Press A to show it for this move.";
-    } else if (strcmp(mu_mods_head.title, "players") == 0) {
-        text = "Press A to choose effects for this player.";
-    } else if (strcmp(mu_mods_head.title, "cycle") == 0) {
+    if (strcmp(mu_mods_head.title, "cycle") == 0) {
         text = "Press A to show the next effect for this move: each one you installed that changes it, then the "
                "standard one.";
     } else if (strcmp(mu_mods_head.title, "files") == 0) {

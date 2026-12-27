@@ -4,6 +4,10 @@
 
 void mu_slippi_chat_enter(void);             /* end of mnCharSel_Scene_OnEnter: C3 */
 void mu_slippi_chat_frame(void);             /* end of mnCharSel_Scene_OnFrame: chat listeners */
+/* The other players' messages in Training Mode, from mu_training_queue.c. */
+void mu_slippi_training_chat_begin(int canvas, float x, float y);
+void mu_slippi_training_chat_frame(void);
+void mu_slippi_training_chat_take(void);
 int mu_slippi_chat_enabled(void);            /* effective local policy for this character select */
 struct MuMatchState;
 const struct MuMatchState* mu_slippi_css_msrb(void);   /* the CSS data table's MSRB (last poll) */

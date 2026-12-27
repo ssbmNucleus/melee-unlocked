@@ -35,12 +35,15 @@ const std::string a = "00000000-0000-4000-8012-00000000000a", b = "00000000-0000
 const std::string bearer(43, 'x');
 std::atomic<int> external{}, claims{}, leaves{}, reports{}, cancels{}, joins{};
 std::atomic<bool> late{}, release{};
-std::atomic<int> resumes{}, lost_claims{}, polls{}, playing_cancels{};
+std::atomic<int> resumes{}, lost_claims{}, polls{}, playing_cancels{}, renews{}, refusals{};
+std::atomic<bool> sat{}, skip{};
+std::atomic<int64_t> invite_until{1700000000000 + 1800000}, closes_at{1700000000000 + 10800000};
+const char* const refused[] = {"join_refused", "room_full", "wrong_version", "closed"};
 const int64_t now = 1700000000000;
 namespace host::http {
 std::string sha256_hex(const void* p, size_t size) { return host::sha256_hex(static_cast<const uint8_t*>(p), size); }
 Response fetch(const Request& req) {
-  if (req.url.find(root) != 0 || req.max_redirects != 0 || req.log) ++external;
+  if (req.url.find(root) != 0 || req.max_redirects != 0 || req.log || !req.keep_error_body) ++external;
   static int revision = 1, round = 1, seq = 0;
   static std::string phase = "idle";
   auto body = json::parse(req.body);
@@ -48,6 +51,7 @@ Response fetch(const Request& req) {
     Response r;
     data["server_time"] = now;
     r.status = status;
+    if (status >= 300) r.error = Error::Status;
     r.body = data.dump();
     return r;
   };
@@ -61,6 +65,7 @@ Response fetch(const Request& req) {
   json result;
   bool entry = req.url == root || req.url == root+"/join";
   if (entry) {
+    if (refusals) return reply({{"error",{{"code",refused[--refusals]}}}}, 404);
     CHECK(req.headers.size() == 1 && body["connect_code"] == "TEST#45101");
     if (req.url == root) {
       if (first_entry.empty()) { first_entry = req.body; return lost(201); }
@@ -80,7 +85,8 @@ Response fetch(const Request& req) {
       auth = std::string(43,'y');
       result = {{"token",auth},{"last_seq",seq}};
     } else if (body.contains("revision")) {
-      if (++polls == 1) ++revision; // replace the expiring idle deadline
+      if (skip.exchange(false)) revision += 2; // missed one: the client polls again to catch up
+      else if (++polls == 1) ++revision; // replace the expiring idle deadline
       else if (body["revision"] == revision) return reply({{"revision", revision}});
       else CHECK(body["revision"] == 0);
     } else {
@@ -95,7 +101,11 @@ Response fetch(const Request& req) {
                       {"proof",bearer},{"opponent_fingerprint",std::string(64,'a')}});
       }
       ++revision;
-      if (body["op"] == "ready") phase = "setup";
+      if (body["op"] == "renew") {
+        ++renews;
+        invite_until = now + 1800000;
+        result["invite"] = "00003-00004";
+      } else if (body["op"] == "ready") phase = "setup";
       else if (body["op"] == "start") phase = "playing";
       else {
         if (body["op"] == "result") {
@@ -114,9 +124,17 @@ Response fetch(const Request& req) {
   }
   auto member = [](std::string id) { return json{{"id",id},{"name","Guest"},{"wins",0},{"streak",0},{"pick",nullptr}}; };
   result["state"] = {{"revision",revision},{"round",round},{"members",{member(a),member(b)}},{"pair",{a,b}},
-                     {"line",{a,b}},{"stands",json::array()},{"host",a},{"best_of",1},{"stays","winner"},
+                     {"line",{a,b}},{"stands",json::array()},{"closes_at",closes_at.load()},{"invite_expires_at",invite_until.load()},{"host",a},{"best_of",1},{"stays","winner"},
                      {"score",{0,0}},{"phase",phase},{"ready",phase == "idle" ? json::array() : json::array({a,b})},
                      {"deadline",now + (entry ? 15 : 90000)},{"started",json::array()},{"recent",json::array()}};
+  if (sat) {
+    auto& s = result["state"];
+    s["round"] = round + 1;
+    s["line"] = s["pair"] = json::array({b});
+    s["stands"] = json::array({a});
+    std::swap(s["members"][0], s["members"][1]);
+    s["deadline"] = nullptr;
+  }
   return reply(result, entry ? 201 : 200);
 }
 }
@@ -136,6 +154,8 @@ int main() {
   cfg.rotation_url = root;
   CHECK(rotation::hosted());
   std::vector<uint8_t> state;
+  bool refusing = false;
+  auto notice = [&] { return std::string(reinterpret_cast<const char*>(muw_rotation_rx_notice(state.data()))); };
   auto send = [&](unsigned op, unsigned value = 0, bool released = true) {
     uint8_t req[MUW_ROTATION_TX_SIZE]{};
     muw_rotation_tx_set_op(req, op);
@@ -143,7 +163,7 @@ int main() {
     std::memcpy(muw_rotation_tx_invite_mut(req), "OoooI-l00a2", 11);
     if (!state.empty()) muw_rotation_tx_set_round(req, muw_rotation_rx_round(state.data()));
     rotation::rooms::command(req, state, released);
-    CHECK(!muw_rotation_rx_error(state.data()));
+    CHECK(refusing || !muw_rotation_rx_error(state.data()));
   };
   auto until = [&](auto predicate) {
     auto deadline = std::chrono::steady_clock::now()+5s;
@@ -154,7 +174,10 @@ int main() {
     }
   };
   send(MU_ROT_CREATE);
+  until([&] { return notice() == "No answer: trying again"; });
   until([&] { return muw_rotation_rx_round(state.data()) == 1; });
+  auto shown = [&] { return std::string(reinterpret_cast<const char*>(muw_rotation_rx_invite(state.data()))); };
+  CHECK(shown() == "00001-00002");
   // Deadline is 15 ms away by the service clock, far earlier than the
   // accelerated 400 ms idle poll and unrelated to this computer's date.
   auto entered = std::chrono::steady_clock::now();
@@ -198,21 +221,54 @@ int main() {
     until([&] { return muw_rotation_rx_round(state.data()) == i+2; });
   }
   CHECK(resumes == 2 && lost_claims == 2);
+  // Start counts while catching up, and shows at once.
+  auto before = muw_rotation_rx_revision(state.data());
+  skip = true;
+  until([&] { return muw_rotation_rx_revision(state.data()) >= before + 2; });
   send(MU_ROT_READY);
+  CHECK(muw_rotation_rx_ready(state.data()) == 1 && muw_rotation_rx_phase(state.data()) == MU_ROT_IDLE);
   until([&] { return muw_rotation_rx_handoff(state.data()); });
   mock_queue(false);
   send(MU_ROT_START, 1);
   until([&] { return muw_rotation_rx_phase(state.data()) == MU_ROT_PLAY; });
   send(MU_ROT_CANCEL);
   until([&] { return muw_rotation_rx_round(state.data()) == 5; });
+  CHECK(notice() == "Game ended early: not counted");
   CHECK(playing_cancels == 1 && searches == 4 && dials == 3);
+  // Idle fighters see the Start clock. An expired code is replaced without a press.
+  CHECK(muw_rotation_rx_left(state.data()) > 80 && muw_rotation_rx_left(state.data()) <= 90 && !renews);
+  invite_until = now - 1;
+  send(MU_ROT_READY); // the next snapshot carries the old expiry
+  until([&] { return shown() == "00003-00004"; });
+  CHECK(renews == 1);
+  send(MU_ROT_CANCEL);
+  closes_at = now + 240000;
+  until([&] { return muw_rotation_rx_phase(state.data()) == MU_ROT_IDLE && notice() == "Room closes in 4 min"; });
+  closes_at = now + 10800000;
+  sat = true;
+  send(MU_ROT_RENEW);
+  until([&] { return notice() == "No Start in time: sitting out"; });
+  CHECK(muw_rotation_rx_me(state.data()) == 1 && muw_rotation_rx_end(state.data()) == 1 && !muw_rotation_rx_left(state.data()));
+  sat = false;
   rotation::close();
+  refusing = true;
+  for (const char* why : {"Rooms are offline", "Host has another version", "Room is full", "Wrong or expired code"}) {
+    static int left = 4;
+    refusals = left--;
+    send(MU_ROT_JOIN);
+    until([&] { return muw_rotation_rx_error(state.data()); });
+    CHECK(notice() == why);
+    refusals = 0;
+  }
+  rotation::close();
+  refusing = false;
+  state.clear();
   late = true;
   send(MU_ROT_JOIN);
   until([&] { return joins == 1; });
   rotation::close();
   release = true;
   rotation::shutdown();
-  CHECK(leaves == 2 && reports == 2 && cancels == 1 && external == 0);
+  CHECK(leaves == 2 && reports == 2 && cancels == 2 && external == 0);
   std::puts("4 Starts, 4 searches, 3 lost replies recovered, 1 play canceled, 1 wrong opponent refused, 2 reversed results, 2 leaves, 0 external attempts");
 }

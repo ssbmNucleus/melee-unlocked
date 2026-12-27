@@ -34,6 +34,7 @@
 #include "gx_shader.h"
 #include "pipeline_policy.h"
 #include "gx_texture.h"
+#include "crt_shader.h"
 #include "present_shader.h"
 #include "vulkan_recipes.h"
 #include "vulkan_shader_cache.h"
@@ -75,6 +76,7 @@
 #include <filesystem>
 #include <chrono>
 #include <fstream>
+#include <future>
 #include <map>
 #include <memory>
 #include <sstream>
@@ -144,7 +146,7 @@ bool load_loader() {
     vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)(void*)GetProcAddress(library, "vkGetInstanceProcAddr");
 #else
 #ifdef __APPLE__
-    void* library = dlopen(kMoltenVKLibrary, RTLD_NOW | RTLD_LOCAL);
+    void* library = dlopen(moltenvk_library(), RTLD_NOW | RTLD_LOCAL);
 #else
     void* library = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!library) library = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
@@ -694,6 +696,7 @@ class VulkanBackend final : public Backend {
     if (scrgb_pipeline_) vkDestroyPipeline(device_, scrgb_pipeline_, nullptr);
     if (scrgb_ps_) vkDestroyShaderModule(device_, scrgb_ps_, nullptr);
     if (present_plain_) vkDestroyPipeline(device_, present_plain_, nullptr);
+    drop_crt_pipeline();
     for (VkShaderModule m : {present_vs_, present_ps_}) if (m) vkDestroyShaderModule(device_, m, nullptr);
     if (present_layout_) vkDestroyPipelineLayout(device_, present_layout_, nullptr);
     if (present_set_layout_) vkDestroyDescriptorSetLayout(device_, present_set_layout_, nullptr);
@@ -3048,7 +3051,7 @@ class VulkanBackend final : public Backend {
     VkRect2D sc = VkRect2D{{0, 0}, swap_extent_};
     vkCmdSetViewport(f.cmd, 0, 1, &vp);
     vkCmdSetScissor(f.cmd, 0, 1, &sc);
-    draw_present(texture.view, constants);
+    draw_present(texture.view, constants, present_plain_);
   }
 
   void create_present_pass() {
@@ -3071,21 +3074,46 @@ class VulkanBackend final : public Backend {
     VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pl.setLayoutCount = 1; pl.pSetLayouts = &present_set_layout_;
     check(vkCreatePipelineLayout(device_, &pl, nullptr, &present_layout_), "present pipeline layout");
-    present_plain_ = window_present_pipeline();
+    present_plain_ = window_present_pipeline(present_ps_);
   }
 
-  VkPipeline window_present_pipeline() {
+  VkPipeline window_present_pipeline(VkShaderModule fragment) {
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineColorBlendAttachmentState blend{}; blend.colorWriteMask = 0xF;
     VkPipelineShaderStageCreateInfo st[2]{};
     st[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, present_vs_, "VS", nullptr};
-    st[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, present_ps_, "PS", nullptr};
+    st[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fragment, "PS", nullptr};
     return build_pipeline(st, vi, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE,
                           blend, false, false, VK_COMPARE_OP_ALWAYS, present_layout_, draw_format_, VK_FORMAT_UNDEFINED);
   }
 
+  // The CRT look's pipeline, built on its own thread the first time the look is on. The picture stays
+  // plain until it is ready, so switching it on in a match never holds a frame.
+  VkPipeline crt_pipeline() {
+    if (!crt_pipeline_.valid())
+      crt_pipeline_ = std::async(std::launch::async, [this] {
+        VkShaderModule fragment = VK_NULL_HANDLE;
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        try {
+          fragment = module(spirv_for(kCrtShader, false, "PS", true));
+          pipeline = window_present_pipeline(fragment);
+        } catch (const std::exception& e) {
+          host::log("vulkan: the CRT look is unavailable (%s)", e.what());
+        }
+        if (fragment) vkDestroyShaderModule(device_, fragment, nullptr);
+        return pipeline;
+      }).share();
+    return crt_pipeline_.wait_for(std::chrono::seconds(0)) == std::future_status::ready ? crt_pipeline_.get() : VK_NULL_HANDLE;
+  }
+  void drop_crt_pipeline() {
+    if (!crt_pipeline_.valid()) return;
+    vkDestroyPipeline(device_, crt_pipeline_.get(), nullptr);
+    crt_pipeline_ = {};
+  }
+
   void update_draw_format(VkFormat format) {
     if (draw_format_ == format) return;
+    drop_crt_pipeline();   // before the format its thread reads changes
     draw_format_ = format;
     if (present_pipeline_) {
       vkDestroyPipeline(device_, present_pipeline_, nullptr);
@@ -3093,7 +3121,7 @@ class VulkanBackend final : public Backend {
     }
     if (present_plain_) {
       vkDestroyPipeline(device_, present_plain_, nullptr);
-      present_plain_ = window_present_pipeline();
+      present_plain_ = window_present_pipeline(present_ps_);
     }
 #ifdef GX_PC_SETTINGS
     if (settings_ready_) {
@@ -3108,16 +3136,23 @@ class VulkanBackend final : public Backend {
     float vw = (float)w, vh = (float)w / aspect;
     if (vh > h) { vh = (float)h; vw = h * aspect; }
     VkViewport vp{(w - vw) * 0.5f, (h - vh) * 0.5f, vw, vh, 0, 1};
-    vkCmdSetViewport(f.cmd, 0, 1, &vp);
     PresentConstants constants{{(float)c.src_w / EFB_WIDTH, (float)c.src_h / EFB_HEIGHT,
                                 (float)c.src_x / EFB_WIDTH, (float)c.src_y / EFB_HEIGHT},
                                {1.0f / std::max((float)efb_color_.width, 1.0f), 1.0f / std::max((float)efb_color_.height, 1.0f)}};
     constants.taps[0] = (float)std::clamp((int)std::lround((double)c.src_w * scale_ / std::max(vw, 1.0f)), 1, 4);
     constants.taps[1] = (float)std::clamp((int)std::lround((double)c.src_h * scale_ / std::max(vh, 1.0f)), 1, 4);
-    draw_present(efb_color_.view, constants);
+    VkPipeline pipeline = present_plain_;
+    if (const int look = RenderOptions::live_crt_filter().load(std::memory_order_relaxed))
+      if (const VkPipeline crt = crt_pipeline()) {
+        vp.x = std::floor(vp.x); vp.y = std::floor(vp.y);
+        constants = crt_constants(look, constants, (float)c.src_h, vw, vh);
+        pipeline = crt;
+      }
+    vkCmdSetViewport(f.cmd, 0, 1, &vp);
+    draw_present(efb_color_.view, constants, pipeline);
   }
 
-  void draw_present(VkImageView view, const PresentConstants& constants) {
+  void draw_present(VkImageView view, const PresentConstants& constants, VkPipeline pipeline) {
     Frame_& f = frames_[slot_];
     const VkDeviceSize align = std::max<VkDeviceSize>(limits_.minUniformBufferOffsetAlignment, 16);
     const VkDeviceSize at = ring_alloc(sizeof constants, align);
@@ -3134,7 +3169,7 @@ class VulkanBackend final : public Backend {
     wr[1].dstBinding = 1; wr[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; wr[1].pImageInfo = &img;
     wr[2].dstBinding = 2; wr[2].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER; wr[2].pImageInfo = &smp;
     vkUpdateDescriptorSets(device_, 3, wr, 0, nullptr);
-    vkCmdBindPipeline(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, present_plain_);
+    vkCmdBindPipeline(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     const uint32_t offset = (uint32_t)at;
     vkCmdBindDescriptorSets(f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, present_layout_, 0, 1, &set, 1, &offset);
     vkCmdDraw(f.cmd, 3, 1, 0, 0);
@@ -3278,6 +3313,7 @@ class VulkanBackend final : public Backend {
   VkDescriptorSetLayout present_set_layout_ = VK_NULL_HANDLE;
   VkPipelineLayout present_layout_ = VK_NULL_HANDLE;
   VkPipeline present_plain_ = VK_NULL_HANDLE;
+  std::shared_future<VkPipeline> crt_pipeline_;
   std::unordered_map<uint64_t, VkShaderModule> modules_;
   std::unordered_map<PipelineKey, VkPipeline, PipelineKeyHash> pipelines_;
   std::unordered_map<uint64_t, Image> textures_, copies_;

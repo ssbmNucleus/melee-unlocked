@@ -358,7 +358,7 @@ std::string costume_thumbnail_path(const std::string& asset_id) {
 }
 
 bool costume_file(const std::string& asset_id, std::vector<uint8_t>* bytes, std::string* thumbnail_path, bool* read_failed,
-                  std::string* extra_colour) {
+                  std::string* extra_colour, std::string* problem) {
   if (extra_colour) extra_colour->clear();
   const std::string path = costume_thumbnail_path(asset_id);
   std::lock_guard<std::mutex> lock(g_mutex);
@@ -368,6 +368,10 @@ bool costume_file(const std::string& asset_id, std::vector<uint8_t>* bytes, std:
   if (asset == g_assets.end() || path.empty()) return false;
   std::string error;
   *bytes = load_runtime_asset_locked(*asset, &error, read_failed, extra_colour);
+  if (problem && bytes->empty()) {
+    const std::string prefix = asset->info.name + ": ";
+    *problem = error.compare(0, prefix.size(), prefix) == 0 ? error.substr(prefix.size()) : error;
+  }
   *thumbnail_path = path;
   return !bytes->empty();
 }

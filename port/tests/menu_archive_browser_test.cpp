@@ -2,7 +2,9 @@
 #include "host.h"
 #include "../mods/menu_archives.h"
 #include "mods_menu.h"
+#include "mod_browser.h"
 #include "mu_menu_parts_wire.h"
+#include "mu_wire.gen.h"
 #include "skin_fetch.h"
 #include "test_env.h"
 
@@ -116,6 +118,9 @@ int main(int argc, char** argv) {
       }, nullptr, nullptr, [](void*, const char* line) { host::log("%s", line); }};
   store::configure((dir / "settings.ini").u8string(), &services);
   host::skins::set_cache_folder((dir / "SkinCache").u8string());
+  std::string body, error;
+  require(!host::mod_browser::get_text(host::mod_browser::api_address() + "/interrupted", &body, 1 << 20, &error) &&
+          error == "Download interrupted.", "a dropped transfer fits the gallery message bar");
   mm::open(0, kMenus);
   const auto rows = list();
   require(rows[1] == 0 && rows[2] == 6 && (rows[kListHeader + 6 * kRow - 1] & 0x40),
@@ -186,6 +191,9 @@ int main(int argc, char** argv) {
           std::string(reinterpret_cast<const char*>(&choices[kListHeader + kRow])) == "Install",
           "only Doors and Install are shown");
   require(!mm::change(MU_MENU_PARTS_PICK, 1) && store::list().empty(), "Install requires a checked part");
+  const auto empty = list();
+  require(std::string(reinterpret_cast<const char*>(muw_mod_browser_gallery_list_rx_message(empty.data()))) ==
+              "Check a part before installing.", "empty Install explains how to proceed");
   require(mm::change(MU_MENU_PARTS_PICK, 0) && list()[kListHeader + 40] == 'X', "check Doors");
   require(mm::change(MU_MENU_PARTS_PICK, 0) && list()[kListHeader + 40] == '-', "uncheck Doors");
   require(mm::change(MU_MENU_PARTS_PICK, 0) && mm::change(MU_MENU_PARTS_PICK, 1), "install the checked part");

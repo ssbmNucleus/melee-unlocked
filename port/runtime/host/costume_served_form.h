@@ -61,7 +61,10 @@
 //      in the file lies inside it and inside the limits they assume.
 // Any failure: ok false and the reason; the caller serves the retail costume instead.
 //
-// What the served bytes are made of. Written here: the header's file length, each root and reference
+// A complete oversized texture can first be scaled into its own space on a working copy
+// (model_check::fit_costume_textures). This updates its pixels, dimensions and format.
+// The copy goes through all the same checks. The stored upload keeps its original hash.
+// Written after that: the header's file length, each root and reference
 // record's name offset and the whole string table (only when the skin was made for another color of
 // the fighter: step 3 writes every symbol again from its checked text), and the 36 bytes of rest pose
 // in every joint of every skeleton root (step 7, copied from the retail file of the slot). Everything

@@ -10,7 +10,7 @@ namespace menu_internal {
 
 bool open_effect_parts_locked(Post post) {
   const std::string title = post.title;
-  return open_parts_locked(title, "Effect parts installed.", [post = std::move(post)]() mutable {
+  return open_parts_locked(title, "Installed. Use Manage - Particles", [post = std::move(post)]() mutable {
     using host::cosmetics::EffectFile;
     using host::cosmetics::EffectPart;
     PartOffer offer;
@@ -55,6 +55,7 @@ bool open_effect_parts_locked(Post post) {
       }
       for (const auto& file : files) {
         auto listed = host::cosmetics::inspect_effect_parts(file);
+        if (listed.empty()) listed.push_back({{}, file.name, {}, "No visual changes found."});
         for (auto& part : listed) {
           const bool duplicate = std::any_of(parts.begin(), parts.end(), [&](const EffectPart& previous) {
             return previous.target == part.target && previous.name == part.name &&
@@ -63,6 +64,7 @@ bool open_effect_parts_locked(Post post) {
           if (duplicate) continue;
           bytes += part.bytes.size();
           if (bytes > host::cosmetics::kMaxAssetBytes || parts.size() >= 256) return too_large();
+          part.variant = card.variant;
           parts.push_back(std::move(part));
           filenames.push_back(file.name);
         }
@@ -72,8 +74,13 @@ bool open_effect_parts_locked(Post post) {
       const auto& part = parts[i];
       std::string label = part.name;
       if (std::count_if(parts.begin(), parts.end(), [&](const EffectPart& other) { return other.name == part.name; }) > 1)
-        label += " - " + filenames[i];
-      offer.rows.push_back({std::move(label), part.broken ? "Broken" : part.reason.empty() ? "" : "Refused", part.reason});
+        label += " - " + (part.variant.empty() ? filenames[i] : part.variant);
+      auto reason = part.reason;
+      if (reason.size() > 36) {
+        host::log("mods menu: %s refused: %s", label.c_str(), reason.c_str());
+        reason = part.broken ? "Its effect data is damaged." : "File layout differs from the game.";
+      }
+      offer.rows.push_back({std::move(label), part.broken ? "Broken" : reason.empty() ? "" : "Refused", reason});
     }
     host::log("mods menu: post %d offers %zu effect parts", post.mod_id, parts.size());
     if (std::any_of(parts.begin(), parts.end(), [](const EffectPart& part) { return part.reason.empty(); }))
@@ -83,6 +90,7 @@ bool open_effect_parts_locked(Post post) {
         const auto result = host::cosmetics::install_effect_parts(title, chosen);
         if (result.ok) {
           std::lock_guard<std::mutex> lock(g_mutex);
+          effects_installed_locked();
           std::set<std::string> targets;
           for (const auto& part : chosen)
             if (targets.insert(part.target).second) g_republish.emplace_back(part.target, FileKind::Effect);

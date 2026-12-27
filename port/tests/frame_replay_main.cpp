@@ -36,7 +36,7 @@ void gx_capture_request_set(unsigned) {}
 }
 #endif
 static void usage() {
-  std::fprintf(stderr, "usage: frame_replay --render <frame.mfr1> <out.ppm> --frames N --cache dir\n");
+  std::fprintf(stderr, "usage: frame_replay --render <frame.mfr1> <out.ppm> --frames N --cache dir [--crt look]\n");
 }
 
 int main(int argc, char** argv) {
@@ -51,6 +51,7 @@ int main(int argc, char** argv) {
     if (arg == "--render") in = need("--render");
     else if (arg == "--frames") frames = (unsigned)std::strtoul(need("--frames"), nullptr, 10);
     else if (arg == "--cache") cache = need("--cache");
+    else if (arg == "--crt") gx::RenderOptions::live_crt_filter() = std::atoi(need("--crt"));
     else if (out.empty() && !in.empty()) out = arg;
     else { usage(); return 2; }
   }
@@ -85,6 +86,7 @@ int main(int argc, char** argv) {
     for (unsigned n = 1; n <= frames; ++n) {
       frame.sequence = n;
       renderer->submit_frame(frame);
+      if (gx::RenderOptions::live_crt_filter()) Sleep(100);   // its shader compiles on another thread
       MSG msg;
       while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
       ready = 0;

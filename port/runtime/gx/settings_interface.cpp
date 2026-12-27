@@ -556,6 +556,9 @@ void describe_availability(Json& info, const Setting& row, const Snapshot& curre
     disable_row("Unavailable in a vanilla-only session.");
   if (info.contains("enabled_when") && !condition_matches(registry, info["enabled_when"], current))
     disable_row(row.disabled_reason);
+  // Vulkan is selected but could not start, so OpenGL draws the game.
+  if (row.id == "crt_filter" && !row.disabled_reason.empty() && available.graphics && available.graphics->renderer != RenderApi::Vulkan)
+    disable_row(row.disabled_reason);
   if (row.id == "customtextures" || row.id == "prefetchtextures") {
     if (!available.packs) disable_row("None installed. Press + Add and drop a pack folder in.");
   } else if (row.id == "backend") {

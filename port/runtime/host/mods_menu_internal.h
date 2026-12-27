@@ -313,6 +313,7 @@ std::vector<Card> climbers_partners(const Card& card);
 // ---- mods_menu_effects.cpp ----
 // ---- mods_menu_effect_slots.cpp: Effects by move ----
 bool effects_open_locked();
+void effects_installed_locked();
 bool effect_folder_icon_locked(int row, std::vector<uint8_t>* rgba, int* width, int* height);
 bool effect_preview_locked(int row, std::vector<uint8_t>& reply);
 bool open_effect_parts_locked(Post post);

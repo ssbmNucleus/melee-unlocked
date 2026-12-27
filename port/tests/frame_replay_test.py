@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Replay one frame on Direct3D 11 and Direct3D 12 (WARP) and compare the pictures.
 
-The synthetic frame must match. Recorded frames, when --corpus names a directory of .mfr1 files,
+The synthetic frame must match, plain and with the CRT look on. Recorded frames, when --corpus names a directory of .mfr1 files,
 are reported and do not fail the run: the first pass is the cold picture (shader-miss policy) and
 the second is after pipelines have had time to compile.
 """
@@ -77,10 +77,11 @@ def replay_failure(exe, proc):
     raise RuntimeError(detail)
 
 
-def render(exe, frame, ppm, cache, frames):
+def render(exe, frame, ppm, cache, frames, crt=0):
     cache.mkdir(parents=True, exist_ok=True)
     proc = subprocess.run(
-        [str(exe), "--render", str(frame), str(ppm), "--frames", str(frames), "--cache", str(cache)],
+        [str(exe), "--render", str(frame), str(ppm), "--frames", str(frames), "--cache", str(cache),
+         "--crt", str(crt)],
         capture_output=True, text=True, errors="replace")
     if proc.returncode != 0:
         replay_failure(exe, proc)
@@ -105,6 +106,20 @@ def report(name, diff):
             print("   " + " ".join(f"{count:5d}" for count in counts))
 
 
+def check_crt(picture):
+    """The synthetic frame's solid red block: every scanline and stripe alike, and its light kept."""
+    width, _, pixels = read_ppm(picture)
+    red = [[pixels[(y * width + x) * 3] for x in range(60, 300)] for y in range(40, 440)]
+    pattern = [row[:3] for row in red[:2]]
+    if any(red[y][x] != pattern[y % 2][x % 3] for y in range(len(red)) for x in range(len(red[0]))):
+        raise RuntimeError(f"{picture}: the scanlines or stripes are uneven")
+    if pattern[0] == pattern[1] or len(set(pattern[0])) == 1:
+        raise RuntimeError(f"{picture}: no scanlines or no stripes: {pattern}")
+    light = sum((value / 255) ** 2.2 for row in pattern for value in row) / 6
+    if not 0.75 < light <= 1:   # a full-strength color loses the most: its stripe cannot go brighter
+        raise RuntimeError(f"{picture}: the look keeps {light:.2f} of the picture's light")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--record", required=True)
@@ -126,6 +141,15 @@ def main():
     diff = compare(work / "synthetic-d3d12.ppm", work / "synthetic-d3d11.ppm")
     report("synthetic", diff)
     failed = diff["differ"] != 0
+    for look in (1, 2):
+        pictures = [work / f"crt{look}-{name}.ppm" for name in ("d3d12", "d3d11")]
+        for exe, picture, cache in zip((args.d3d12, args.d3d11), pictures, ("cache12", "cache11")):
+            print("crt", render(exe, synthetic, picture, work / cache, args.warm_frames, look))
+            check_crt(picture)
+        left, right = (read_ppm(picture)[2] for picture in pictures)
+        worst = max(abs(a - b) for a, b in zip(left, right))
+        print(f"crt look {look}: the renderers differ by at most {worst} of 255")
+        failed |= worst > 2
     if args.corpus:
         corpus = Path(args.corpus)
         frames = sorted(corpus.glob("*.mfr1"))

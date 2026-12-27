@@ -106,7 +106,10 @@ struct Profile {
   // named, else it is vanilla. A file with no entry here and its selection set (a profile from before
   // slots): the selected effect is the source of the slots it changes.
   std::map<std::string, std::map<std::string, std::string>> effect_slots;
-  std::map<std::string, std::map<std::string, std::array<EffectPick, 5>>> effect_picks;
+  struct Picks : std::array<EffectPick, 5> {
+    bool needs_online_slot = false;
+  };
+  std::map<std::string, std::map<std::string, Picks>> effect_picks;
 };
 
 struct RuntimeAsset {

@@ -90,6 +90,10 @@ bool usable(Kind kind, const std::vector<uint8_t>& bytes, std::string* why = nul
 // How many files `usable` has checked in full and how many it answered from memory (tests, logs).
 void usable_counts(uint64_t* checked, uint64_t* remembered);
 
+// A runtime copy for an otherwise valid costume with oversized textures. Empty if no
+// conversion is possible or needed. The caller still checks the costume against retail.
+std::vector<uint8_t> fit_costume_textures(const std::vector<uint8_t>& bytes, const std::string& refusal);
+
 struct DrawRange {
   uint32_t at, size;
   uint8_t mask;

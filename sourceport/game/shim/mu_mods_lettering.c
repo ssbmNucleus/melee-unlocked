@@ -20,6 +20,7 @@
 #include <melee/mn/mnmain.h>
 
 #include "mu_mods_lettering.h"
+#include "mu_mods_gallery_internal.h"
 
 #define SOURCE_HASH 0xC9939674u /* FNV-1a of the 1.02 pictures the letters come from */
 
@@ -474,6 +475,7 @@ void mu_mods_swap_panel_pictures(HSD_JObj* jobj, int depth)
                 if (now->width == HW && now->height == HH && now->format == GX_TF_I4) {
                     hash = fnv(data, HBYTES, 0x811C9DC5u);
                     if (hash == TROPHIES_HASH || hash == GALLERY_HASH) {
+                        if (mu_fx_grid_active()) { HSD_DObjSetFlags(dobj, DOBJ_HIDDEN); continue; }
                         HSD_ImageDesc* to = &gallery_desc[hash == GALLERY_HASH];
                         const unsigned char* pixels = hash == TROPHIES_HASH ? heading_pixels
                                                       : gallery_heading();
@@ -486,7 +488,7 @@ void mu_mods_swap_panel_pictures(HSD_JObj* jobj, int depth)
                     const Pic list = {data, SW, SH, 1}, shape = {NULL, SW, SH, 1};
                     const Pic* src[1] = {&list};
                     memset(list_pixels, 0, sizeof list_pixels);
-                    cut_word(list_word, src, &shape, list_pixels, 0, -1, 0);
+                    if (!mu_fx_grid_active()) cut_word(list_word, src, &shape, list_pixels, 0, -1, 0);
                     list_desc = *now;
                     DISC_SET(list_desc.image_ptr, list_pixels);
                     texture->imagedesc = &list_desc;

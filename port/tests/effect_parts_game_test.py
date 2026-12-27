@@ -38,7 +38,7 @@ def main():
               (1770, "A")]
     install = [(1960, "A"), (2050, "DD"), (2100, "DD"), (2150, "DD"), (2240, "A")]
     manage = [(2500, "B"), (2600, "B"), (2700, "B"), (2800, "B"), (2920, "DD"), (3020, "A"),
-              (3110, "DD"), (3150, "DD"), (3230, "A"), (3380, "A"), (3500, "A"), (3620, "A")]
+              (3110, "DD"), (3150, "DD"), (3230, "A"), (3380, "A"), (3500, "DL"), (3620, "A")]
     script.write_text(pads(MODS + browse + install + manage), encoding="ascii")
     (folder / "settings.ini").write_text("modsparticles 1\nstartup 0\ndiscordon 0\nvolume 0\n", encoding="ascii")
     scale = game_pace.time_scale()
@@ -59,7 +59,7 @@ def main():
     asset, = state["catalog"]["assets"]
     assert (asset["target_path"], asset["costume"]) == ("EfFxData.dat", "Shine")
     picks = state["profile"]["effect_picks"]["EfFxData.dat"]["Shine"]
-    assert picks[:2] == [{}, {}] and picks[2:] == [{"color": asset["id"]}] * 3
+    assert picks == [{"color": asset["id"], "online": True}, {}, *[{"color": asset["id"]}] * 3]
     assert list(folder.glob("parts*.ppm")), "missing capture of the checked part"
     return 0
 

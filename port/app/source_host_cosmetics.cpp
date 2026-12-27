@@ -76,7 +76,7 @@ void load_cosmetics(bool always_vanilla_unsafe) {
   }
   host::cosmetics::set_online_probe(native_online_mode);
   // Opponents' skins set to Direct and Teams only ask which mode the session is (opponent_skins.h Scope).
-  host::skins::set_mode_probe([]() -> int { return slippi::online::session_mode(); });
+  host::skins::set_mode_probe([]() -> int { return slippi::online::connection_mode(); });
   const auto profile = host::cosmetics::session_profile();
   host::log("cosmetics: %zu disc files overridden (profile %s%s)", g_cosmetic_files.size(),
             profile.fingerprint.empty() ? "vanilla" : profile.fingerprint.c_str(),

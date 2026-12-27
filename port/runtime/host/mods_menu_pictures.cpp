@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "mods_menu_internal.h"
 #include "mods_menu_stb.h"
+#include "texture_pixels.h"
 #include <set>
 #define STB_IMAGE_WRITE_STATIC
 #define STBI_WRITE_NO_STDIO
@@ -15,23 +16,6 @@ namespace menu_internal {
 // width x height RGBA, fitted inside kMaxPictureSide with its shape kept, both sides multiples of 4. A
 // wide picture (a pack's screenshot) may be up to twice as wide while it has no more pixels than the
 // square: 1920 x 1080 becomes 340 x 192, sharper on the wider stand than 256 x 144.
-// w x h RGBA made width x height, each new pixel the average of the ones it covers.
-std::vector<uint8_t> box_resize(const stbi_uc* px, int w, int h, int width, int height) {
-  std::vector<uint8_t> out((size_t)width * height * 4);
-  for (int y = 0; y < height; ++y) {
-    const int y0 = y * h / height, y1 = std::max(y0 + 1, (y + 1) * h / height);
-    for (int x = 0; x < width; ++x) {
-      const int x0 = x * w / width, x1 = std::max(x0 + 1, (x + 1) * w / width);
-      uint32_t sum[4] = {0, 0, 0, 0}, count = 0;
-      for (int sy = y0; sy < y1 && sy < h; ++sy)
-        for (int sx = x0; sx < x1 && sx < w; ++sx, ++count)
-          for (int c = 0; c < 4; ++c) sum[c] += px[((size_t)sy * w + sx) * 4 + c];
-      for (int c = 0; c < 4; ++c) out[((size_t)y * width + x) * 4 + c] = (uint8_t)(count ? sum[c] / count : 0);
-    }
-  }
-  return out;
-}
-
 std::vector<uint8_t> fit(const stbi_uc* px, int w, int h, int* out_w, int* out_h) {
   double scale = std::min(1.0, std::min((double)kMaxPictureSide / w, (double)kMaxPictureSide / h));
   if (w > h)
@@ -43,23 +27,6 @@ std::vector<uint8_t> fit(const stbi_uc* px, int w, int h, int* out_w, int* out_h
   *out_w = width;
   *out_h = height;
   return box_resize(px, w, h, width, height);
-}
-
-std::vector<uint8_t> gx_rgba8(const std::vector<uint8_t>& px, int width, int height) {
-  std::vector<uint8_t> out;
-  out.reserve(px.size());
-  for (int by = 0; by < height; by += 4)
-    for (int bx = 0; bx < width; bx += 4) {
-      for (int i = 0; i < 16; ++i) {
-        const uint8_t* p = &px[((size_t)(by + i / 4) * width + bx + i % 4) * 4];
-        out.push_back(p[3]); out.push_back(p[0]);
-      }
-      for (int i = 0; i < 16; ++i) {
-        const uint8_t* p = &px[((size_t)(by + i / 4) * width + bx + i % 4) * 4];
-        out.push_back(p[1]); out.push_back(p[2]);
-      }
-    }
-  return out;
 }
 
 struct Pixels { std::vector<uint8_t> rgba; int w = 0, h = 0; };

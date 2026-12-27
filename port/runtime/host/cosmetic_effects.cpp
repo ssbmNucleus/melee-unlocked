@@ -4,6 +4,9 @@
 #include "cosmetic_mods_internal.h"
 #include "effect_slots.h"
 #include "model_check.h"
+#include "effect_mesh.h"
+#include "../gx/gx_texture.h"
+#include "texture_pixels.h"
 #include "mu_skin_wire.h"
 #include "skin_fetch.h"
 #include "../abi/mu_effect_draw.h"
@@ -781,7 +784,7 @@ void model_ranges(const std::vector<uint8_t>& clean, const std::vector<uint8_t>&
       return r.at == b.at && r.kind == b.kind && r.mask == b.mask;
     });
     if (m == mod.end()) continue;
-    if (r.mask) ranges->push_back({r.at, std::min(r.size, m->size), r.mask, r.kind});
+    if (r.mask) ranges->push_back({r.at, std::min(r.size, m->size), r.mask, r.kind, UINT32_MAX, r.value});
     else if (!candidate[0x20 + r.at]) ranges->push_back({r.at, 1, 0xFF, r.kind, r.track_keys});
   }
 }
@@ -831,6 +834,178 @@ void bake_laser_tints(const std::vector<uint8_t>& stock, std::vector<uint8_t>& b
   }
 }
 
+// The textured Shine replaces the first, untextured disc mesh with a quad.
+// Keep only a fixed-size image. Neither the supplied display list nor any
+// pointers, transforms, particle programs or animation data reach the game.
+constexpr uint8_t shine_tag[] = {'M', 'U', 'F', 'X', 'R', 'G', 'B', '1'};
+
+bool shine_image(const std::vector<uint8_t>& bytes) {
+  return bytes.size() == sizeof(shine_tag) + MU_FX_SHINE_BYTES &&
+         std::equal(std::begin(shine_tag), std::end(shine_tag), bytes.begin());
+}
+
+uint32_t follow(const Archive& a, uint32_t at, std::initializer_list<unsigned> fields) {
+  for (unsigned field : fields)
+    if (!a.pointer(uint64_t(at) + field, &at)) return UINT32_MAX;
+  return at;
+}
+
+std::vector<uint8_t> shine_pixels(const std::vector<uint8_t>& bytes, const Archive& a, uint32_t model) {
+  const auto draw = follow(a, model, {4, 8, 16});
+  const auto list = follow(a, draw, {12, 16});
+  // Two triangles with position, normal and UV indices.
+  if (!a.bounds(list, 24) || a.word(list) >> 8 != 0x900003 || a.word(list + 12) >> 8 != 0x900003)
+    return {};
+  const auto texture = follow(a, draw, {8, 8});
+  const auto image = follow(a, texture, {0x4c});
+  const auto data = follow(a, image, {0});
+  if (!a.bounds(image, 24)) return {};
+  const unsigned width = a.word(image + 4) >> 16, height = a.word(image + 4) & 65535;
+  const unsigned format = a.word(image + 8);
+  const auto size = data_safety::gx_image_bytes(format, width, height);
+  if (!width || !height || width > 1024 || height > 1024 || !size || !a.bounds(data, size)) return {};
+  const uint8_t* palette = nullptr;
+  unsigned pal_format = 0;
+  if (const auto n = data_safety::gx_palette_bytes(format)) {
+    const auto desc = follow(a, texture, {0x50}), colors = follow(a, desc, {0});
+    if (!a.bounds(desc, 14) || !a.bounds(colors, n) || a.word(desc + 4) > 2 ||
+        (a.word(desc + 12) >> 16) * 2 < n) return {};
+    palette = bytes.data() + 32 + colors;
+    pal_format = a.word(desc + 4);
+  }
+  std::vector<uint8_t> rgba;
+  gx::decode_texture(bytes.data() + 32 + data, width, height, format, palette, pal_format, rgba);
+  constexpr int side = MU_FX_SHINE_SIDE;
+  auto pixels = gx_rgba8(box_resize(rgba.data(), width, height, side, side), side, side);
+  pixels.insert(pixels.begin(), std::begin(shine_tag), std::end(shine_tag));
+  return pixels;
+}
+
+// A saved mesh names a retail model ordinal. Always resolve its draw targets
+// anew from the disc, including for local reloads and peer downloads.
+constexpr uint8_t mesh_tag[] = {'M','U','F','X','M','S','H','1'};
+bool mesh_file(const std::vector<uint8_t>& bytes) {
+  return bytes.size() >= sizeof(mesh_tag) && !std::memcmp(bytes.data(), mesh_tag, sizeof(mesh_tag));
+}
+
+struct MeshSlots {
+  const std::string& target;
+  const Archive& disk;
+  uint32_t root;
+  effect_slots::Layout layout;
+  unsigned count = 0;
+  bool fighter;
+
+  MeshSlots(const std::string& file, const Archive& a, uint32_t table, const std::vector<uint8_t>& clean)
+      : target(file), disk(a), root(table), fighter(fighter_base_target(lower(file))) {
+    if (fighter) count = 4;
+    else if (!effect_is_shared(file)) {
+      std::string error;
+      if (effect_slots::map_slots(target, clean, &layout, &error))
+        count = unsigned(std::clamp(effect_slots::model_effects(clean), 0, 32));
+    }
+  }
+
+  std::string name(unsigned i) const {
+    if (i >= count) return {};
+    if (!fighter) {
+      if (i >= layout.model_slot.size() || size_t(layout.model_slot[i]) >= layout.slots.size()) return {};
+      return layout.slots[layout.model_slot[i]];
+    }
+    if (target == "PlFc.dat" || target == "PlFx.dat") {
+      if (i == 0) return "Laser";
+      if (i == 1) return "Blaster model";
+      if (target == "PlFc.dat" && i == 3) return "Falco Phantasm";
+      if (target == "PlFx.dat" && i == 2) return "Fox Illusion";
+    }
+    if (target == "PlDr.dat" && i == 1) return "Pill";
+    if ((target == "PlDr.dat" && i == 3) || (target == "PlMr.dat" && i == 2)) return "Cape";
+    if (target == "PlPe.dat" && i == 1) return "Turnip";
+    return {};
+  }
+
+  uint32_t joint(const Archive& a, uint32_t table, unsigned i) const {
+    return fighter ? article_joint(a, table, i) : pointer(a, table + 12 + 20 * i);
+  }
+
+  bool requires_pose(unsigned i) const {
+    if (fighter) return false;
+    const unsigned j = joint(disk, root, i);
+    return disk.bounds(j, 16) && disk.bounds(root + 8 + 20*i, 20) &&
+           (disk.word(j+8) || disk.word(j+12) || disk.word(root+16+20*i));
+  }
+};
+
+// Resolve the discarded retail event against the disc, never a supplied
+// generator offset. The particles still exist and advance exactly as before.
+static bool hide_emitters(const MeshSlots& slots, unsigned i, std::vector<EffectDrawPatch>* patches) {
+  const Archive& a = slots.disk;
+  unsigned bank, anim;
+  if (slots.fighter || !a.pointer(slots.root, &bank) || !a.bounds(bank, 12) ||
+      !effect_mesh::link(a, slots.root+16+20*i, anim)) return false;
+  unsigned first = a.word(bank+4), count = a.word(bank+8);
+  auto find = [&](unsigned id, unsigned& p) {
+    if (id < first || id-first >= count || id-first > 4096 || !a.bounds(bank+12+4*(id-first),4)) return false;
+    uint64_t offset = uint64_t(bank)+a.word(bank+12+4*(id-first));
+    if (!a.bounds(offset, 61)) return false;
+    p = unsigned(offset)+60;
+    return true;
+  };
+  std::vector<unsigned> stack{anim};
+  unsigned nodes = 0;
+  while (!stack.empty()) {
+    unsigned j = stack.back(), child, next, f;
+    stack.pop_back();
+    if (j == effect_mesh::none) continue;
+    if (++nodes > 128 || !effect_mesh::link(a,j,child) || !effect_mesh::link(a,j+4,next)) return false;
+    stack.push_back(child);
+    stack.push_back(next);
+    f = follow(a, j, {8,8});
+    if (!a.bounds(f,20) || a.byte(f+12) != 40) continue;
+    unsigned event, p;
+    if (!effect_mesh::event_id(a, f, event) || (event & 63) != (a.word(bank)&63) || !find(event>>6,p)) continue;
+    for (unsigned k = 0; k < 8 && a.bounds(p,4); ++k) {
+      unsigned code = a.byte(p), source;
+      if (code != 0xa5 && code != 0xef) break;
+      if (!find((a.word(p)>>8)&65535, source)) return false;
+      if (patches) patches->push_back({source, MU_FX_PARTICLE_HIDE, {1}});
+      p += code == 0xa5 ? 3 : 4;
+    }
+  }
+  return true;
+}
+
+std::string read_mesh(const MeshSlots& slots, const std::vector<uint8_t>& bytes,
+                      std::vector<EffectDrawPatch>* patches, size_t& paint) {
+  size_t at = sizeof(mesh_tag);
+  std::string name;
+  std::set<unsigned> seen;
+  if (bytes.size() > effect_mesh::limit) return {};
+  while (at < bytes.size()) {
+    const unsigned i = bytes[at++];
+    if (i == 255) {
+      paint = at;
+      break;
+    }
+    if (!seen.insert(i).second || slots.name(i).empty() || (!name.empty() && slots.name(i) != name)) return {};
+    name = slots.name(i);
+    std::vector<uint32_t> draws;
+    if (!effect_mesh::draws(slots.disk, slots.joint(slots.disk, slots.root, i), draws) || draws.empty()) return {};
+    for (unsigned draw : draws) {
+      if (bytes.size() - at < 4) return {};
+      const unsigned n = value_word(bytes.data() + at);
+      if (n > bytes.size() - at || !mu_mesh_valid(bytes.data() + at, n)) return {};
+      // Old model-only picks below an animated retail root need a
+      // fresh conversion. Their stored triangles cannot recover a rig.
+      if (n > 32 && slots.requires_pose(i) && !(bytes[at+43] & 1)) return {};
+      if (bytes[at+4] && (draw != draws.front() || !hide_emitters(slots, i, patches))) return {};
+      if (patches) patches->push_back({draw, MU_FX_MESH, {bytes.begin() + at, bytes.begin() + at + n}});
+      at += n;
+    }
+  }
+  return name;
+}
+
 std::vector<EffectPart> split_effect(const std::string& target, const std::string& who,
                                     const std::vector<uint8_t>& clean, const std::vector<uint8_t>& mod,
                                     uint32_t* draw_root = nullptr,
@@ -848,6 +1023,36 @@ std::vector<EffectPart> split_effect(const std::string& target, const std::strin
   Archive disk(clean);
   if (!parse_visual_layout(clean, &base, &error) || !disk.parse())
     return failed("Its effect data is damaged.", true);
+  if (mesh_file(mod)) {
+    uint32_t table;
+    if (base.roots.size() != 1 || !disk.root(base.roots.front().c_str(), &table)) return {};
+    size_t paint = 0;
+    const auto part = read_mesh({target, disk, table, clean}, mod, patches, paint);
+    if (part.empty()) return failed("Damaged model.", true);
+    if (draw_root) *draw_root = table;
+    unsigned components = EffectPart::Model;
+    if (paint) {
+      // A single canonical paint part can accompany a replacement in
+      // the same slot. No nested mesh records or unvalidated DAT bytes.
+      if (mod.size() - paint != clean.size()) return failed("Damaged model paint.", true);
+      std::vector<uint8_t> tail(mod.begin() + paint, mod.end());
+      if (mesh_file(tail)) return failed("Nested model.", true);
+      auto extra = split_effect(target, who, clean, tail, nullptr, patches);
+      if (extra.size() != 1 || extra.front().name != part || !extra.front().reason.empty() ||
+          extra.front().bytes != tail) return failed("Damaged model paint.", true);
+      components |= extra.front().components;
+    }
+    return {{target, part, who, {}, mod, components}};
+  }
+  if (name == "effxdata.dat" && shine_image(mod)) {
+    uint32_t table;
+    if (!disk.root("effFoxDataTable", &table)) return failed("Missing Shine model.", true);
+    const auto draw = follow(disk, table, {12, 8, 16});
+    if (!disk.bounds(draw, 16)) return failed("Missing Shine mesh.", true);
+    if (draw_root) *draw_root = table;
+    if (patches) patches->push_back({draw, MU_FX_SHINE, {mod.begin() + sizeof(shine_tag), mod.end()}});
+    return {{target, "Shine", who, {}, mod, EffectPart::Texture}};
+  }
   const bool layout_matches = clean.size() == mod.size() &&
       std::equal(clean.begin(), clean.begin() + 0x20, mod.begin()) &&
       std::equal(clean.begin() + base.relocation_start, clean.end(), mod.begin() + base.relocation_start);
@@ -856,11 +1061,15 @@ std::vector<EffectPart> split_effect(const std::string& target, const std::strin
         return std::equal(clean.begin() + 0x20 + at, clean.begin() + 0x24 + at, mod.begin() + 0x20 + at);
       });
   if (!pointers_match) {
+    const auto incompatible = [&](const std::string& detail) {
+      host::log("effect %s refused: %s", target.c_str(), detail.c_str());
+      return failed("Incompatible file. Try another mod.", false);
+    };
     if (fighter && (!fox || layout_matches))
-      return failed(layout_matches ? "It changes pointers the game uses." : "It changes the game file's layout.", false);
+      return incompatible(layout_matches ? "It changes pointers the game uses." : "It changes the game file's layout.");
     std::vector<uint8_t> normalized;
     const char* root = !fox ? nullptr : name == "plfx.dat" ? "ftDataFox" : "ftDataFalco";
-    if (!effect_slots::normalize_layout(clean, mod, &normalized, &error, nullptr, root)) return failed(error, false);
+    if (!effect_slots::normalize_layout(clean, mod, &normalized, &error, nullptr, root)) return incompatible(error);
     if (fox) bake_laser_tints(clean, normalized);
     return split_effect(target, who, clean, normalized, draw_root, patches);
   }
@@ -889,6 +1098,15 @@ std::vector<EffectPart> split_effect(const std::string& target, const std::strin
   if (!disk.root(base.roots[0].c_str(), &root)) return failed("Its effect table is damaged.", true);
   if (draw_root) *draw_root = root;
   if (fighter && !fox) {
+    // Article materials and palettes use the same owner-scoped renderer as
+    // the blaster. Never expose their geometry, joint state or render modes.
+    for (unsigned i = 0; i < 4; ++i) {
+      std::vector<DrawRange> ranges;
+      model_ranges(clean, mod, article_joint(disk, root, i), UINT32_MAX, UINT32_MAX, true, &ranges);
+      for (const auto& range : ranges)
+        if (range.kind == DrawRange::Texture || range.value == DrawRange::Rgba ||
+            range.value == DrawRange::TevRgba) mark(range);
+    }
     if (base.images == edited.images && base.palettes == edited.palettes) {
       for (const auto& [_, image] : base.images) mark({image.target, image.size, 0xFF, DrawRange::Texture});
       for (const auto& [_, palette] : base.palettes) mark({palette.target, palette.size, 0xFF, DrawRange::Texture});
@@ -900,20 +1118,13 @@ std::vector<EffectPart> split_effect(const std::string& target, const std::strin
       mark({attrs + trail + 8, 9, 0xFF, DrawRange::Color}, int(names.size() - 1));
   }
   if (fox) {
-    // ftFx_Init_OnLoad / ftFc_Init_OnLoad register shot, blaster and side B
-    // in that order. Only take colors from the side B afterimage.
-    const uint32_t items = pointer(disk, root + 0x48);
-    if (items != UINT32_MAX) {
-      for (int part = 0; part < 3; ++part) {
-        const uint32_t article = pointer(disk, items + 4 * part);
-        if (article == UINT32_MAX) continue;
-        const uint32_t model = pointer(disk, article + 0x10);
-        if (model == UINT32_MAX) continue;
-        std::vector<DrawRange> ranges;
-        model_ranges(clean, mod, pointer(disk, model), UINT32_MAX, UINT32_MAX, true, &ranges);
-        for (const auto& range : ranges)
-          if (part != 2 || range.kind == DrawRange::Color) mark(range, part);
-      }
+    // ftFc_Init_OnLoad skips items[2]. Only take colors from the afterimage.
+    for (int part = 0; part < 3; ++part) {
+      const int item = part == 2 && name == "plfc.dat" ? 3 : part;
+      std::vector<DrawRange> ranges;
+      model_ranges(clean, mod, article_joint(disk, root, item), UINT32_MAX, UINT32_MAX, true, &ranges);
+      for (const auto& range : ranges)
+        if (part != 2 || range.kind == DrawRange::Color) mark(range, part);
     }
     auto colors = mod;
     for (uint32_t i = 0; i < size; ++i)
@@ -956,6 +1167,7 @@ std::vector<EffectPart> split_effect(const std::string& target, const std::strin
     for (const auto& range : ranges) mark(range);
   }
   std::vector<EffectPart> candidates(names.size()), out;
+  constexpr auto gameplay_warning = "This could affect gameplay.";
   bool fighter_unsafe = false;
   for (uint32_t i = 0; i < size; ++i) {
     const uint8_t changed = clean[0x20 + i] ^ mod[0x20 + i];
@@ -964,7 +1176,7 @@ std::vector<EffectPart> split_effect(const std::string& target, const std::strin
     if (part.name.empty()) part = {target, names[owner[i]], who, {}, clean};
     if (changed & ~masks[i]) {
       if (part.reason.empty()) host::log("effect part %s rejected at %x", part.name.c_str(), i);
-      part.reason = "It changes data used by the game.";
+      part.reason = gameplay_warning;
       fighter_unsafe = fighter;
     }
     part.bytes[0x20 + i] = mod[0x20 + i];
@@ -972,7 +1184,8 @@ std::vector<EffectPart> split_effect(const std::string& target, const std::strin
   }
   for (auto& part : candidates) {
     if (part.name.empty()) continue;
-    if (fighter_unsafe) part.reason = "It changes fighter or article data.";
+    // The trail part contains only the nine draw bytes on a fresh disc copy.
+    if (fighter_unsafe && part.name != "Sword trail") part.reason = gameplay_warning;
     if (!part.reason.empty()) part.bytes.clear();
     out.push_back(std::move(part));
   }
@@ -994,7 +1207,7 @@ std::vector<EffectPart> split_effect(const std::string& target, const std::strin
           patches->push_back({word, MU_FX_COLOR, {start, start + 4}});
       } else {
         const uint32_t kind = range.value == DrawRange::ParticleColor ? MU_FX_PARTICLE_COLOR :
-            trail && range.kind == DrawRange::Color ? MU_FX_TRAIL : uint32_t(range.kind);
+            trail && out.front().name == "Sword trail" && range.kind == DrawRange::Color ? MU_FX_TRAIL : uint32_t(range.kind);
         patches->push_back({range.at, kind, {begin, begin + range.size}});
       }
     }
@@ -1141,16 +1354,404 @@ bool effect_patch_draw(uint8_t fighter, const values::Batch& batch, EffectParts*
   return true;
 }
 
+// Only the Fox/Falco bank has these model exports supported here. The
+// descriptor and graph still have to match the named slot on the disc.
+static int exported_model(const std::string& root) {
+  if (root.size() < 28 || root.compare(0, 7, "Models_") != 0 || root[7] < '0' || root[7] > '5' ||
+      root.compare(8, 20, "_(SBM_EffectModel[])") != 0 ||
+      (root.size() > 28 && root[28] != ' ')) return -1;
+  return root[7] - '0';
+}
+
+enum class LooseParticle { None, Bank, First, Image };
+static LooseParticle loose_particle(const std::string& root) {
+  if (root == "Particles") return LooseParticle::Bank;
+  if (!root.rfind("Particles_0_(HSD_Particle[])", 0)) return LooseParticle::First;
+  if (!root.rfind("ParticleImages_0_(HSD_TexGraphic[])", 0)) return LooseParticle::Image;
+  return LooseParticle::None;
+}
+
+// Standalone exports carry no archive links. Match the stock bank or
+// generator layout, then run the ordinary color/image checks on a disc copy.
+static std::vector<uint8_t> particle_paint(const std::vector<uint8_t>& clean, const std::vector<uint8_t>& mod,
+                                           LooseParticle kind) {
+  Archive disk(clean), source(mod);
+  uint32_t root, bank;
+  if (!disk.parse() || !source.parse() || !disk.root("effFoxDataTable", &root) ||
+      mod.size() < 32 || value_word(mod.data() + 8) || value_word(mod.data() + 16) ||
+      crc32(clean.data(), clean.size()) != effect_slots::table_retail_crc("EfFxData.dat")) return {};
+  const unsigned n = value_word(mod.data() + 4);
+  const auto* data = mod.data() + 32;
+  auto paint = clean;
+  if (kind == LooseParticle::Image) {
+    // Of the retail banks only Fox/Falco has this first group layout.
+    if (n != 32 + 4096 || !disk.pointer(root + 4, &bank) || !disk.bounds(bank, 8) ||
+        value_word(data + 24) != 32 || value_word(data + 28) != n) return {};
+    const uint64_t group = uint64_t(bank) + disk.word(bank + 4);
+    if (!disk.bounds(group, 28) || std::memcmp(data, clean.data() + 32 + group, 24)) return {};
+    const uint64_t image = uint64_t(bank) + disk.word(group + 24);
+    if (!disk.bounds(image, 4096)) return {};
+    std::copy_n(data + 32, 4096, paint.begin() + 32 + image);
+  } else {
+    if (!disk.pointer(root, &bank) || !disk.bounds(bank, 1344)) return {};
+    const bool first = kind == LooseParticle::First;
+    if (n != (first ? 128u : 1344u)) return {};
+    const unsigned begin = bank + (first ? disk.word(bank + 12) : 0);
+    if (!disk.bounds(begin, n)) return {};
+    for (auto [at, size] : effect_slots::particle_color_operands(clean, true))
+      if (at >= begin && at - begin < n && size <= n - (at - begin))
+        std::copy_n(data + (at - begin), size, paint.begin() + 32 + at);
+    // A whole bank can also have damaged program bytes. Require the
+    // exact stock index and generator headers, discard every instruction.
+    const auto* stock = clean.data() + 32 + begin;
+    if (first) {
+      if (std::memcmp(data, paint.data() + 32 + begin, n)) return {};
+    } else {
+      if (std::memcmp(data, stock, 56)) return {};
+      for (unsigned i = 0; i < 11; ++i) {
+        const unsigned start = disk.word(bank + 12 + 4 * i);
+        if (start > n - 60 || std::memcmp(data + start, stock + start, 60)) return {};
+      }
+    }
+  }
+  return paint;
+}
+
+static bool download_target(const std::vector<std::string>& roots, const std::string& file,
+                            std::string* target, std::string* who) {
+  if (roots.size() == 1 && (exported_model(roots[0]) >= 0 || loose_particle(roots[0]) != LooseParticle::None))
+    return standalone_effect_target({"effFoxDataTable"}, file, target, who);
+  return standalone_effect_target(roots, file, target, who);
+}
+
+// Rebuild from the disc when a repacker changed unrelated fighter objects.
+// Match the same article and the same ordered renderer fields on both sides.
+// Drop every other byte, even when the original also edits a state script.
+static std::vector<uint8_t> article_paint(const std::vector<uint8_t>& clean, const std::vector<uint8_t>& mod,
+                                          const std::string& root, bool fox) {
+  Archive disk(clean), edit(mod);
+  uint32_t x, y;
+  if (!disk.parse() || !edit.parse() || !disk.root(root.c_str(), &x) || !edit.root(root.c_str(), &y)) return {};
+  auto paint = clean;
+  for (unsigned i = 0; i < 4; ++i) {
+    const auto ranges = [&](const Archive& a, const std::vector<uint8_t>& file, uint32_t table) {
+      std::vector<DrawRange> fields;
+      const auto joint = article_joint(a, table, i);
+      if (joint == UINT32_MAX ||
+          !model_check::effect_draw_ranges(file, joint, UINT32_MAX, UINT32_MAX, true, &fields, true).ok)
+        fields.clear();
+      // A mesh can be omitted or replaced next to unchanged texture slots.
+      fields.erase(std::remove_if(fields.begin(), fields.end(), [&](const DrawRange& f) {
+        if (fox && i == 0) return f.value != DrawRange::Vertex && f.value != DrawRange::MaterialBlend &&
+                                      f.value != DrawRange::Rgba;
+        return f.kind != DrawRange::Texture && f.value != DrawRange::Rgba && f.value != DrawRange::TevRgba;
+      }), fields.end());
+      return fields;
+    };
+    const auto stock = ranges(disk, clean, x), source = ranges(edit, mod, y);
+    const auto same = [](const DrawRange& a, const DrawRange& b) {
+      return a.value == b.value && a.kind == b.kind && a.size == b.size && a.format == b.format;
+    };
+    if (!fox || i != 0) {
+      // The reader ends each material with its RGBA block. Re-encoding one
+      // texture (e.g. removing its palette) need not discard its neighbors.
+      const auto end = [](const DrawRange& r) { return r.value == DrawRange::Rgba; };
+      if (std::count_if(stock.begin(), stock.end(), end) != std::count_if(source.begin(), source.end(), end)) continue;
+      auto src = source.begin();
+      for (auto dst = stock.begin(); dst != stock.end();) {
+        auto last = std::find_if(dst, stock.end(), end);
+        if (last == stock.end()) break;
+        ++last;
+        const auto next = std::find_if(src, source.end(), end) + 1;
+        if (std::equal(dst, last, src, next, same)) {
+          auto from = src;
+          for (auto to = dst; to != last; ++to, ++from)
+            std::copy_n(mod.begin() + 32 + from->at, to->size, paint.begin() + 32 + to->at);
+        }
+        src = next;
+        dst = last;
+      }
+      continue;
+    }
+    if (!std::equal(stock.begin(), stock.end(), source.begin(), source.end(), same)) continue;
+    auto laser = clean;
+    for (size_t j = 0; j < stock.size(); ++j) {
+      const auto& field = stock[j];
+      if (field.value != DrawRange::Vertex) {
+        // Bake constant-color layers on a scratch copy. Only vertex colors
+        // leave this copy, even if a material cannot be baked.
+        if (field.value != DrawRange::Rgba || !j || stock[j - 1].value != DrawRange::MaterialBlend ||
+            edit.word(source[j - 1].at) != 0x60000000 || !edit.bounds(source[j].at, 16) ||
+            !disk.bounds(field.at, 16)) continue;
+        put_be32(laser.data() + 32 + stock[j - 1].at, 0x60000000);
+        std::copy_n(mod.begin() + 32 + source[j].at, 16, laser.begin() + 32 + field.at);
+        continue;
+      }
+      std::copy_n(mod.begin() + 32 + source[j].at, field.size, laser.begin() + 32 + field.at);
+    }
+    bake_laser_tints(clean, laser);
+    for (const auto& field : stock)
+      if (field.value == DrawRange::Vertex)
+        std::copy_n(laser.begin() + 32 + field.at, field.size, paint.begin() + 32 + field.at);
+  }
+  return paint;
+}
+
+static std::vector<EffectPart> paint_parts(const std::string& target, const std::string& who,
+                                                const std::vector<uint8_t>& clean, const std::vector<uint8_t>& mod,
+                                                const std::string& root, std::vector<EffectPart>* legacy) {
+  const int index = exported_model(root);
+  auto parts = split_effect(target, who, clean, mod);
+  if (parts.empty() || std::any_of(parts.begin(), parts.end(), [](const EffectPart& p) { return p.reason.empty(); })) return parts;
+  if (fighter_base_target(lower(target)) && !root.empty()) {
+    const bool fox = target == "PlFx.dat" || target == "PlFc.dat";
+    if (fox && clean.size() != mod.size()) {
+      std::vector<uint8_t> normalized;
+      std::string error;
+      if (effect_slots::normalize_layout(clean, mod, &normalized, &error, nullptr, root.c_str())) return parts;
+    }
+    const auto paint = article_paint(clean, mod, root, fox);
+    if (!paint.empty() && paint != clean) return split_effect(target, who, clean, paint);
+    return parts;
+  }
+  Archive a(mod);
+  uint32_t table;
+  if (root.empty() || !a.parse() || !a.root(root.c_str(), &table)) return parts;
+  std::vector<EffectPart> picture;
+  if ((index == 0 || root == "effFoxDataTable") && a.bounds(table, index == 0 ? 20 : 28) &&
+      a.word(table + (index == 0 ? 0 : 8)) == 0x3dcccccd) {
+    const unsigned model = table + (index == 0 ? 0 : 8);
+    // An image-only export lacks vertex arrays. A complete model must
+    // preserve its own plane, size, keys and any startup recolors.
+    const bool has_model = follow(a, model, {4, 8, 16, 12, 8}) != UINT32_MAX;
+    if (!has_model || legacy) {
+      auto pixels = shine_pixels(mod, a, model);
+      if (!pixels.empty()) {
+        auto image = split_effect(target, who, clean, pixels);
+        if (has_model) *legacy = std::move(image);
+        else picture = std::move(image);
+        if (index == 0 && !picture.empty()) return picture;
+      }
+    }
+  }
+  auto paint = clean;
+  // Repacked banks may attach different models to identical particle tables.
+  // Copy just the stock pixel spans if every gap and header still matches.
+  Archive disk(clean);
+  uint32_t base, src, dst;
+  const bool repacked = index < 0 && clean.size() != mod.size() && disk.parse() && disk.root(root.c_str(), &base);
+  if (repacked && disk.pointer(base + 4, &dst) && a.pointer(table + 4, &src)) {
+    std::vector<DrawRange> textures;
+    texture_ranges(disk, base, &textures);
+    std::sort(textures.begin(), textures.end(), [](auto& x, auto& y) { return x.at < y.at; });
+    uint32_t at = dst;
+    for (const auto& t : textures) {
+      if (t.at < at || !a.bounds(src, t.at + t.size - dst) ||
+          std::memcmp(clean.data() + 32 + at, mod.data() + 32 + src + (at - dst), t.at - at)) {
+        paint = clean;
+        break;
+      }
+      std::copy_n(mod.begin() + 32 + src + (t.at - dst), t.size, paint.begin() + 32 + t.at);
+      at = t.at + t.size;
+    }
+  }
+  // Color operands also belong to the selected slot. Carry them over
+  // only if the entire program matches the disc apart from those bytes.
+  if (repacked && disk.pointer(base, &dst) && a.pointer(table, &src) &&
+      disk.bounds(dst, 12) && a.bounds(src, 12)) {
+    auto colors = effect_slots::particle_color_operands(clean, true);
+    auto original = paint;
+    unsigned end = 0;
+    for (auto [at, size] : colors) {
+      if (at < dst || !disk.bounds(at, size) || !a.bounds(uint64_t(src) + at - dst, size)) {
+        end = 0;
+        break;
+      }
+      std::copy_n(mod.begin() + 32 + src + (at-dst), size, paint.begin() + 32 + at);
+      end = std::max(end, unsigned(at - dst + size));
+    }
+    if (!end || std::memcmp(mod.data()+32+src, paint.data()+32+dst, end)) paint = std::move(original);
+  }
+  // A pack may replace one model and independently recolor another.
+  const int end = index >= 0 ? index + 1 : target == "EfFxData.dat" ? effect_slots::model_effects(clean) : 0;
+  for (int i = std::max(0, index); i < end; ++i) {
+    std::vector<uint8_t> normalized;
+    std::string error;
+    if (!effect_slots::normalize_layout(clean, mod, &normalized, &error, nullptr, nullptr, i,
+                                        index >= 0 ? root.c_str() : nullptr)) {
+      if (index >= 0) return {{target, root, who, error}};
+      continue;
+    }
+    for (size_t at = 0; at < clean.size(); ++at)
+      if (normalized[at] != clean[at]) paint[at] = normalized[at];
+  }
+  if (index >= 0 || paint != clean) parts = split_effect(target, who, clean, paint);
+  // An exported image can replace one effect in a bank of recolors.
+  // Keep independently validated slots alongside it.
+  if (!picture.empty()) {
+    for (auto& p : parts)
+      if (p.reason.empty() && p.name != picture.front().name) picture.push_back(std::move(p));
+    return picture;
+  }
+  return parts;
+}
+
+static std::vector<EffectPart> downloaded_parts(const std::string& target, const std::string& who,
+                                                const std::vector<uint8_t>& clean, const std::vector<uint8_t>& mod,
+                                                const std::string& root, bool previous = false) {
+  if (const auto kind = loose_particle(root); kind != LooseParticle::None) {
+    auto paint = particle_paint(clean, mod, kind);
+    if (paint.empty()) return {{target, root, who, "No matching particle colors or image."}};
+    return split_effect(target, who, clean, paint);
+  }
+  std::vector<EffectPart> legacy;
+  auto parts = paint_parts(target, who, clean, mod, root, previous ? &legacy : nullptr);
+  if (root.empty() || clean == mod || mesh_file(mod) || shine_image(mod) ||
+      (clean.size() == mod.size() && std::any_of(parts.begin(), parts.end(),
+          [](const EffectPart& p) { return p.reason.empty(); }))) return parts;
+  const int index = exported_model(root);
+  Archive disk(clean), edit(mod);
+  uint32_t base, table;
+  if (!disk.parse() || !edit.parse() || !disk.root(index < 0 ? root.c_str() : "effFoxDataTable", &base) ||
+      !edit.root(root.c_str(), &table)) return parts;
+  MeshSlots slots(target, disk, base, clean);
+  // A recognized article graph must still pass the existing whole-article
+  // checks. Only use the new representation for a different graph.
+  if (slots.fighter && (target == "PlFc.dat" || target == "PlFx.dat")) {
+    std::vector<uint8_t> normalized;
+    std::string error;
+    if (clean.size() == mod.size() ||
+        effect_slots::normalize_layout(clean, mod, &normalized, &error, nullptr, root.c_str())) return parts;
+  }
+  std::map<std::string, EffectPart> models;
+  for (unsigned i = 0; i < slots.count; ++i) {
+    const auto name = slots.name(i);
+    if (name.empty() || (index >= 0 && unsigned(index) != i)) continue;
+    const auto old = std::find_if(parts.begin(), parts.end(), [&](const EffectPart& p) {
+      return p.name == name && p.reason.empty();
+    });
+    if (old != parts.end() && !slots.fighter) {
+      if (index >= 0 || shine_image(old->bytes)) continue;
+      std::vector<uint8_t> normalized;
+      std::string error;
+      if (effect_slots::normalize_layout(clean, mod, &normalized, &error, nullptr, nullptr, i)) continue;
+    }
+    std::vector<unsigned> stock, source;
+    const unsigned joint = index < 0 ? slots.joint(edit, table, i) : pointer(edit, table + 4);
+    if (!effect_mesh::draws(disk, slots.joint(disk, base, i), stock) || stock.empty() ||
+        !effect_mesh::draws(edit, joint, source) || source.empty()) continue;
+    // Some exporters preserve empty placeholder materials at the root
+    // before the actual weapon. Never bind its first mesh to the last
+    // (often hidden) child on the disc.
+    if (source.size() > stock.size()) {
+      auto first = std::find_if(source.begin(), source.end(), [&](unsigned draw) {
+        return pointer(edit, draw + 12) != UINT32_MAX;
+      });
+      if (first != source.end()) source.erase(source.begin(), first);
+    }
+    using effect_mesh::Bytes;
+    unsigned source_budget = 0, stock_budget = 0;
+    const auto build = [&](const Archive& a, const Bytes& file, const std::vector<unsigned>& calls,
+                           const effect_mesh::Pose* rig = nullptr) {
+      effect_mesh::Compiler compiler{a, file};
+      effect_mesh::Pose item(a);
+      if (slots.fighter) {
+        unsigned descriptor = &a == &disk ? base : table;
+        unsigned paint = follow(a, descriptor, {72, 4 * i, 12, 4});
+        if (paint != effect_mesh::none) {
+          if (!item.walk(slots.joint(a, descriptor, i), effect_mesh::none, paint, effect_mesh::none, 0))
+            return Bytes{};
+          compiler.article = &item;
+        }
+      }
+      Bytes result;
+      for (size_t j = 0; j < stock.size(); ++j) {
+        Bytes record(32);
+        // A rig uses one draw on the retail root. Empty records suppress
+        // every remaining stock draw, including alternating hidden joints.
+        if (rig && j == 0) {
+          for (unsigned call : calls) if (!compiler.compile(call, record, rig)) return Bytes{};
+          if (rig->shared != effect_mesh::none) {
+            Bytes common;
+            if (!clean_effect_file("EfCoData.dat", &common) || crc32(common.data(), common.size()) != 0xb747fb66 ||
+                !effect_mesh::burst(common, rig->shared, rig->period, record)) return Bytes{};
+            record[4] = 1;
+          }
+        } else if (!rig && j < calls.size() && !compiler.compile(calls[j], record)) return Bytes{};
+        if (!rig && j + 1 == stock.size())
+          for (size_t k = j + 1; k < calls.size(); ++k)
+            if (!compiler.compile(calls[k], record)) return Bytes{};
+        effect_mesh::put(record, 0, unsigned(record.size()));
+        if (result.size() + record.size() > effect_mesh::limit ||
+            !mu_mesh_valid(record.data(), unsigned(record.size()))) return Bytes{};
+        result.insert(result.end(), record.begin(), record.end());
+      }
+      (&a == &disk ? stock_budget : source_budget) = compiler.remaining;
+      return result;
+    };
+    auto imported = build(edit, mod, source);
+    if (imported.empty()) continue;
+    const auto retail = build(disk, clean, stock);
+    if (retail.empty() || (slots.fighter && imported == retail)) continue;
+    // Matching material slots do not imply a matching article mesh.
+    // Keep a paint-only pick when the triangle counts also agree.
+    if (slots.fighter && old != parts.end() && source_budget == stock_budget) continue;
+    if (!slots.fighter) {
+      effect_mesh::Pose rig(edit);
+      if (!rig.read(index < 0 ? table + 8 + 20*i : table)) continue;
+      if (rig.animated || rig.joints.size() > 1 || slots.requires_pose(i)) {
+        const bool same_geometry = imported == retail;
+        imported = build(edit, mod, source, &rig);
+        if (imported.empty()) continue;
+        if (same_geometry) {
+          effect_mesh::Pose original(disk);
+          if (!original.read(base + 8 + 20*i)) continue;
+          auto posed = build(disk, clean, stock, &original);
+          if (posed.empty() || imported == posed) continue;
+        }
+      } else if (imported == retail) continue;
+    }
+    auto& part = models[name];
+    if (part.name.empty())
+      part = {target, name, who, {}, {std::begin(mesh_tag), std::end(mesh_tag)}, EffectPart::Model};
+    if (part.bytes.size() + 1 + imported.size() > effect_mesh::limit) continue;
+    part.bytes.push_back(uint8_t(i));
+    part.bytes.insert(part.bytes.end(), imported.begin(), imported.end());
+  }
+  if (!models.empty()) {
+    parts.erase(std::remove_if(parts.begin(), parts.end(), [](const EffectPart& p) { return !p.reason.empty(); }), parts.end());
+    for (auto& [name, model] : models) {
+      auto old = std::find_if(parts.begin(), parts.end(), [&](const EffectPart& p) { return p.name == name; });
+      if (old != parts.end()) {
+        if (old->bytes.size() != clean.size() || model.bytes.size() + 1 + clean.size() > effect_mesh::limit)
+          continue;
+        model.bytes.push_back(255);
+        model.bytes.insert(model.bytes.end(), old->bytes.begin(), old->bytes.end());
+        model.components |= old->components;
+        // A peer can still request the exact hash of an earlier installation.
+        if (!previous) parts.erase(old);
+      }
+      parts.push_back(std::move(model));
+    }
+  }
+  parts.insert(parts.end(), legacy.begin(), legacy.end());
+  return parts;
+}
+
 std::vector<EffectPart> inspect_effect_parts(const EffectFile& file) {
   std::vector<std::string> roots;
-  const auto defect = host::dat::structure_error(file.bytes.data(), file.bytes.size(), host::dat::Rules::Loader, &roots);
-  if (!defect.empty()) return {{{}, file.name, {}, defect, {}, 0, true}};
+  if (file.name == "EfFxData.dat" && shine_image(file.bytes)) {
+    roots = {"effFoxDataTable"};
+  } else {
+    const auto defect = host::dat::structure_error(file.bytes.data(), file.bytes.size(), host::dat::Rules::Loader, &roots);
+    if (!defect.empty()) return {{{}, file.name, {}, defect, {}, 0, true}};
+  }
   std::string target, who;
-  if (!standalone_effect_target(roots, file.name, &target, &who))
+  if (!download_target(roots, file.name, &target, &who))
     return {{{}, file.name, {}, "Not an effect file of this game."}};
   std::vector<uint8_t> clean;
   if (!clean_effect_file(target, &clean)) return {{target, file.name, who, "The game disc could not be read."}};
-  auto parts = split_effect(target, who, clean, file.bytes);
+  auto parts = downloaded_parts(target, who, clean, file.bytes, roots.size() == 1 ? roots[0] : "");
   for (auto& part : parts) part.origin = file.origin;
   return parts;
 }
@@ -1205,14 +1806,17 @@ static ImportResult install_parts(const std::string& title, const std::vector<Ef
   VaultPlan plan;
   if (parts.empty()) return {false, false, {}, "Check a part to install."};
   for (const auto& part : parts) {
-    const auto checked = inspect_effect_parts({part.target, part.bytes});
+    std::vector<uint8_t> clean;
+    const auto checked = mesh_file(part.bytes) && clean_effect_file(part.target, &clean)
+        ? split_effect(part.target, part.character, clean, part.bytes)
+        : inspect_effect_parts({part.target, part.bytes});
     if (checked.size() != 1 || checked.front().target != part.target || checked.front().name != part.name ||
         !checked.front().reason.empty() || checked.front().components != part.components)
       return {false, false, {}, "This part cannot be installed.", "broken"};
     VaultResourcePlan resource;
     resource.source_id = std::string(kEffectPartSource) + std::to_string(part.components) + ":" +
                          (select ? part.target + ":" + part.name : "editor") + ":" + sha256(part.bytes);
-    resource.display_name = title;
+    resource.display_name = part.variant.empty() ? title : part.variant + " - " + title;
     resource.kind = "effect_visual";
     resource.target_path = part.target;
     resource.group = checked.front().character;
@@ -1561,11 +2165,11 @@ std::vector<EffectDrawPart> peer_draw_parts(uint8_t fighter, std::vector<uint8_t
     std::vector<std::string> roots;
     std::string target, who;
     if (!host::dat::structure_error(dat.bytes.data(), dat.bytes.size(), host::dat::Rules::Loader, &roots).empty() ||
-        !standalone_effect_target(roots, dat.name, &target, &who) || !effect_fighter_matches(fighter, target))
+        !download_target(roots, dat.name, &target, &who) || !effect_fighter_matches(fighter, target))
       continue;
     std::vector<uint8_t> clean;
     if (!clean_effect_file(target, &clean)) continue;
-    for (const auto& part : split_effect(target, who, clean, dat.bytes)) {
+    for (const auto& part : downloaded_parts(target, who, clean, dat.bytes, roots.size() == 1 ? roots[0] : "", true)) {
       if (!part.reason.empty()) continue;
       const auto match = std::find(wanted.begin(), wanted.end(), sha256(part.bytes));
       if (match == wanted.end()) continue;

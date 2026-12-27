@@ -126,7 +126,7 @@ std::vector<std::pair<uint32_t, uint32_t>> particle_color_operands(const std::ve
 // fighter_root selects the named fighter graph instead of an effect bank.
 bool normalize_layout(const std::vector<uint8_t>& retail, const std::vector<uint8_t>& mod,
                       std::vector<uint8_t>* out, std::string* error, size_t* merged_tail_bytes = nullptr,
-                      const char* fighter_root = nullptr);
+                      const char* fighter_root = nullptr, int model = -1, const char* fragment = nullptr);
 
 // The fields of root `root`'s first `size` bytes (a structure of pointers and words: ftData) that differ
 // between two files, each pointer's target compared as a graph (a file laid out anew still compares, and a

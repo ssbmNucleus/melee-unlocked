@@ -232,6 +232,11 @@ static void remove_help(void)
     help.text = NULL;
 }
 
+/* The analog triggers in the list's last frame. 255 when it opens, so a trigger still held from the
+ * drill or the OSD menu before it is not a new press. */
+static u8 prev_analog_l;
+static u8 prev_analog_r;
+
 /* mnEvent_8024E524 (8024E568): the screen is built */
 void mu_tmce_ess_create_page_texts(void)
 {
@@ -242,6 +247,7 @@ void mu_tmce_ess_create_page_texts(void)
     /* a help overlay from an earlier visit went with its scene (the leave hooks close it too) */
     help.gobj = NULL;
     help.text = NULL;
+    prev_analog_l = prev_analog_r = 255;
 
     page_text = new_page_text();
     add_lines(page_text, 0.0F, -240.0F, 0.0F, page_is_valid(page) ? tmce_eventMenu_GetPageName(page) : "", 1);
@@ -504,6 +510,7 @@ static void open_osd_menu(MnEventData* data)
     mn_804A04F0.entering_menu = 3;
     mn_804D6BC8.cooldown = 5;
     gm_801BEB74((u8) (data->page + data->first_event));
+    OSReport("[tmce] opening the OSD toggles\n");
     mnStageSw_80237410();
     HSD_GObjFree(HSD_GObj_CurrentInvokedProcGObj);
 }
@@ -562,8 +569,6 @@ static int mapped_release(void)
 /* True when the screen's think must stop this frame (the OSD menu took over). */
 bool mu_tmce_ess_button_actions(HSD_GObj* ess_gobj)
 {
-    static u8 prev_analog_l;
-    static u8 prev_analog_r;
     u8 analog_l = 0;
     u8 analog_r = 0;
     int press_l;

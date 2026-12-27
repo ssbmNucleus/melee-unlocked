@@ -426,8 +426,9 @@ static void action_events(void)
         event_at += 56;
     }
     // Track the fighter with the camera, leaving particles in world units.
-    HSD_JObjSetTranslateX(preview, 0.2f - position.x * preview->scale.x);
-    HSD_JObjSetTranslateY(preview, -12.9f - position.y * preview->scale.y);
+    float x = mu_fx_grid_beam() ? -3.4f : 0.2f;
+    HSD_JObjSetTranslateX(preview, x - position.x * preview->scale.x);
+    HSD_JObjSetTranslateY(preview, (mu_fx_grid_active() ? -13.85f : -12.9f) - position.y * preview->scale.y);
 }
 
 void mu_mods_paint_tick(int refresh)
@@ -580,6 +581,7 @@ void mu_mods_paint_preview(HSD_JObj* row)
     model_mask = mask;
     if (!solo) load_actor();
     float scale = actor ? 0.125f : mask == 1 ? 0.135f : 0.16f;
+    if (mu_fx_grid_active() && article) scale = 0.165f;
     HSD_JObjSetScaleX(preview, scale);
     HSD_JObjSetScaleY(preview, scale);
     HSD_JObjSetScaleZ(preview, scale);

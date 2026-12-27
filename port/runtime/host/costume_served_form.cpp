@@ -246,7 +246,13 @@ ServedForm costume_served_form(const std::vector<uint8_t>& retail_bytes, const s
     // a skin that fails is never served. Asked of the skin's own bytes here (once per file content, so
     // a refused upload costs one check however many slots ask for it), and of the bytes that are
     // served at the end (step 8).
-    if (!host::model_check::usable(host::model_check::Kind::Costume, skin_bytes, &why)) return refuse(result, "structure: " + why);
+    if (!model_check::usable(model_check::Kind::Costume, skin_bytes, &why)) {
+      // A peer has the original download. Recheck a converted copy from step 1,
+      // just as the local catalog does. Only a copy that passed usable() returns.
+      const auto fitted = model_check::fit_costume_textures(skin_bytes, why);
+      if (!fitted.empty()) return costume_served_form(retail_bytes, fitted, target_slot, policy);
+      return refuse(result, "structure: " + why);
+    }
   }
 
   // 7. The retail rest pose, then proof that every skeleton joint has it bit for bit. First, for the
@@ -337,7 +343,11 @@ ServedForm costume_offline_form(const std::vector<uint8_t>& retail_bytes, const 
   std::string why;
   if (!host::cosmetics::data_safety::costume_structure_valid(skin_archive, standard, &why)) return refuse(result, "structure: " + why);
   // The same check as the strict form's step 6c: a file that fails it is not loaded offline either.
-  if (!host::model_check::usable(host::model_check::Kind::Costume, skin_bytes, &why)) return refuse(result, "structure: " + why);
+  if (!model_check::usable(model_check::Kind::Costume, skin_bytes, &why)) {
+    const auto fitted = model_check::fit_costume_textures(skin_bytes, why);
+    if (!fitted.empty()) return costume_offline_form(retail_bytes, fitted, target_slot);
+    return refuse(result, "structure: " + why);
+  }
   result.joints = host::cosmetics::data_safety::costume_joint_count(skin_archive);
   result.ok = true;
   result.bytes = skin_bytes;

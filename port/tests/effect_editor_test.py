@@ -35,7 +35,7 @@ def down(t, n):
 
 def save(start, pair):
     folder = root / "create"
-    steps = start + [(1170, "A"), *down(1310, 7), (1560, "A"), (1720, "A"), (1900, "R"),
+    steps = start + [(1100, "X"), (1170, "A"), *down(1310, 7), (1560, "A"), (1720, "A"), (1900, "R"),
                      (2030, "DD"), (2090, "A"), (2240, "R"), (2370, "Z"), (2520, "B"),
                      *down(2650, 5), (2860, "R"), (2950, "A"), (3180, "B"), (3290, "B"), (3400, "B")]
     log = run(folder, pads(steps), 3570, "create", ["--headless"] if pair else
@@ -59,20 +59,58 @@ def save(start, pair):
     assert asset["name"] == "Captain Falcon Falcon Punch 1", asset["name"]
     assert (asset["target_path"], asset["costume"]) == ("EfCaData.dat", "Falcon Punch")
     picks = state["profile"]["effect_picks"]["EfCaData.dat"]["Falcon Punch"]
-    assert picks[:2] == [{}, {}] and picks[3:] == [{}, {}]
+    assert picks[:2] == [{"online": True}, {}] and picks[3:] == [{}, {}]
     assert set(picks[2].values()) == {asset["id"]}
     return folder
 
 
+def scrolling_grid(start):
+    from effect_owner_test import fox_parts, stage_profile
+    from companion_texture_diagnostic import read_disc_file
+    fixture = root / "grid-fixture"
+    (fixture / "real-files").mkdir(parents=True)
+    (fixture / "real-files/17101.dat").write_bytes(read_disc_file(Path(iso), "EfFxData.dat"))
+    folder = root / "grid"
+    # Two article parts, two bank parts and the remaining stock moves exceed
+    # the viewport. Wrap up to the last row and back to the saved Laser.
+    stage_profile(folder, fox_parts(iso, fixture), 1)
+    path = folder / "CosmeticMods/state.json"
+    saved = json.loads(path.read_text())["profile"]["effect_picks"]
+    steps = start + [(1280, "DU"), (1550, "DD"), (1750, "Z")]
+    run(folder, pads(steps), 2050, "scroll", ["--capture", "grid.ppm", "--capture-every", "120"])
+    def pixels(frame):
+        _, size, _, data = (folder / f"grid_{frame:05}.ppm").read_bytes().split(b"\n", 3)
+        w, h = map(int, size.split())
+        return [data[y*w*3:(y+1)*w*3] for y in range(h)]
+
+    def region(frame, x, y, w, h):
+        return b"".join(line[3*x:3*(x+w)] for line in pixels(frame)[y:y+h])
+
+    # Compare the five grid rows, excluding the animated preview and frame.
+    grid = lambda frame: region(frame, 206, 207, 666, 232)
+    assert grid(1200) != grid(1440) and grid(1200) == grid(1680)
+    assert region(1680, 365, 210, 95, 43) != region(1920, 365, 210, 95, 43)
+    assert region(1680, 466, 210, 398, 43) == region(1920, 466, 210, 398, 43)
+    assert region(1680, 208, 258, 655, 173) == region(1920, 208, 258, 655, 173)
+    saved["PlFx.dat"]["Laser"][0] = dict(saved["PlFx.dat"]["Laser"][1], online=True)
+    saved["PlFx.dat"]["Laser"][1] = {}
+    assert json.loads(path.read_text())["profile"]["effect_picks"] == saved
+    expected = grid(1920)
+    run(folder, pads(start), 1370, "restart", ["--capture", "grid.ppm", "--capture-every", "120"])
+    assert grid(1200) == expected, "the saved grid must survive a process restart"
+
+
 def gallery(start):
+    scrolling_grid(start)
     folder = save(start, False)
     # Reopen Captain Falcon for P2 and toggle the saved pick through Standard.
-    pick = start + [(1190, "A"), (1310, "DD"), (1400, "A"), (1550, "A")]
+    pick = start + [(1190, "DR"), (1310, "A")]
     for name, enabled in [("off", False), ("on", True)]:
-        run(folder, pads(pick), 1850, name, ["--headless"])
+        steps = pick + [(1400, "DR" if enabled else "DL"), (1550, "A")]
+        run(folder, pads(steps), 1850, name, ["--headless"])
         state = json.loads((folder / "CosmeticMods/state.json").read_text())
         assert bool(state["profile"]["effect_picks"]["EfCaData.dat"]["Falcon Punch"][2]) == enabled
-    remove = start + down(1190, 2) + [(1320, "A"), (1510, "A"), (1710, "A"), (1890, "A")]
+    remove = start + [(1110, "X")] + down(1190, 1) + [(1320, "A"), (1510, "A"), (1710, "A"), (1890, "A")]
     run(folder, pads(remove), 2250, "remove", ["--headless"])
     state = json.loads((folder / "CosmeticMods/state.json").read_text())
     assert not state["catalog"]["assets"]
@@ -83,7 +121,7 @@ def gallery(start):
 def laser(start, seat):
     from css_shield_picker_test import png
     folder = root / f"laser{seat}"
-    steps = start + [(1170, "A"), *down(1310, 11 - seat), (1690, "A"), *down(1820, 4), (2030, "A"),
+    steps = start + [(1100, "X"), (1170, "A"), *down(1310, 11 - seat), (1690, "A"), *down(1820, 4), (2030, "A"),
                      (2160, "R" if seat == 1 else "L"), (2240, "DD"), (2300, "A"), (2480, "Z"),
                      (2650, "B"), *down(2770, 2)]
     if seat == 2:
@@ -100,8 +138,21 @@ def laser(start, seat):
 
 
 def direct(start):
-    match(root, [None, save(start, True)], [0, 0])
-    match(root / "lasers", [laser(start, 1), laser(start, 2)], [2, 20])
+    def online(folder):
+        # Assign the editor save to Online and turn its offline cell off.
+        state_file = folder / "CosmeticMods/state.json"
+        asset, = json.loads(state_file.read_text())["catalog"]["assets"]
+        seat = 1 if asset["target_path"] == "PlFx.dat" else 2
+        steps = start + [(1150, "DL"), (1250, "A"), (1350, "DR"), (1450, "A"), (1550, "DR")]
+        if seat == 2:
+            steps.append((1650, "DR"))
+        run(folder, pads(steps + [(1750, "Z")]), 2040, folder.name + "-online", ["--headless"])
+        picks = json.loads(state_file.read_text())["profile"]["effect_picks"][asset["target_path"]][asset["costume"]]
+        assert asset["id"] in picks[0].values() and picks[1:] == [{}] * 4
+        return folder
+
+    match(root, [None, online(save(start, True))], [0, 0])
+    match(root / "lasers", [online(laser(start, 1)), online(laser(start, 2))], [2, 20])
 
 
 def match(folder, owners, fighters):
@@ -163,8 +214,8 @@ if __name__ == "__main__":
         artifacts = Path(os.environ.get("MU_GAME_ARTIFACTS", root / "artifacts"))
         artifacts.mkdir(exist_ok=True)
         probe = MODS + [(680, "A"), (760, "DD"), (820, "DD"), (1000, "A"), *down(1200, 11),
-                        (1640, "A"), *down(1920, 5), (2220, "A"), (2440, "A")]
+                        (1640, "A"), (2220, "A")]
         log = run(root / "probe", pads(probe), 2680, "probe", ["--headless"])
-        assert 'move "Laser" of PlFx.dat' in log and "get more for Fox" in log
+        assert "get more for Fox" in log.partition("fighter Fox")[2], "empty fighter opens its own Browse list"
         start = manage(log, "Particles")
         {"gallery": gallery, "pair": direct}[sys.argv[2]](start)

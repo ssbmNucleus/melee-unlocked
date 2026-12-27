@@ -7,10 +7,12 @@
 #include <mu_wire.gen.h>
 #include <melee/gm/gm_1601.h>
 #include <melee/gm/gm_1A36.h>
+#include <melee/lb/lbspdisplay.h>
 #include <melee/lb/lbaudio_ax.h>
 #include <melee/mn/mnmain.h>
 #include <melee/mn/types.h>
 #include <sysdolphin/baselib/gobj.h>
+#include <sysdolphin/baselib/jobj.h>
 #include <sysdolphin/baselib/sislib.h>
 #include <stdio.h>
 #include <string.h>
@@ -28,10 +30,11 @@ static const int x[] = {144,314,494};
 static struct {
     HSD_GObj* panel;
     int canvas, used;
-    HSD_Text *labels[72], *title, *code, *game, *detail, *prompt, *notice;
+    HSD_Text *labels[72], *title, *code, *game, *detail, *prompt, *notice, *clock;
     HSD_Text *name[3], *score[3], *rule[2], *vs, *series;
     HSD_Text *heading[4], *cell[8][4], *number[11];
     unsigned revision;
+    char said[MUW_ROTATION_RX_NOTICE_BYTES];
 } view;
 
 #define field(key) muw_rotation_rx_##key(state)
@@ -93,9 +96,10 @@ static void labels(void)
     view.title = label(320,19,.55f);
     view.code = label(132,19,.52f);
     view.game = label(510,19,.49f);
-    view.notice = label(320,54,.48f);
-    view.detail = label(232,402,.36f);
-    view.prompt = label(414,402,.39f);
+    view.notice = label(320,350,.48f);
+    view.clock = label(229,207,.52f);
+    view.detail = label(216,402,.34f);
+    view.prompt = label(393,402,.34f);
     for (int i=0;i<3;++i) {
         view.name[i] = label(x[i],90,.60f);
         view.score[i] = label(x[i]+(i<2?10:0),207,.52f);
@@ -131,12 +135,22 @@ static void roster(void)
     show(view.prompt,"B  Back",&white);
 }
 
-static void lineup(int editable)
+static void countdown(void)
+{
+    char line[8];
+    if (!(view.clock->hidden = page!=ROOM || !field(left))) {
+        sprintf(line,"%d:%02d",field(left)/60,field(left)%60);
+        show(view.clock,line,&gold);
+    }
+}
+
+static void lineup(void)
 {
     char line[80], live[96];
     int games[2] = {muw_rotation_rx_games(state,0),muw_rotation_rx_games(state,1)};
     int end = field(end), me = field(me);
-    sprintf(line,"Game %d",1+games[0]+games[1]);
+    if (field(length)>1) sprintf(line,"Game %d",1+games[0]+games[1]);
+    else sprintf(line,"Host  %s",name(field(owner)));
     if (!games[0] && !games[1] && field(last) && !*field(notice)) sprintf(line,"%s won",name(field(last)-1));
     show(view.game,line,&white);
     for (int i=0;i<3 && i<field(count);++i) {
@@ -168,16 +182,15 @@ static void lineup(int editable)
     show(view.rule[0],field(loser)?"Loser stays":"Winner stays",&white);
     show(view.rule[1],field(length)==5?"Best of 5":field(length)==3?"Best of 3":"Single Game",&white);
     if (me>=end) strcpy(line,"A  Join Line");
-    else if (end<2) strcpy(line,"Waiting for players");
-    else if (me<2) strcpy(line,field(ready)&(1<<me)?"Ready":"Start  Ready");
+    else if (end<2) strcpy(line,mu_rotation_hosted && field(count)<2?"Share the code":"Waiting for players");
+    else if (me<2 && field(ready)&(1<<me)) sprintf(line,"Waiting for %s",name(1-me));
+    else if (me<2) strcpy(line,"Start  Ready");
     else sprintf(line,"%s plays the %s.",name(2),field(loser)?"loser":"winner");
     show(view.detail,line,&white);
-    show(view.prompt,mu_rotation_hosted && me==field(owner)?"L Renew  B Watch  Z Leave":
-         me>=end?"Z  Leave":"B  Watch    Z  Leave",&white);
-    if (!editable && !field(phase) && !field(last)) {
-        sprintf(line,"Host  %s",name(field(owner)));
-        show(view.game,line,&white);
-    }
+    sprintf(line,"%s%sZ Leave",mu_rotation_hosted && me==field(owner)?"L New Code  ":"",
+            me>=end?"":mu_rotation_hosted && field(ready)&(1<<me)?"B Cancel  ":"B Watch  ");
+    show(view.prompt,line,&white);
+    countdown();
 }
 
 static void entry(void)
@@ -192,7 +205,8 @@ static void entry(void)
         code[0]=mu_rotation_hosted && i==5?'-':alphabet[digits[index]];
         show(view.number[i],code,page==CODE && digit==index && code[0]!='-'?&gold:&white);
     }
-    show(view.detail,page==ERROR_PAGE?"Room unavailable":page==CONNECTING?"Connecting":
+    if (page==ERROR_PAGE || page==CONNECTING) show(view.notice,(const char*)field(notice),&gold);
+    show(view.detail,page==ERROR_PAGE && !*field(notice)?"Room unavailable":page==CONNECTING?"Connecting":
          page==CODE?"Move left / right":"Choose a room",&white);
     show(view.prompt,page==CODE?"Up / Down   A  Join":"A  Select    B  Back",&white);
 }
@@ -215,6 +229,7 @@ static void draw(int create)
         if (i<count) fighters[i]=muw_rotation_rx_members_fighter(state,i);
     }
     mu_rotation_icons(fighters,count,x,page!=ROOM,create);
+    memcpy(view.said,field(notice),sizeof view.said);
     if (!inside) { entry(); return; }
     view.revision = field(revision);
     if (mu_rotation_hosted) sprintf(line,"%s",field(invite));
@@ -223,9 +238,9 @@ static void draw(int create)
     sprintf(line,"%sRoster   %d/8",page==ROOM?"Y   ":"",count);
     show(view.title,line,&gold);
     if (page==ROSTER) roster();
-    else lineup(editable);
+    else lineup();
     if ((!field(phase) || mu_rotation_hosted) && *field(notice)) {
-        show(view.notice,(const char*)field(notice),&gold);
+        if (page==ROOM) show(view.notice,(const char*)field(notice),&gold);
         sprintf(line,"rotation: %s",field(notice));
         mu_online_abi_log(line);
     }
@@ -264,6 +279,30 @@ void mu_rotation_open(int hosted)
     draw(create);
 }
 
+/* The rules panel (mn_80229DC0) under the online menu's own two headings: "1-P Mode", "Online Play".
+ * Restart its loop here (2920 to 2999), or its think shows its own headings for a frame first. */
+static void heading(void)
+{
+    HSD_GObj* g=HSD_GObjPLinkHead[6];
+    HSD_JObj* root=NULL;
+    while (g && g->classifier!=5) g=g->next;
+    if (!g) return;
+    MainMenuPanelData* data=g->user_data;
+    lb_80011E24(g->hsd_obj,&root,0x29,-1);
+    if (data->cur_menu==MENU_KIND_RULES && (data->state!=2 || mn_8022F298(root)>=2990)) {
+        data->state=2;
+        HSD_JObjReqAnimAll(root,2920);
+        HSD_JObjAnimAll(root);
+    }
+    for (int joint=84;joint<86;++joint) {
+        HSD_JObj* part=NULL;
+        lb_80011E24(g->hsd_obj,&part,joint,-1);
+        if (!part) continue;
+        HSD_JObjReqAnim(part,1720);
+        HSD_JObjAnim(part);
+    }
+}
+
 static void close_page(void)
 {
     send(MU_ROT_LEAVE,0);
@@ -294,9 +333,12 @@ static void leave(void)
 int mu_rotation_input(void)
 {
     if (!page) return 0;
+    heading();
     if (page==DEPARTING) return 1;
     unsigned raw=gm_GetButtonsTriggered(gm_801677F0());
     unsigned pad=mu_ranked_pad_buttons(raw);
+    if (page==CODE) /* hold to scroll, at the menus' own repeat rate */
+        pad|=mu_ranked_pad_buttons(gm_801A36C0(gm_801677F0())) & (MU_SETUP_LEFT|MU_SETUP_RIGHT|MU_SETUP_UP|MU_SETUP_DOWN);
     if (page==ENTRY || page==ERROR_PAGE || page==CODE) {
         if (!pad) return 1;
         if (pad & MU_SETUP_B) {
@@ -313,13 +355,17 @@ int mu_rotation_input(void)
             if (pad & (MU_SETUP_LEFT|MU_SETUP_RIGHT)) digit=(digit+(pad&MU_SETUP_LEFT?width-1:1))%width;
             if (pad & (MU_SETUP_UP|MU_SETUP_DOWN)) digits[digit]=(digits[digit]+(pad&MU_SETUP_UP?1:base-1))%base;
         } else if (pad & (MU_SETUP_UP|MU_SETUP_DOWN)) row ^= 1;
+        lbAudioAx_80024030(pad & (MU_SETUP_A|MU_SETUP_START) ? 1 : 2);
         draw(0);
         return 1;
     }
     if (page==CONNECTING && (pad & MU_SETUP_B)) { leave(); return 1; }
     send(MU_ROT_POLL,0);
     if (field(error)) { page=ERROR_PAGE; draw(0); return 1; }
-    if (!field(revision)) return 1;
+    if (!field(revision)) {
+        if (memcmp(view.said,field(notice),sizeof view.said)) draw(0);
+        return 1;
+    }
     if (page==CONNECTING) { page=ROOM; row=0; last_round=0; view.revision=0; }
     if (field(phase)==MU_ROT_SELECT && field(me)<2 && field(round)!=last_round &&
         (!mu_rotation_hosted || field(handoff))) {
@@ -354,6 +400,7 @@ int mu_rotation_input(void)
         }
         lbAudioAx_80024030(2);
         draw(0);
-    } else if (view.revision!=field(revision)) draw(0);
+    } else if (view.revision!=field(revision) || memcmp(view.said,field(notice),sizeof view.said)) draw(0);
+    else countdown();
     return 1;
 }

@@ -138,7 +138,8 @@ static void stop_early_inputs() {
 }
 static int g_match_delay = 0;
 bool g_in_online_match = false;
-// The matchmaking worker keeps running while the game is in a Training Mode scene.
+// The matchmaking worker, or the connection (g_netplay is set then), keeps running while the game is
+// in a Training Mode scene.
 std::atomic<bool> g_training_queue{false};
 // Published by the simulation when a roster first plays, then shared by queued GX frames.
 std::shared_ptr<const std::array<std::string, 4>> g_hud_names;
@@ -201,6 +202,14 @@ bool is_disconnected() { return !g_netplay || g_netplay->GetSlippiConnectStatus(
 bool chat_enabled() {
   const int chat = g_config.chat_settings.snapshot().chat;
   return mu_chat_allowed(chat, g_last_search.mode == Matchmaking::DIRECT);
+}
+// The next message from another player, once each; id 0 for none. With chat off here it is answered instead.
+PlayerSelections next_remote_chat() {
+  const bool single = g_matchmaking && g_matchmaking->RemotePlayerCount() == 1;
+  PlayerSelections chat = g_netplay->GetSlippiRemoteChatMessage(chat_enabled());
+  if (chat.message_id == CHAT_MSG_CHAT_DISABLED && !single) chat.message_id = chat.player_idx = 0;
+  if (single || !g_matchmaking) chat.player_idx = g_remote_player_index;
+  return chat;
 }
 
 uint16_t random_stage(int mode) {
@@ -1467,18 +1476,15 @@ void prepare_online_match_state(std::vector<uint8_t>& q) {
   muw_match_state_rx_set_local_player_index(b, g_local_player_index);
   muw_match_state_rx_set_remote_player_index(b, g_remote_player_index);
   if (g_netplay) {
-    bool single = g_matchmaking && g_matchmaking->RemotePlayerCount() == 1;
-    bool chat = chat_enabled();
-    sent_chat_message_id = g_netplay->GetSlippiRemoteSentChatMessage(chat);
+    sent_chat_message_id = g_netplay->GetSlippiRemoteSentChatMessage(chat_enabled());
     if (sent_chat_message_id <= 0) {
-      PlayerSelections rm = g_netplay->GetSlippiRemoteChatMessage(chat);
+      const PlayerSelections rm = next_remote_chat();
       chat_message_id = (uint8_t)rm.message_id;
       chat_message_player_idx = rm.player_idx;
-      if (chat_message_id == CHAT_MSG_CHAT_DISABLED && !single) chat_message_id = chat_message_player_idx = 0;
+      if (chat_message_id == 0) g_netplay->keep_every_chat = false;
     } else {
       chat_message_player_idx = g_local_player_index;
     }
-    if (single || !g_matchmaking) chat_message_player_idx = sent_chat_message_id > 0 ? g_local_player_index : g_remote_player_index;
     local_name = me.display_name;
     if (local_name.empty()) local_name = g_matchmaking->GetPlayerName(g_local_player_index);
   }
@@ -2048,7 +2054,30 @@ static bool training_queue_error(std::vector<uint8_t>& reply, const std::string&
   return true;
 }
 
+// Connected before Training opened. The network thread answers pings and takes the other players'
+// messages; everything a match is set up from waits for the select screen's own polling.
+static bool training_connection_status(std::vector<uint8_t>& reply, bool resume) {
+  if (resume) {
+    g_training_queue = false;   // also when it just dropped: the select screen's next poll handles that
+    host::log("training queue: back on character select with the same connection");
+  }
+  if (!g_netplay->HasAllRemotePlayers(bounded_remote_port_count())) return training_queue_error(reply, "Opponent disconnected");
+  g_netplay->SendFighterListIfDue();   // another player's pick of an added fighter can wait on this list
+  const MatchInfo match = g_netplay->GetMatchInfo();
+  bool ready = true;
+  for (int i = 0; i < bounded_remote_machine_count(); ++i) ready = ready && match.remote[i].is_character_selected;
+  if (ready) {
+    // Their match starts now and waits for this player. The select screen needs a fresh version check for
+    // every game: ask while Training closes, and it finds the answer, or shows the refusal.
+    std::string refusal;
+    g_user->PollOnlineCompatibility(&refusal);
+  }
+  reply.assign(1, ready ? (uint8_t)MU_TRAINING_QUEUE_OPPONENT_READY : (uint8_t)Matchmaking::CONNECTION_SUCCESS);
+  return true;
+}
+
 static bool training_queue_status(std::vector<uint8_t>& reply, bool resume) {
+  if (g_training_queue && g_netplay) return training_connection_status(reply, resume);
   const auto state = !g_training_queue ? Matchmaking::IDLE
       : g_forced_error.empty() ? g_matchmaking->GetMatchmakeState() : Matchmaking::ERROR_ENCOUNTERED;
   if (state == Matchmaking::ERROR_ENCOUNTERED) {
@@ -2087,16 +2116,22 @@ bool training_queue_command(const uint8_t* p, uint32_t size, std::vector<uint8_t
   }
   if (size != 1) return false;
   switch (p[0]) {
-    case MU_TRAINING_QUEUE_KEEP:
-      if (g_training_queue || g_netplay || g_in_online_match || g_play_session_active ||
-          !training_queue_mode(g_last_search.mode) ||
-          state() < Matchmaking::INITIALIZING || state() > Matchmaking::OPPONENT_CONNECTING) return false;
+    case MU_TRAINING_QUEUE_KEEP: {
+      const bool searching = !g_netplay && !g_in_online_match && !g_play_session_active &&
+          state() >= Matchmaking::INITIALIZING && state() <= Matchmaking::OPPONENT_CONNECTING;
+      // Locked in, so nothing is left to choose: the match can start as soon as the others lock in too.
+      const bool connected = !is_disconnected() && state() == Matchmaking::CONNECTION_SUCCESS && in_online_menus() &&
+          g_local_selections.is_character_selected && g_last_search.pair.lineup.empty();
+      if (g_training_queue || !training_queue_mode(g_last_search.mode) || !(searching || connected)) return false;
       if (g_last_search.mode == Matchmaking::DIRECT && squad_choice())
         return training_queue_error(q, "Turn off Squad Strike first");
       g_training_queue = true;
-      host::log("training queue: keeping mode %d while in Training Mode", (int)g_last_search.mode);
+      if (connected) g_netplay->keep_every_chat = true;
+      host::log("training queue: %s mode %d while in Training Mode", connected ? "staying connected in" : "keeping",
+                (int)g_last_search.mode);
       q.assign(1, 1);
       return true;
+    }
     case MU_TRAINING_QUEUE_POLL:
       // No match-state polling here. In particular it would apply online content/rules and
       // could start sending match inputs while the offline drill is still running.
@@ -2109,6 +2144,12 @@ bool training_queue_command(const uint8_t* p, uint32_t size, std::vector<uint8_t
       return true;
     case MU_TRAINING_QUEUE_RESUME:
       return training_queue_status(q, true);
+    case MU_TRAINING_QUEUE_CHAT: {
+      if (!g_training_queue || !g_netplay) return false;
+      const PlayerSelections chat = next_remote_chat();
+      q = {(uint8_t)chat.message_id, chat.player_idx};
+      return true;
+    }
     default:
       return false;
   }
@@ -2161,11 +2202,14 @@ void gecko_pump() {
   for (const auto& out : gecko_session::take_outgoing()) g_netplay->SendGecko(out);
   if (gecko_session::take_resend()) g_netplay->ResendSelections();
 }
-bool is_online_match() { return g_in_online_match || (p2p_session_up() && host::netplay::is_online_match()); }
+// g_in_online_match stays set between a pair's games. A drill in between is an offline match.
+bool is_online_match() {
+  return (g_in_online_match && !g_training_queue) || (p2p_session_up() && host::netplay::is_online_match());
+}
 int local_player_slot() { return p2p_session_up() ? host::netplay::local_player_slot() : (int)g_local_player_index; }
 std::shared_ptr<const std::array<std::string, 4>> player_names_for_overlay() {
   if (p2p_session_up()) return host::netplay::player_names();
-  return g_in_online_match ? g_hud_names : nullptr;
+  return is_online_match() ? g_hud_names : nullptr;
 }
 std::array<RecordingName, 4> recording_names() {
   std::array<RecordingName, 4> names{};
@@ -2243,6 +2287,7 @@ int session_mode() {
   if (!session) return host::netplay::session_mode();   // a peer-to-peer session, or -1
   return (int)g_last_search.mode;
 }
+int connection_mode() { return g_training_queue && g_play_session_active ? (int)g_last_search.mode : session_mode(); }
 bool stage_content_enabled(int mode) {
   return g_stage_content.enabled && g_stage_content.enabled(mode);
 }
